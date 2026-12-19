@@ -27,13 +27,13 @@ export async function initDatabase(): Promise<'live' | 'demo'> {
     await candidate.ping();
     mysqlStore = candidate;
     scheduleSessionCleanup();
-    console.log('[GharSathi] Production mode active — connected to live MySQL database.');
+    console.log('[GharBondhu] Production mode active — connected to live MySQL database.');
     return 'live';
   }
 
   if (!HAS_MYSQL_ENV) {
     console.log(
-      '[GharSathi] Development preview mode — MYSQL_* env vars not set; using in-memory DemoDataStore.'
+      '[GharBondhu] Development preview mode — MYSQL_* env vars not set; using in-memory DemoDataStore.'
     );
     return 'demo';
   }
@@ -43,11 +43,11 @@ export async function initDatabase(): Promise<'live' | 'demo'> {
     await candidate.ping();
     mysqlStore = candidate;
     scheduleSessionCleanup();
-    console.log('[GharSathi] Development mode — connected to live MySQL database.');
+    console.log('[GharBondhu] Development mode — connected to live MySQL database.');
     return 'live';
   } catch (err) {
     console.error(
-      '[GharSathi] Development MySQL connection failed, falling back to Preview Demo Mode:',
+      '[GharBondhu] Development MySQL connection failed, falling back to Preview Demo Mode:',
       err instanceof Error ? err.message : err
     );
     mysqlStore = null;
@@ -61,7 +61,7 @@ function scheduleSessionCleanup() {
   cleanupTimer = setInterval(() => {
     if (mysqlStore) {
       mysqlStore.pruneExpiredSessions().catch((err) => {
-        console.error('[GharSathi] Session cleanup error:', err instanceof Error ? err.message : err);
+        console.error('[GharBondhu] Session cleanup error:', err instanceof Error ? err.message : err);
       });
     }
   }, 1000 * 60 * 60 * 6);

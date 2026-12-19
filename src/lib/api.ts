@@ -1,5 +1,5 @@
 const BASE_HEADERS: Record<string, string> = {
-  'X-Requested-With': 'GharSathi',
+  'X-Requested-With': 'GharBondhu',
 };
 
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {

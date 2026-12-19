@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Briefcase,
   ClipboardCheck,
   IndianRupee,
   LogOut,
+  MapPin,
   ShieldAlert,
   ShieldCheck,
+  Star,
   Upload,
   User,
 } from 'lucide-react';
@@ -15,20 +17,37 @@ import type {
   InspectionReportRecord,
   NotificationRecord,
   PartnerCommissionRecord,
+  PricingType,
+  ProviderAvailabilityStatus,
+  ProviderEarningRecord,
+  ProviderPayoutRecord,
   SafeUser,
 } from '../shared/types.ts';
 import { apiFetch, formatDateShort, formatINR, uploadSinglePhoto } from '../lib/api.ts';
+import { PWAInstallButton } from '../lib/pwa.tsx';
 import { CreateInspectionForm, InspectionReportCard } from './InspectionReportView.tsx';
 import { BrandMark, DemoModeNotice, EmptyState, Modal, SafeImage, StatusLabel, WhatsAppLink } from './ui/Primitives.tsx';
 
-type PartnerTab = 'jobs' | 'inspections' | 'earnings' | 'profile';
+type PartnerTab = 'jobs' | 'coverage' | 'inspections' | 'earnings' | 'reviews' | 'profile';
+
+interface PartnerReviewRow {
+  bookingCode: string;
+  serviceName: string;
+  customerName: string;
+  rating: number;
+  comment: string;
+  createdAt: string;
+}
 
 interface PartnerOverviewPayload {
   profile: SafeUser;
   jobs: BookingRecord[];
   commissions: PartnerCommissionRecord[];
+  earnings: ProviderEarningRecord[];
+  payouts: ProviderPayoutRecord[];
   inspections: InspectionReportRecord[];
   notifications: NotificationRecord[];
+  reviews: PartnerReviewRow[];
 }
 
 export const PartnerDashboard: React.FC<{
@@ -60,10 +79,46 @@ export const PartnerDashboard: React.FC<{
   const [area, setArea] = useState(user.partnerProfile?.serviceArea || '');
   const [bio, setBio] = useState(user.partnerProfile?.bio || '');
 
+  // Marketplace coverage & pricing state
+  const [availabilityStatus, setAvailabilityStatus] = useState<ProviderAvailabilityStatus>(
+    user.partnerProfile?.availabilityStatus || 'available'
+  );
+  const [workingHours, setWorkingHours] = useState(user.partnerProfile?.workingHours || '09:00 AM – 06:00 PM');
+  const [selectedAreaIds, setSelectedAreaIds] = useState<number[]>(
+    user.partnerProfile?.serviceAreas?.map((a) => a.serviceAreaId) || []
+  );
+  const [serviceDrafts, setServiceDrafts] = useState<
+    Record<number, { enabled: boolean; customPrice: string; pricingType: PricingType }>
+  >({});
+
   const showNotice = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(''), 3500);
   };
+
+  const syncDraftsFromProfile = useCallback(
+    (profile: SafeUser) => {
+      const pp = profile.partnerProfile;
+      setSkill(pp?.primarySkill || '');
+      setArea(pp?.serviceArea || '');
+      setBio(pp?.bio || '');
+      setAvailabilityStatus(pp?.availabilityStatus || 'available');
+      setWorkingHours(pp?.workingHours || '09:00 AM – 06:00 PM');
+      setSelectedAreaIds(pp?.serviceAreas?.map((a) => a.serviceAreaId) || []);
+
+      const next: Record<number, { enabled: boolean; customPrice: string; pricingType: PricingType }> = {};
+      catalog.services.forEach((s) => {
+        const existing = pp?.servicesOffered?.find((o) => o.serviceId === s.id);
+        next[s.id] = {
+          enabled: Boolean(existing?.isActive),
+          customPrice: existing?.customPrice !== null && existing?.customPrice !== undefined ? String(existing.customPrice) : String(s.basePrice),
+          pricingType: existing?.pricingType || s.pricingType,
+        };
+      });
+      setServiceDrafts(next);
+    },
+    [catalog.services]
+  );
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -72,19 +127,26 @@ export const PartnerDashboard: React.FC<{
       const res = await apiFetch<PartnerOverviewPayload>('/api/partner/overview');
       setData(res);
       onUserUpdated(res.profile);
+      syncDraftsFromProfile(res.profile);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load partner dashboard.');
+      setError(err instanceof Error ? err.message : 'Unable to load provider dashboard.');
     } finally {
       setLoading(false);
     }
-  }, [onUserUpdated]);
+  }, [onUserUpdated, syncDraftsFromProfile]);
 
   useEffect(() => {
     loadData();
   }, []);
 
-  const approvalStatus = data?.profile.partnerProfile?.approvalStatus || user.partnerProfile?.approvalStatus || 'pending';
+  const profile = data?.profile || user;
+  const pp = profile.partnerProfile;
+  const approvalStatus = pp?.approvalStatus || 'pending';
   const isApproved = approvalStatus === 'approved';
+  const providerCity = useMemo(
+    () => catalog.cities.find((c) => c.id === pp?.cityId) || null,
+    [catalog.cities, pp?.cityId]
+  );
 
   const handleAccept = async (jobId: number) => {
     try {
@@ -106,7 +168,7 @@ export const PartnerDashboard: React.FC<{
       });
       setRejectingJob(null);
       setRejectReason('');
-      showNotice('Job declined and returned to admin queue.');
+      showNotice('Job declined and marked Rejected for re-assignment.');
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not decline job.');
@@ -117,7 +179,7 @@ export const PartnerDashboard: React.FC<{
     try {
       await apiFetch(`/api/partner/jobs/${jobId}/status`, {
         method: 'POST',
-        body: JSON.stringify({ status: 'In Progress', note: 'Partner arrived on site and began work' }),
+        body: JSON.stringify({ status: 'In Progress', note: 'Provider arrived on site and began work' }),
       });
       showNotice('Job marked In Progress.');
       await loadData();
@@ -147,7 +209,7 @@ export const PartnerDashboard: React.FC<{
         method: 'POST',
         body: JSON.stringify({
           status: 'Completed',
-          note: 'Work completed with partner notes',
+          note: 'Work completed with provider notes',
           completionNotes,
           beforePhotoUrl: beforeUrl,
           afterPhotoUrl: afterUrl,
@@ -157,10 +219,38 @@ export const PartnerDashboard: React.FC<{
       setCompletionNotes('');
       setBeforeUrl(null);
       setAfterUrl(null);
-      showNotice('Job completed and commission recorded.');
+      showNotice('Job completed and earning recorded under platform commission split.');
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not complete job.');
+    }
+  };
+
+  const handleSaveMarketplaceSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const services = Object.entries(serviceDrafts)
+        .filter(([, draft]) => draft.enabled)
+        .map(([serviceId, draft]) => ({
+          serviceId: Number(serviceId),
+          customPrice: draft.customPrice.trim() === '' ? null : Number(draft.customPrice),
+          pricingType: draft.pricingType,
+          isActive: true,
+        }));
+      const res = await apiFetch<{ profile: SafeUser }>('/api/partner/marketplace-settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          availabilityStatus,
+          workingHours,
+          serviceAreaIds: selectedAreaIds,
+          services,
+        }),
+      });
+      onUserUpdated(res.profile);
+      showNotice('Availability, services, and service area coverage saved.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save coverage settings.');
     }
   };
 
@@ -172,22 +262,34 @@ export const PartnerDashboard: React.FC<{
         body: JSON.stringify({ primarySkill: skill, serviceArea: area, bio }),
       });
       onUserUpdated(res.user);
-      showNotice('Partner profile updated.');
+      showNotice('Provider profile updated.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not update profile.');
     }
   };
 
-  const totalEarned = data?.commissions.reduce((s, c) => s + c.partnerPayout, 0) || 0;
-  const totalPaid = data?.commissions.filter((c) => c.payoutStatus === 'Paid').reduce((s, c) => s + c.partnerPayout, 0) || 0;
+  const toggleArea = (areaId: number) => {
+    setSelectedAreaIds((prev) =>
+      prev.includes(areaId) ? prev.filter((id) => id !== areaId) : [...prev, areaId]
+    );
+  };
+
+  const earningsList = data?.earnings || [];
+  const totalGross = earningsList.reduce((s, e) => s + e.grossAmount, 0);
+  const totalEarned = earningsList.reduce((s, e) => s + e.providerEarning, 0);
+  const totalPlatformFee = earningsList.reduce((s, e) => s + e.platformCommission, 0);
+  const totalPaid = earningsList.filter((e) => e.paymentStatus === 'Paid').reduce((s, e) => s + e.providerEarning, 0);
+
   const assignedPropertyChoices = Array.from(
     new Map((data?.jobs || []).map((j) => [j.propertyId, { id: j.propertyId, label: `${j.propertyLabel} (${j.propertyLocality})` }])).values()
   );
 
   const navItems: { id: PartnerTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'jobs', label: 'Assigned Jobs', icon: Briefcase },
+    { id: 'coverage', label: 'Areas & Services', icon: MapPin },
     { id: 'inspections', label: 'Inspections', icon: ClipboardCheck },
-    { id: 'earnings', label: 'Earnings', icon: IndianRupee },
+    { id: 'earnings', label: 'Earnings & Payouts', icon: IndianRupee },
+    { id: 'reviews', label: 'Reviews', icon: Star },
     { id: 'profile', label: 'Profile', icon: User },
   ];
 
@@ -219,8 +321,10 @@ export const PartnerDashboard: React.FC<{
           </nav>
           <div className="p-4 border-t border-white/10 space-y-3 text-xs">
             <div>
-              <p className="font-semibold text-white">{user.fullName}</p>
-              <p className="text-slate-400">Service Partner</p>
+              <p className="font-semibold text-white">{profile.fullName}</p>
+              <p className="text-slate-400">
+                Service Provider {pp?.cityName ? `· ${pp.cityName}` : ''}
+              </p>
             </div>
             <button
               type="button"
@@ -241,9 +345,10 @@ export const PartnerDashboard: React.FC<{
                 {navItems.find((i) => i.id === tab)?.label}
               </h1>
             </div>
-            <div className="flex items-center gap-2.5">
-              <WhatsAppLink phone={catalog.whatsappNumber} message={`Hello GharSathi Ops, Partner ${user.fullName} checking in.`} label="Ops Help" />
-              <button type="button" onClick={onLogout} className="lg:hidden rounded-lg border border-slate-300 p-2">
+            <div className="flex items-center gap-2">
+              <PWAInstallButton variant="light" />
+              <WhatsAppLink phone={catalog.whatsappNumber} message={`Hello GharBondhu Ops, Provider ${profile.fullName} checking in.`} label="Ops Help" />
+              <button type="button" onClick={onLogout} className="lg:hidden rounded-lg border border-slate-300 p-2" aria-label="Sign out">
                 <LogOut className="h-4 w-4" />
               </button>
             </div>
@@ -262,15 +367,23 @@ export const PartnerDashboard: React.FC<{
                 {isApproved ? <ShieldCheck className="h-4 w-4 shrink-0" /> : <ShieldAlert className="h-4 w-4 shrink-0" />}
                 <span>
                   {isApproved
-                    ? `Verified GharSathi Partner · Commission rate: ${data?.profile.partnerProfile?.commissionRate ?? 18}%`
+                    ? `Verified GharBondhu Provider${pp?.cityName ? ` · ${pp.cityName}` : ''} · Default payout split: ${100 - (pp?.commissionRate ?? 20)}% you / ${pp?.commissionRate ?? 20}% platform`
                     : `Verification Status: ${approvalStatus}. An administrator must approve your account before jobs can be assigned.`}
                 </span>
               </div>
-              <StatusLabel status={approvalStatus} />
+              <div className="flex items-center gap-2">
+                <StatusLabel status={pp?.availabilityStatus || 'available'} />
+                <StatusLabel status={approvalStatus} />
+              </div>
             </div>
 
             {toast && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">{toast}</div>}
-            {error && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</div>}
+            {error && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex items-center justify-between gap-4">
+                <span>{error}</span>
+                <button type="button" onClick={() => setError('')} className="text-xs font-semibold underline">Dismiss</button>
+              </div>
+            )}
 
             {loading || !data ? (
               <div className="h-40 rounded-xl border border-slate-200 bg-white animate-pulse" />
@@ -281,7 +394,7 @@ export const PartnerDashboard: React.FC<{
                     {data.jobs.length === 0 ? (
                       <EmptyState
                         title="No jobs assigned yet"
-                        description="When the GharSathi Dibrugarh admin assigns a service visit to you, it will appear here."
+                        description={`When a GharBondhu ${pp?.cityName || 'local'} admin assigns a service visit matching your approved area and skills, it will appear here.`}
                       />
                     ) : (
                       data.jobs.map((job) => (
@@ -292,7 +405,10 @@ export const PartnerDashboard: React.FC<{
                                 {job.bookingCode} · {formatDateShort(job.preferredDate)} · {job.preferredSlot}
                               </p>
                               <h3 className="mt-1 font-display text-lg font-bold text-[#0F2342]">{job.serviceName}</h3>
-                              <p className="text-sm text-slate-600">{job.propertyLabel} — {job.propertyAddress}, {job.propertyLocality}</p>
+                              <p className="text-sm text-slate-600">
+                                {job.propertyLabel} — {job.propertyAddress}, {job.serviceAreaName || job.propertyLocality}
+                                {job.cityName ? `, ${job.cityName}` : ''}
+                              </p>
                               <p className="mt-1 text-xs text-slate-500">Customer: {job.customerName} ({job.customerPhone})</p>
                             </div>
                             <div className="text-right">
@@ -321,7 +437,7 @@ export const PartnerDashboard: React.FC<{
                                   onClick={() => setRejectingJob(job)}
                                   className="rounded-lg border border-rose-200 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50"
                                 >
-                                  Decline
+                                  Reject Job
                                 </button>
                               </>
                             )}
@@ -355,6 +471,150 @@ export const PartnerDashboard: React.FC<{
                   </div>
                 )}
 
+                {tab === 'coverage' && (
+                  <form onSubmit={handleSaveMarketplaceSettings} className="space-y-6">
+                    <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+                      <h2 className="font-display text-base font-bold text-[#0F2342]">Availability &amp; Working Hours</h2>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">Availability Status</label>
+                          <select
+                            value={availabilityStatus}
+                            onChange={(e) => setAvailabilityStatus(e.target.value as ProviderAvailabilityStatus)}
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                          >
+                            <option value="available">Available for bookings</option>
+                            <option value="busy">Busy (temporarily full)</option>
+                            <option value="offline">Offline</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">Working Hours</label>
+                          <input
+                            required
+                            value={workingHours}
+                            onChange={(e) => setWorkingHours(e.target.value)}
+                            placeholder="09:00 AM – 06:00 PM"
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="font-display text-base font-bold text-[#0F2342]">
+                          Service Areas {providerCity ? `in ${providerCity.name}` : ''}
+                        </h2>
+                        <span className="text-xs text-slate-500">New areas require admin approval before live dispatch</span>
+                      </div>
+                      {providerCity ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                          {providerCity.areas.map((a) => {
+                            const checked = selectedAreaIds.includes(a.id);
+                            const existing = pp?.serviceAreas?.find((sa) => sa.serviceAreaId === a.id);
+                            return (
+                              <label
+                                key={a.id}
+                                className={`flex items-start justify-between gap-2 rounded-xl border p-3 text-xs cursor-pointer ${
+                                  checked ? 'border-[#0F2342] bg-slate-50' : 'border-slate-200 hover:bg-slate-50'
+                                }`}
+                              >
+                                <span className="flex items-start gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleArea(a.id)}
+                                    className="mt-0.5 h-4 w-4 rounded"
+                                  />
+                                  <span>
+                                    <span className="font-semibold text-[#0F2342] block">{a.name}</span>
+                                    <span className="text-slate-500 font-mono">{a.pincodes.join(', ')}</span>
+                                  </span>
+                                </span>
+                                {existing && <StatusLabel status={existing.approvalStatus} />}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="text-sm text-slate-500">Your account is pending city assignment by a Super Admin.</p>
+                      )}
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+                      <h2 className="font-display text-base font-bold text-[#0F2342]">Services Offered &amp; Pricing</h2>
+                      <div className="divide-y divide-slate-100 max-h-[26rem] overflow-y-auto pr-1">
+                        {catalog.services.map((s) => {
+                          const draft = serviceDrafts[s.id] || {
+                            enabled: false,
+                            customPrice: String(s.basePrice),
+                            pricingType: s.pricingType,
+                          };
+                          return (
+                            <div key={s.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                              <label className="flex items-center gap-2.5 min-w-[220px] flex-1 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={draft.enabled}
+                                  onChange={(e) =>
+                                    setServiceDrafts((prev) => ({
+                                      ...prev,
+                                      [s.id]: { ...draft, enabled: e.target.checked },
+                                    }))
+                                  }
+                                  className="h-4 w-4 rounded"
+                                />
+                                <span>
+                                  <span className="text-sm font-semibold text-[#0F2342] block">{s.name}</span>
+                                  <span className="text-[11px] text-slate-500">{s.category}</span>
+                                </span>
+                              </label>
+                              {draft.enabled && (
+                                <div className="flex items-center gap-2">
+                                  <select
+                                    value={draft.pricingType}
+                                    onChange={(e) =>
+                                      setServiceDrafts((prev) => ({
+                                        ...prev,
+                                        [s.id]: { ...draft, pricingType: e.target.value as PricingType },
+                                      }))
+                                    }
+                                    className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
+                                  >
+                                    <option value="fixed">Fixed</option>
+                                    <option value="quotation">Quotation</option>
+                                  </select>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={draft.customPrice}
+                                    onChange={(e) =>
+                                      setServiceDrafts((prev) => ({
+                                        ...prev,
+                                        [s.id]: { ...draft, customPrice: e.target.value },
+                                      }))
+                                    }
+                                    placeholder="₹"
+                                    className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="rounded-lg bg-[#EA580C] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#C2410C]"
+                    >
+                      Save Coverage &amp; Pricing
+                    </button>
+                  </form>
+                )}
+
                 {tab === 'inspections' && (
                   <div className="space-y-6">
                     {isApproved && assignedPropertyChoices.length > 0 && (
@@ -378,52 +638,131 @@ export const PartnerDashboard: React.FC<{
                 )}
 
                 {tab === 'earnings' && (
-                  <div className="space-y-5">
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="space-y-6">
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                       <div className="rounded-xl border border-slate-200 bg-white p-5">
-                        <p className="text-xs text-slate-500">Total Net Earnings</p>
-                        <p className="mt-1 font-mono text-2xl font-bold text-[#0F2342] tabular-nums">{formatINR(totalEarned)}</p>
+                        <p className="text-xs text-slate-500">Gross Job Value</p>
+                        <p className="mt-1 font-mono text-xl font-bold text-[#0F2342] tabular-nums">{formatINR(totalGross)}</p>
                       </div>
                       <div className="rounded-xl border border-slate-200 bg-white p-5">
-                        <p className="text-xs text-slate-500">Paid Out</p>
-                        <p className="mt-1 font-mono text-2xl font-bold text-emerald-700 tabular-nums">{formatINR(totalPaid)}</p>
+                        <p className="text-xs text-slate-500">Platform Commission</p>
+                        <p className="mt-1 font-mono text-xl font-bold text-slate-600 tabular-nums">{formatINR(totalPlatformFee)}</p>
                       </div>
                       <div className="rounded-xl border border-slate-200 bg-white p-5">
-                        <p className="text-xs text-slate-500">Pending Payout</p>
-                        <p className="mt-1 font-mono text-2xl font-bold text-[#EA580C] tabular-nums">{formatINR(totalEarned - totalPaid)}</p>
+                        <p className="text-xs text-slate-500">Your Net Earnings</p>
+                        <p className="mt-1 font-mono text-xl font-bold text-[#0F2342] tabular-nums">{formatINR(totalEarned)}</p>
+                      </div>
+                      <div className="rounded-xl border border-slate-200 bg-white p-5">
+                        <p className="text-xs text-slate-500">Pending Settlement</p>
+                        <p className="mt-1 font-mono text-xl font-bold text-[#EA580C] tabular-nums">{formatINR(totalEarned - totalPaid)}</p>
                       </div>
                     </div>
 
-                    {data.commissions.length === 0 ? (
-                      <EmptyState title="No commission records yet" description="Completed jobs automatically create a transparent payout record." />
-                    ) : (
-                      <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                        <table className="w-full text-left text-sm">
-                          <thead className="bg-slate-50 text-xs text-slate-500">
-                            <tr>
-                              <th className="px-5 py-3 font-semibold">Booking</th>
-                              <th className="px-5 py-3 font-semibold">Service</th>
-                              <th className="px-5 py-3 font-semibold">Gross</th>
-                              <th className="px-5 py-3 font-semibold">Platform Fee</th>
-                              <th className="px-5 py-3 font-semibold">Net Payout</th>
-                              <th className="px-5 py-3 font-semibold">Status</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {data.commissions.map((c) => (
-                              <tr key={c.id}>
-                                <td className="px-5 py-3 font-mono text-xs">{c.bookingCode}</td>
-                                <td className="px-5 py-3 text-slate-700">{c.serviceName}</td>
-                                <td className="px-5 py-3 font-mono tabular-nums">{formatINR(c.grossAmount)}</td>
-                                <td className="px-5 py-3 font-mono tabular-nums text-slate-500">
-                                  {formatINR(c.platformFee)} ({c.commissionRate}%)
-                                </td>
-                                <td className="px-5 py-3 font-mono tabular-nums font-bold text-[#0F2342]">{formatINR(c.partnerPayout)}</td>
-                                <td className="px-5 py-3"><StatusLabel status={c.payoutStatus} /></td>
+                    <div className="space-y-3">
+                      <h2 className="font-display text-base font-bold text-[#0F2342]">Job Earnings Breakdown</h2>
+                      {earningsList.length === 0 ? (
+                        <EmptyState title="No earnings recorded yet" description="Completed jobs automatically calculate your net payout using the active commission rule (default 80% provider / 20% platform)." />
+                      ) : (
+                        <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
+                          <table className="w-full text-left text-sm">
+                            <thead className="bg-slate-50 text-xs text-slate-500">
+                              <tr>
+                                <th className="px-4 py-3 font-semibold">Booking</th>
+                                <th className="px-4 py-3 font-semibold">Service</th>
+                                <th className="px-4 py-3 font-semibold">Gross</th>
+                                <th className="px-4 py-3 font-semibold">Commission</th>
+                                <th className="px-4 py-3 font-semibold">Net Earning</th>
+                                <th className="px-4 py-3 font-semibold">Status</th>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {earningsList.map((e) => (
+                                <tr key={e.id}>
+                                  <td className="px-4 py-3 font-mono text-xs">{e.bookingCode}</td>
+                                  <td className="px-4 py-3">
+                                    <div className="text-slate-800">{e.serviceName}</div>
+                                    <div className="text-[11px] text-slate-500">{e.commissionRuleDesc}</div>
+                                  </td>
+                                  <td className="px-4 py-3 font-mono tabular-nums">{formatINR(e.grossAmount)}</td>
+                                  <td className="px-4 py-3 font-mono tabular-nums text-slate-500">
+                                    {formatINR(e.platformCommission)} ({e.platformPercent}%)
+                                  </td>
+                                  <td className="px-4 py-3 font-mono tabular-nums font-bold text-[#0F2342]">{formatINR(e.providerEarning)}</td>
+                                  <td className="px-4 py-3">
+                                    <div className="flex flex-col gap-1 items-start">
+                                      <StatusLabel status={e.paymentStatus} />
+                                      <span className="text-[10px] text-slate-500">{e.commissionStatus}</span>
+                                    </div>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-3">
+                      <h2 className="font-display text-base font-bold text-[#0F2342]">Confirmed Payout History</h2>
+                      {(data.payouts || []).length === 0 ? (
+                        <p className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-500">
+                          No payouts settled yet. Payouts appear here only after an admin enters a confirmed UTR/bank transfer reference.
+                        </p>
+                      ) : (
+                        <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
+                          <table className="w-full text-left text-sm">
+                            <thead className="bg-slate-50 text-xs text-slate-500">
+                              <tr>
+                                <th className="px-4 py-3 font-semibold">Date</th>
+                                <th className="px-4 py-3 font-semibold">Method</th>
+                                <th className="px-4 py-3 font-semibold">Reference</th>
+                                <th className="px-4 py-3 font-semibold">Amount</th>
+                                <th className="px-4 py-3 font-semibold">Confirmed By</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {data.payouts.map((po) => (
+                                <tr key={po.id}>
+                                  <td className="px-4 py-3 font-mono text-xs">{formatDateShort(po.paidAt)}</td>
+                                  <td className="px-4 py-3 uppercase text-xs font-semibold text-slate-700">{po.paymentMethod.replace('_', ' ')}</td>
+                                  <td className="px-4 py-3 font-mono text-xs text-[#0F2342]">{po.paymentReference}</td>
+                                  <td className="px-4 py-3 font-mono font-bold text-emerald-700 tabular-nums">{formatINR(po.amount)}</td>
+                                  <td className="px-4 py-3 text-xs text-slate-600">{po.confirmedByName}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {tab === 'reviews' && (
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-slate-200 bg-white p-5 flex items-center gap-4">
+                      <div className="text-3xl font-display font-bold text-[#0F2342]">
+                        {pp?.ratingAvg ? pp.ratingAvg.toFixed(1) : '—'}
+                      </div>
+                      <div>
+                        <p className="text-sm font-semibold text-[#0F2342]">Customer Rating</p>
+                        <p className="text-xs text-slate-500">{pp?.ratingCount || data.reviews?.length || 0} verified review(s)</p>
+                      </div>
+                    </div>
+                    {(data.reviews || []).length === 0 ? (
+                      <EmptyState title="No reviews yet" description="Completed jobs reviewed by customers will show up here." />
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {data.reviews.map((r) => (
+                          <div key={`${r.bookingCode}-${r.createdAt}`} className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-semibold text-[#0F2342]">{r.customerName}</span>
+                              <span className="font-mono font-bold text-[#EA580C]">★ {r.rating}/5</span>
+                            </div>
+                            <p className="text-xs text-slate-500">{r.serviceName} · {r.bookingCode}</p>
+                            <p className="text-sm text-slate-700">{r.comment || 'Rated without comment.'}</p>
+                          </div>
+                        ))}
                       </div>
                     )}
                   </div>
@@ -431,16 +770,24 @@ export const PartnerDashboard: React.FC<{
 
                 {tab === 'profile' && (
                   <form onSubmit={handleSaveProfile} className="max-w-xl rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-                    <h2 className="font-display text-lg font-bold text-[#0F2342]">Partner Profile</h2>
-                    <div className="text-xs text-slate-500">
-                      ID Proof: {data.profile.partnerProfile?.idProofType} (••••{data.profile.partnerProfile?.idProofLast4}) · {data.profile.partnerProfile?.experienceYears} yrs experience
+                    <h2 className="font-display text-lg font-bold text-[#0F2342]">Provider Profile</h2>
+                    <div className="text-xs text-slate-500 space-y-1">
+                      <p>City: <strong className="text-[#0F2342]">{pp?.cityName || 'Unassigned'}</strong></p>
+                      <p>ID Proof: {pp?.idProofType} (••••{pp?.idProofLast4}) · {pp?.experienceYears} yrs experience</p>
+                      {(pp?.bankAccountLast4 || pp?.upiId) && (
+                        <p>
+                          Payout details: {pp?.bankAccountLast4 ? `Bank ••••${pp.bankAccountLast4} (${pp.ifscCode})` : ''}
+                          {pp?.bankAccountLast4 && pp?.upiId ? ' · ' : ''}
+                          {pp?.upiId ? `UPI ${pp.upiId}` : ''}
+                        </p>
+                      )}
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1">Primary Skill</label>
                       <input value={skill} onChange={(e) => setSkill(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
                     </div>
                     <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">Service Areas in Dibrugarh</label>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Service Locality Summary</label>
                       <input value={area} onChange={(e) => setArea(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
                     </div>
                     <div>
@@ -459,15 +806,15 @@ export const PartnerDashboard: React.FC<{
       </div>
 
       {/* Mobile Bottom Nav */}
-      <nav className="lg:hidden fixed inset-x-0 bottom-0 z-30 flex items-center justify-around border-t border-slate-200 bg-white h-16">
-        {navItems.map((item) => {
+      <nav className="lg:hidden fixed inset-x-0 bottom-0 z-30 flex items-center justify-around border-t border-slate-200 bg-white min-h-16 pb-[env(safe-area-inset-bottom)]">
+        {navItems.slice(0, 5).map((item) => {
           const Icon = item.icon;
           return (
             <button
               key={item.id}
               type="button"
               onClick={() => setTab(item.id)}
-              className={`flex flex-col items-center gap-0.5 px-3 py-1 text-[10px] font-semibold ${
+              className={`flex flex-col items-center gap-0.5 px-2 py-1 text-[10px] font-semibold ${
                 tab === item.id ? 'text-[#EA580C]' : 'text-slate-500'
               }`}
             >
@@ -519,7 +866,7 @@ export const PartnerDashboard: React.FC<{
       </Modal>
 
       {/* Reject Job Modal */}
-      <Modal open={Boolean(rejectingJob)} onClose={() => setRejectingJob(null)} title="Decline Job Assignment">
+      <Modal open={Boolean(rejectingJob)} onClose={() => setRejectingJob(null)} title="Reject Job Assignment">
         <form onSubmit={handleReject} className="space-y-4">
           <textarea
             required
@@ -530,7 +877,7 @@ export const PartnerDashboard: React.FC<{
             className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
           />
           <button type="submit" className="w-full rounded-lg bg-rose-600 py-2.5 text-sm font-semibold text-white hover:bg-rose-700">
-            Confirm Decline
+            Confirm Reject
           </button>
         </form>
       </Modal>

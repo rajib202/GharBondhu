@@ -5,6 +5,13 @@ import type {
   AdminOverviewStats,
   BookingRecord,
   BookingStatus,
+  CityAdminPermissions,
+  CityAdminRecord,
+  CityRecord,
+  CityRevenueSummary,
+  CityServicePricingRecord,
+  CommissionRuleRecord,
+  CommissionScope,
   ComplaintRecord,
   ComplaintStatus,
   InspectionCondition,
@@ -14,15 +21,39 @@ import type {
   PartnerApprovalStatus,
   PartnerCommissionRecord,
   PaymentMethod,
+  PayoutMethod,
+  PricingType,
   PropertyRecord,
+  ProviderAvailabilitySlot,
+  ProviderAvailabilityStatus,
+  ProviderEarningRecord,
+  ProviderPayoutRecord,
+  ProviderServiceAreaRecord,
+  ProviderServiceOffer,
+  ProviderSuggestion,
+  PublicProviderCard,
   SafeUser,
+  ServiceAreaRecord,
+  ServiceAreaRequestRecord,
+  ServiceAreaRequestStatus,
   ServiceRecord,
+  StateRecord,
   SubscriptionPlanRecord,
   SubscriptionRecord,
   SubscriptionStatus,
   UserRole,
 } from '../../src/shared/types.ts';
 import { ADMIN_ENV, BCRYPT_ROUNDS, formatDateISO, formatDateOnly } from '../config.ts';
+import {
+  DEFAULT_PLATFORM_COMMISSION_PERCENT,
+  INITIAL_CITIES,
+  INITIAL_COMMISSION_RULES,
+  INITIAL_MARKETPLACE_SERVICES,
+  INITIAL_STATES,
+  computeDefaultCityPrice,
+  resolveCommissionRule,
+  slugify,
+} from './marketplaceData.ts';
 
 interface InternalUser extends SafeUser {
   passwordHash: string;
@@ -41,159 +72,6 @@ const IMAGE_PLUMBING = '/src/assets/images/service_plumbing_electrical_179765657
 const IMAGE_WATCH = '/src/assets/images/partner_property_care_1797656575296.jpg';
 const IMAGE_HERO = '/src/assets/images/hero_dibrugarh_home_1797656572749.jpg';
 
-const INITIAL_SERVICES: ServiceRecord[] = [
-  {
-    id: 1,
-    slug: 'property-inspection',
-    name: 'Property Inspection',
-    category: 'Property Care',
-    summary: 'Structured 10-point checkup with photographs and a written condition report.',
-    description:
-      'Ideal for outstation and NRI homeowners in Dibrugarh. Covers doors, windows, dampness, water leakage, visible electrical panels, plumbing joints, cleanliness, and perimeter security with time-stamped photos.',
-    basePrice: 899,
-    priceUnit: 'per visit',
-    durationLabel: '90 mins',
-    isActive: true,
-    sortOrder: 1,
-    imageUrl: IMAGE_INSPECTION,
-  },
-  {
-    id: 2,
-    slug: 'monthly-property-watch',
-    name: 'Monthly Property Watch',
-    category: 'Property Care',
-    summary: 'Scheduled monthly site visits, ventilation, meter readings, and photo updates.',
-    description:
-      'Dedicated local field caretaker visits your locked home or plot in Dibrugarh every month, checks locks and drainage, airs out rooms, records electricity meter readings, and shares an inspection report.',
-    basePrice: 699,
-    priceUnit: 'per month',
-    durationLabel: 'Monthly',
-    isActive: true,
-    sortOrder: 2,
-    imageUrl: IMAGE_WATCH,
-  },
-  {
-    id: 3,
-    slug: 'complete-property-management',
-    name: 'Complete Property Management',
-    category: 'Property Care',
-    summary: 'End-to-end upkeep, vendor coordination, tenant checks, and rent readiness.',
-    description:
-      'Comprehensive care for residential and rental owners. Includes regular inspections, preventive maintenance scheduling, tenant move-in documentation, bill reminders, and priority repairs.',
-    basePrice: 1999,
-    priceUnit: 'per month',
-    durationLabel: 'Ongoing',
-    isActive: true,
-    sortOrder: 3,
-    imageUrl: IMAGE_HERO,
-  },
-  {
-    id: 4,
-    slug: 'plumbing',
-    name: 'Plumbing',
-    category: 'Repairs & Maintenance',
-    summary: 'Leak repairs, tap replacements, pipeline flushing, and bathroom fixture fitting.',
-    description:
-      'Verified Dibrugarh plumbers for overhead tank overflow fixes, concealed leak detection, commode and sink servicing, motor valve repairs, and new bathroom fitting installations.',
-    basePrice: 399,
-    priceUnit: 'starting',
-    durationLabel: '1–2 hrs',
-    isActive: true,
-    sortOrder: 4,
-    imageUrl: IMAGE_PLUMBING,
-  },
-  {
-    id: 5,
-    slug: 'electrical-repairs',
-    name: 'Electrical Repairs',
-    category: 'Repairs & Maintenance',
-    summary: 'MCB faults, switchboard replacement, inverter wiring, and appliance points.',
-    description:
-      'Licensed local electricians addressing short circuits, earthing checks, ceiling fan installation, LED lighting upgrades, distribution board servicing, and surge protection.',
-    basePrice: 349,
-    priceUnit: 'starting',
-    durationLabel: '1–2 hrs',
-    isActive: true,
-    sortOrder: 5,
-    imageUrl: null,
-  },
-  {
-    id: 6,
-    slug: 'ac-servicing',
-    name: 'AC Servicing',
-    category: 'Appliances & Cooling',
-    summary: 'Foam-jet coil cleaning, drain clearance, filter wash, and cooling check.',
-    description:
-      'Thorough servicing for split and window ACs built for humid Assam summers. Includes indoor/outdoor unit jet cleaning, condenser fin inspection, and gas pressure diagnosis.',
-    basePrice: 599,
-    priceUnit: 'per unit',
-    durationLabel: '60 mins',
-    isActive: true,
-    sortOrder: 6,
-    imageUrl: IMAGE_AC,
-  },
-  {
-    id: 7,
-    slug: 'home-cleaning',
-    name: 'Home Cleaning',
-    category: 'Cleaning',
-    summary: 'Deep floor scrubbing, kitchen degreasing, bathroom descaling, and balcony wash.',
-    description:
-      'Trained crew equipped with safe cleaning agents for occupied or vacant flats and bungalows across Graham Bazar, Chowkidinghee, Boiragimoth, and surrounding localities.',
-    basePrice: 1499,
-    priceUnit: 'starting',
-    durationLabel: '3–5 hrs',
-    isActive: true,
-    sortOrder: 7,
-    imageUrl: IMAGE_CLEANING,
-  },
-  {
-    id: 8,
-    slug: 'painting',
-    name: 'Painting',
-    category: 'Renovation',
-    summary: 'Interior wall repainting, dampness primer treatment, and exterior touch-ups.',
-    description:
-      'Moisture-resistant primers and smooth emulsion finishes tailored for Dibrugarh monsoon conditions. Includes surface sanding, crack filling, masking, and tidy post-job cleanup.',
-    basePrice: 18,
-    priceUnit: 'per sq ft',
-    durationLabel: 'Project',
-    isActive: true,
-    sortOrder: 8,
-    imageUrl: null,
-  },
-  {
-    id: 9,
-    slug: 'appliance-repair',
-    name: 'Appliance Repair',
-    category: 'Appliances & Cooling',
-    summary: 'Servicing for washing machines, refrigerators, geysers, and RO purifiers.',
-    description:
-      'Transparent doorstep diagnosis and repair for everyday household appliances with upfront labour pricing before work begins.',
-    basePrice: 449,
-    priceUnit: 'inspection',
-    durationLabel: '1–2 hrs',
-    isActive: true,
-    sortOrder: 9,
-    imageUrl: null,
-  },
-  {
-    id: 10,
-    slug: 'rental-move-prep',
-    name: 'Rental Move-in / Move-out Preparation',
-    category: 'Property Care',
-    summary: 'Handover cleaning, minor repairs, paint touch-up, and photo inventory report.',
-    description:
-      'Prepare your flat or house quickly between tenancies. Combines deep cleaning, plumbing and electrical checks, key handover checklist, and baseline condition photos.',
-    basePrice: 2499,
-    priceUnit: 'starting',
-    durationLabel: 'Full day',
-    isActive: true,
-    sortOrder: 10,
-    imageUrl: null,
-  },
-];
-
 const INITIAL_PLANS: SubscriptionPlanRecord[] = [
   {
     id: 1,
@@ -204,9 +82,9 @@ const INITIAL_PLANS: SubscriptionPlanRecord[] = [
     priceMax: 999,
     defaultMonthlyPrice: 699,
     features: [
-      '1 scheduled site visit every month by a verified inspector',
+      '1 scheduled site visit every month by a verified local inspector',
       'Doors, locks, windows, and roof/ceiling leakage check',
-      'Written inspection report with site photographs',
+      'Written inspection report with timestamped site photographs',
       'Electricity & water meter snapshot on your dashboard',
       'Direct WhatsApp desk for urgent site follow-ups',
     ],
@@ -231,24 +109,54 @@ const INITIAL_PLANS: SubscriptionPlanRecord[] = [
   },
 ];
 
+function defaultWeeklySlots(hours = '08:00 - 19:00'): ProviderAvailabilitySlot[] {
+  const [rawStart, rawEnd] = hours.split('-').map((s) => s.trim());
+  const startTime = /^\d{2}:\d{2}$/.test(rawStart || '') ? rawStart : '08:00';
+  const endTime = /^\d{2}:\d{2}$/.test(rawEnd || '') ? rawEnd : '19:00';
+  return [1, 2, 3, 4, 5, 6, 0].map((dayOfWeek) => ({
+    dayOfWeek,
+    startTime,
+    endTime,
+    isAvailable: dayOfWeek !== 0,
+  }));
+}
+
 export class DemoDataStore {
   readonly mode: 'demo' = 'demo';
   private nextId = {
-    user: 10,
-    property: 10,
-    service: 20,
-    booking: 10,
-    history: 40,
-    subscription: 10,
-    inspection: 10,
-    photo: 20,
-    invoice: 10,
-    payment: 10,
-    commission: 10,
-    notification: 20,
-    complaint: 10,
-    log: 20,
+    state: 5,
+    city: 20,
+    area: 900,
+    user: 20,
+    property: 20,
+    service: 50,
+    booking: 20,
+    history: 60,
+    subscription: 20,
+    inspection: 20,
+    photo: 30,
+    invoice: 20,
+    payment: 20,
+    commission: 20,
+    commissionRule: 20,
+    earning: 20,
+    payout: 20,
+    areaRequest: 20,
+    cityAdmin: 20,
+    notification: 40,
+    complaint: 20,
+    log: 40,
   };
+
+  states: StateRecord[] = [];
+  cities: CityRecord[] = [];
+  cityServices = new Map<string, boolean>(); // `${cityId}:${serviceId}` -> isAvailable
+  cityServicePricing = new Map<string, { startingPrice: number; pricingType: PricingType }>();
+  cityAdmins: CityAdminRecord[] = [];
+  commissionRules: CommissionRuleRecord[] = [];
+  providerEarnings: ProviderEarningRecord[] = [];
+  providerPayouts: ProviderPayoutRecord[] = [];
+  serviceAreaRequests: ServiceAreaRequestRecord[] = [];
 
   users: InternalUser[] = [];
   sessions = new Map<string, InternalSession>();
@@ -268,15 +176,49 @@ export class DemoDataStore {
     this.seed();
   }
 
+  private svcKey(cityId: number, serviceId: number) {
+    return `${cityId}:${serviceId}`;
+  }
+
+  private resolveImage(svc: ServiceRecord): string | null {
+    if (svc.slug === 'property-inspection' || svc.slug === 'rental-move-prep') return IMAGE_INSPECTION;
+    if (svc.slug === 'monthly-property-watch' || svc.slug === 'tenant-verification-visit') return IMAGE_WATCH;
+    if (svc.slug === 'complete-property-management' || svc.slug === 'moving-shifting-help' || svc.slug === 'garden-lawn-care') return IMAGE_HERO;
+    if (svc.category === 'HOME CLEANING' || svc.slug === 'pest-control') return IMAGE_CLEANING;
+    if (svc.slug === 'ac-servicing' || svc.slug === 'appliance-repair' || svc.slug === 'inverter-ups-service') return IMAGE_AC;
+    if (['plumbing', 'electrical-repairs', 'plumbing-tank-motor', 'geyser-installation', 'carpentry'].includes(svc.slug)) return IMAGE_PLUMBING;
+    return IMAGE_HERO;
+  }
+
   private seed() {
     const now = formatDateISO();
     const demoPassHash = bcrypt.hashSync('Demo@1234', 10);
 
-    this.services = INITIAL_SERVICES.map((s) => ({ ...s }));
+    this.states = INITIAL_STATES.map((s) => ({ ...s }));
+    this.cities = INITIAL_CITIES.map((c) => ({
+      ...c,
+      areas: c.areas.map((a) => ({ ...a, pincodes: [...a.pincodes] })),
+    }));
+    this.services = INITIAL_MARKETPLACE_SERVICES.map((s) => ({
+      ...s,
+      imageUrl: this.resolveImage(s),
+    }));
     this.plans = INITIAL_PLANS.map((p) => ({ ...p, features: [...p.features] }));
+    this.commissionRules = INITIAL_COMMISSION_RULES.map((r) => ({ ...r }));
 
-    // If ADMIN_EMAIL + ADMIN_PASSWORD env vars exist, seed admin immediately.
-    // Otherwise admin account is claimed via one-time inline setup form.
+    // Enable every service in every launch city with default city-specific pricing
+    for (const city of this.cities) {
+      for (const svc of this.services) {
+        const key = this.svcKey(city.id, svc.id);
+        this.cityServices.set(key, true);
+        this.cityServicePricing.set(key, {
+          startingPrice: computeDefaultCityPrice(city.slug, svc.basePrice, svc.pricingType),
+          pricingType: svc.pricingType,
+        });
+      }
+    }
+
+    // Super Admin from env (if configured)
     if (ADMIN_ENV.email && ADMIN_ENV.password) {
       this.users.push({
         id: 1,
@@ -290,7 +232,7 @@ export class DemoDataStore {
       });
     }
 
-    // Sample Customers (clearly labeled as preview/demo data in UI)
+    // Sample Customers (preserving existing IDs 2 & 3)
     this.users.push(
       {
         id: 2,
@@ -330,7 +272,7 @@ export class DemoDataStore {
           emergencyContact: 'Meera Saikia (+91 97060 11220)',
         },
       },
-      // Sample Service Partners
+      // Existing Service Partners (IDs 4 & 5) upgraded with multi-city fields
       {
         id: 4,
         fullName: 'Bikash Chetia',
@@ -341,15 +283,41 @@ export class DemoDataStore {
         createdAt: '2026-09-20T08:00:00.000Z',
         passwordHash: demoPassHash,
         partnerProfile: {
-          primarySkill: 'Property Inspection & Electrical',
+          cityId: 1,
+          cityName: 'Dibrugarh',
+          primarySkill: 'Property Inspection, AC & Electrical',
           experienceYears: 8,
-          serviceArea: 'Chowkidinghee, Milan Nagar, Boiragimoth',
+          serviceArea: 'Chowkidinghee, Milan Nagar, Boiragimoth, Graham Bazar',
+          serviceAreas: [
+            { cityId: 1, cityName: 'Dibrugarh', serviceAreaId: 101, serviceAreaName: 'Graham Bazar', approvalStatus: 'approved' },
+            { cityId: 1, cityName: 'Dibrugarh', serviceAreaId: 102, serviceAreaName: 'Chowkidinghee', approvalStatus: 'approved' },
+            { cityId: 1, cityName: 'Dibrugarh', serviceAreaId: 103, serviceAreaName: 'Boiragimoth', approvalStatus: 'approved' },
+            { cityId: 1, cityName: 'Dibrugarh', serviceAreaId: 104, serviceAreaName: 'Milan Nagar', approvalStatus: 'approved' },
+          ],
+          servicesOffered: [
+            { serviceId: 1, serviceName: 'Property Inspection', category: 'PROPERTY MANAGEMENT', customPrice: 899, pricingType: 'fixed', isActive: true },
+            { serviceId: 2, serviceName: 'Monthly Property Watch', category: 'PROPERTY MANAGEMENT', customPrice: 699, pricingType: 'fixed', isActive: true },
+            { serviceId: 4, serviceName: 'Plumbing', category: 'HOME MAINTENANCE', customPrice: 399, pricingType: 'fixed', isActive: true },
+            { serviceId: 5, serviceName: 'Electrical Repairs', category: 'HOME MAINTENANCE', customPrice: 349, pricingType: 'fixed', isActive: true },
+            { serviceId: 6, serviceName: 'AC Servicing', category: 'HOME MAINTENANCE', customPrice: 599, pricingType: 'fixed', isActive: true },
+          ],
           idProofType: 'Aadhaar',
           idProofLast4: '4821',
           approvalStatus: 'approved',
           verifiedAt: '2026-09-22T10:30:00.000Z',
-          commissionRate: 18,
+          commissionRate: 20,
           bio: 'Certified electrical supervisor and field inspector serving Dibrugarh residences for 8 years.',
+          profilePhotoUrl: IMAGE_WATCH,
+          bankAccountName: 'Bikash Chetia',
+          bankAccountLast4: '4419',
+          ifscCode: 'SBIN0000067',
+          upiId: 'bikash.chetia@okaxis',
+          workingHours: '08:00 - 19:00',
+          availabilityStatus: 'available',
+          availabilitySlots: defaultWeeklySlots('08:00 - 19:00'),
+          needsLocationReview: false,
+          ratingAvg: 4.9,
+          ratingCount: 14,
         },
       },
       {
@@ -362,18 +330,169 @@ export class DemoDataStore {
         createdAt: '2026-12-08T14:20:00.000Z',
         passwordHash: demoPassHash,
         partnerProfile: {
+          cityId: 1,
+          cityName: 'Dibrugarh',
           primarySkill: 'Plumbing & AC Servicing',
           experienceYears: 6,
-          serviceArea: 'Graham Bazar, Amolapatty, Mancotta',
+          serviceArea: 'Graham Bazar, AMC Road',
+          serviceAreas: [
+            { cityId: 1, cityName: 'Dibrugarh', serviceAreaId: 101, serviceAreaName: 'Graham Bazar', approvalStatus: 'pending' },
+            { cityId: 1, cityName: 'Dibrugarh', serviceAreaId: 105, serviceAreaName: 'AMC Road (Jalan Nagar)', approvalStatus: 'pending' },
+          ],
+          servicesOffered: [
+            { serviceId: 4, serviceName: 'Plumbing', category: 'HOME MAINTENANCE', customPrice: 379, pricingType: 'fixed', isActive: true },
+            { serviceId: 6, serviceName: 'AC Servicing', category: 'HOME MAINTENANCE', customPrice: 549, pricingType: 'fixed', isActive: true },
+          ],
           idProofType: 'PAN',
           idProofLast4: '934K',
           approvalStatus: 'pending',
           verifiedAt: null,
-          commissionRate: 18,
-          bio: 'Experienced split AC technician and residential plumber applying for GharSathi verification.',
+          commissionRate: 20,
+          bio: 'Experienced split AC technician and residential plumber applying for GharBondhu verification.',
+          profilePhotoUrl: null,
+          bankAccountName: 'Dipankar Hazarika',
+          bankAccountLast4: '7821',
+          ifscCode: 'HDFC0001245',
+          upiId: 'dipankar.h@ybl',
+          workingHours: '09:00 - 18:00',
+          availabilityStatus: 'available',
+          availabilitySlots: defaultWeeklySlots('09:00 - 18:00'),
+          needsLocationReview: false,
+          ratingAvg: 0,
+          ratingCount: 0,
+        },
+      },
+      // Multi-city providers in Guwahati & Jorhat
+      {
+        id: 6,
+        fullName: 'Pranjal Das',
+        email: 'pranjal.guwahati@example.in',
+        phone: '+91 98540 22119',
+        role: 'partner',
+        isActive: true,
+        createdAt: '2026-10-15T09:00:00.000Z',
+        passwordHash: demoPassHash,
+        partnerProfile: {
+          cityId: 2,
+          cityName: 'Guwahati',
+          primarySkill: 'Deep Cleaning & Pest Control',
+          experienceYears: 7,
+          serviceArea: 'Beltola, GS Road / Dispur, Six Mile, Zoo Road',
+          serviceAreas: [
+            { cityId: 2, cityName: 'Guwahati', serviceAreaId: 201, serviceAreaName: 'Beltola', approvalStatus: 'approved' },
+            { cityId: 2, cityName: 'Guwahati', serviceAreaId: 202, serviceAreaName: 'GS Road / Dispur', approvalStatus: 'approved' },
+            { cityId: 2, cityName: 'Guwahati', serviceAreaId: 203, serviceAreaName: 'Zoo Road', approvalStatus: 'approved' },
+            { cityId: 2, cityName: 'Guwahati', serviceAreaId: 204, serviceAreaName: 'Six Mile', approvalStatus: 'approved' },
+          ],
+          servicesOffered: [
+            { serviceId: 7, serviceName: 'Full Home Deep Cleaning', category: 'HOME CLEANING', customPrice: 1725, pricingType: 'fixed', isActive: true },
+            { serviceId: 16, serviceName: 'Bathroom Deep Cleaning', category: 'HOME CLEANING', customPrice: 630, pricingType: 'fixed', isActive: true },
+            { serviceId: 17, serviceName: 'Kitchen Deep Cleaning', category: 'HOME CLEANING', customPrice: 1380, pricingType: 'fixed', isActive: true },
+            { serviceId: 20, serviceName: 'Home Pest Control', category: 'OTHER SERVICES', customPrice: 1149, pricingType: 'fixed', isActive: true },
+          ],
+          idProofType: 'Aadhaar',
+          idProofLast4: '7190',
+          approvalStatus: 'approved',
+          verifiedAt: '2026-10-16T11:00:00.000Z',
+          commissionRate: 20,
+          bio: 'Leads a 4-person eco-safe residential deep cleaning and sanitization team across Guwahati.',
+          profilePhotoUrl: IMAGE_CLEANING,
+          bankAccountName: 'Pranjal Das',
+          bankAccountLast4: '6012',
+          ifscCode: 'ICIC0000842',
+          upiId: 'pranjal.clean@okicici',
+          workingHours: '08:30 - 18:30',
+          availabilityStatus: 'available',
+          availabilitySlots: defaultWeeklySlots('08:30 - 18:30'),
+          needsLocationReview: false,
+          ratingAvg: 4.8,
+          ratingCount: 22,
+        },
+      },
+      {
+        id: 7,
+        fullName: 'Himanshu Bora',
+        email: 'himanshu.jorhat@example.in',
+        phone: '+91 97070 88221',
+        role: 'partner',
+        isActive: true,
+        createdAt: '2026-11-01T08:30:00.000Z',
+        passwordHash: demoPassHash,
+        partnerProfile: {
+          cityId: 3,
+          cityName: 'Jorhat',
+          primarySkill: 'Property Inspection, Plumbing & Painting',
+          experienceYears: 9,
+          serviceArea: 'Gar-Ali, Rowriah, AT Road, Bongal Pukhuri',
+          serviceAreas: [
+            { cityId: 3, cityName: 'Jorhat', serviceAreaId: 301, serviceAreaName: 'Gar-Ali', approvalStatus: 'approved' },
+            { cityId: 3, cityName: 'Jorhat', serviceAreaId: 302, serviceAreaName: 'Rowriah', approvalStatus: 'approved' },
+            { cityId: 3, cityName: 'Jorhat', serviceAreaId: 303, serviceAreaName: 'AT Road', approvalStatus: 'approved' },
+            { cityId: 3, cityName: 'Jorhat', serviceAreaId: 304, serviceAreaName: 'Bongal Pukhuri', approvalStatus: 'approved' },
+          ],
+          servicesOffered: [
+            { serviceId: 1, serviceName: 'Property Inspection', category: 'PROPERTY MANAGEMENT', customPrice: 899, pricingType: 'fixed', isActive: true },
+            { serviceId: 4, serviceName: 'Plumbing', category: 'HOME MAINTENANCE', customPrice: 399, pricingType: 'fixed', isActive: true },
+            { serviceId: 8, serviceName: 'Painting', category: 'HOME MAINTENANCE', customPrice: 18, pricingType: 'quotation', isActive: true },
+            { serviceId: 11, serviceName: 'Carpentry & Woodwork', category: 'HOME MAINTENANCE', customPrice: 449, pricingType: 'fixed', isActive: true },
+          ],
+          idProofType: 'Aadhaar',
+          idProofLast4: '3304',
+          approvalStatus: 'approved',
+          verifiedAt: '2026-11-02T14:00:00.000Z',
+          commissionRate: 20,
+          bio: 'Trusted property caretaker and maintenance specialist covering all major neighborhoods in Jorhat.',
+          profilePhotoUrl: IMAGE_PLUMBING,
+          bankAccountName: 'Himanshu Bora',
+          bankAccountLast4: '9104',
+          ifscCode: 'SBIN0000104',
+          upiId: 'himanshu.jorhat@sbi',
+          workingHours: '08:00 - 19:00',
+          availabilityStatus: 'available',
+          availabilitySlots: defaultWeeklySlots('08:00 - 19:00'),
+          needsLocationReview: false,
+          ratingAvg: 4.9,
+          ratingCount: 11,
+        },
+      },
+      // Demo City Admin (strictly scoped to Guwahati only!)
+      {
+        id: 8,
+        fullName: 'Nandita Kalita',
+        email: 'guwahati.admin@example.in',
+        phone: '+91 98641 90011',
+        role: 'city_admin',
+        isActive: true,
+        createdAt: '2026-11-10T09:00:00.000Z',
+        passwordHash: demoPassHash,
+        cityAdminProfile: {
+          cityId: 2,
+          cityName: 'Guwahati',
+          permissions: {
+            canApproveProviders: true,
+            canManagePricing: false,
+            canManageComplaints: true,
+          },
         },
       }
     );
+
+    this.cityAdmins.push({
+      id: 1,
+      userId: 8,
+      fullName: 'Nandita Kalita',
+      email: 'guwahati.admin@example.in',
+      phone: '+91 98641 90011',
+      cityId: 2,
+      cityName: 'Guwahati',
+      permissions: {
+        canApproveProviders: true,
+        canManagePricing: false,
+        canManageComplaints: true,
+      },
+      isActive: true,
+      createdAt: '2026-11-10T09:00:00.000Z',
+    });
 
     this.properties.push(
       {
@@ -388,9 +507,13 @@ export class DemoDataStore {
         addressLine: 'House 14, Milan Nagar Lane 2, Near Durga Puja Field',
         locality: 'Milan Nagar',
         city: 'Dibrugarh',
+        cityId: 1,
+        serviceAreaId: 104,
+        serviceAreaName: 'Milan Nagar',
         pincode: '786003',
-        notes: 'Keys held at GharSathi Dibrugarh office. Main gate padlock code shared on call.',
+        notes: 'Keys held at GharBondhu Dibrugarh office. Main gate padlock code shared on call.',
         photoUrl: IMAGE_HERO,
+        needsLocationReview: false,
         createdAt: '2026-10-14T10:00:00.000Z',
       },
       {
@@ -405,9 +528,13 @@ export class DemoDataStore {
         addressLine: 'Flat 3B, Brahmaputra Residency, Chowkidinghee',
         locality: 'Chowkidinghee',
         city: 'Dibrugarh',
+        cityId: 1,
+        serviceAreaId: 102,
+        serviceAreaName: 'Chowkidinghee',
         pincode: '786001',
         notes: 'Coordinate with tenant before scheduled visit.',
         photoUrl: IMAGE_CLEANING,
+        needsLocationReview: false,
         createdAt: '2026-11-05T12:10:00.000Z',
       }
     );
@@ -415,7 +542,7 @@ export class DemoDataStore {
     this.bookings.push(
       {
         id: 1,
-        bookingCode: 'GS-2026-101',
+        bookingCode: 'GB-2026-101',
         customerId: 2,
         customerName: 'Ananya Baruah',
         customerPhone: '+91 98640 11223',
@@ -423,15 +550,21 @@ export class DemoDataStore {
         propertyLabel: 'Milan Nagar Ancestral Home',
         propertyAddress: 'House 14, Milan Nagar Lane 2',
         propertyLocality: 'Milan Nagar',
+        cityId: 1,
+        cityName: 'Dibrugarh',
+        serviceAreaId: 104,
+        serviceAreaName: 'Milan Nagar',
         serviceId: 1,
         serviceName: 'Property Inspection',
-        serviceCategory: 'Property Care',
+        serviceCategory: 'PROPERTY MANAGEMENT',
         assignedPartnerId: 4,
         assignedPartnerName: 'Bikash Chetia',
         preferredDate: '2026-12-10',
         preferredSlot: '10:00 AM – 12:00 PM',
         status: 'Completed',
         quotedAmount: 899,
+        pricingType: 'fixed',
+        needsLocationReview: false,
         customerNotes: 'Please inspect rear verandah wall for post-rain dampness.',
         completionNotes: 'Inspection completed. Minor hairline damp patch noted on rear verandah cornice. Main locks and electrical DB healthy.',
         beforePhotoUrl: IMAGE_INSPECTION,
@@ -454,7 +587,7 @@ export class DemoDataStore {
             bookingId: 1,
             fromStatus: 'Pending',
             toStatus: 'Confirmed',
-            changedByName: 'GharSathi Operations',
+            changedByName: 'GharBondhu Operations',
             changedByRole: 'admin',
             note: 'Date and slot confirmed',
             changedAt: '2026-12-06T12:00:00.000Z',
@@ -464,7 +597,7 @@ export class DemoDataStore {
             bookingId: 1,
             fromStatus: 'Confirmed',
             toStatus: 'Partner Assigned',
-            changedByName: 'GharSathi Operations',
+            changedByName: 'GharBondhu Operations',
             changedByRole: 'admin',
             note: 'Assigned to Bikash Chetia',
             changedAt: '2026-12-07T09:15:00.000Z',
@@ -508,7 +641,7 @@ export class DemoDataStore {
       },
       {
         id: 2,
-        bookingCode: 'GS-2026-102',
+        bookingCode: 'GB-2026-102',
         customerId: 3,
         customerName: 'Rohan Saikia',
         customerPhone: '+91 97060 33445',
@@ -516,15 +649,21 @@ export class DemoDataStore {
         propertyLabel: 'Chowkidinghee 2BHK Rental Flat',
         propertyAddress: 'Flat 3B, Brahmaputra Residency',
         propertyLocality: 'Chowkidinghee',
+        cityId: 1,
+        cityName: 'Dibrugarh',
+        serviceAreaId: 102,
+        serviceAreaName: 'Chowkidinghee',
         serviceId: 6,
         serviceName: 'AC Servicing',
-        serviceCategory: 'Appliances & Cooling',
+        serviceCategory: 'HOME MAINTENANCE',
         assignedPartnerId: 4,
         assignedPartnerName: 'Bikash Chetia',
         preferredDate: '2026-12-20',
         preferredSlot: '02:00 PM – 04:00 PM',
         status: 'Partner Assigned',
         quotedAmount: 599,
+        pricingType: 'fixed',
+        needsLocationReview: false,
         customerNotes: 'Master bedroom 1.5T split AC foam-jet wash.',
         completionNotes: '',
         beforePhotoUrl: null,
@@ -547,7 +686,7 @@ export class DemoDataStore {
             bookingId: 2,
             fromStatus: 'Pending',
             toStatus: 'Partner Assigned',
-            changedByName: 'GharSathi Operations',
+            changedByName: 'GharBondhu Operations',
             changedByRole: 'admin',
             note: 'Assigned to Bikash Chetia',
             changedAt: '2026-12-17T09:00:00.000Z',
@@ -557,7 +696,7 @@ export class DemoDataStore {
       },
       {
         id: 3,
-        bookingCode: 'GS-2026-103',
+        bookingCode: 'GB-2026-103',
         customerId: 2,
         customerName: 'Ananya Baruah',
         customerPhone: '+91 98640 11223',
@@ -565,15 +704,21 @@ export class DemoDataStore {
         propertyLabel: 'Milan Nagar Ancestral Home',
         propertyAddress: 'House 14, Milan Nagar Lane 2',
         propertyLocality: 'Milan Nagar',
+        cityId: 1,
+        cityName: 'Dibrugarh',
+        serviceAreaId: 104,
+        serviceAreaName: 'Milan Nagar',
         serviceId: 4,
         serviceName: 'Plumbing',
-        serviceCategory: 'Repairs & Maintenance',
+        serviceCategory: 'HOME MAINTENANCE',
         assignedPartnerId: null,
         assignedPartnerName: null,
         preferredDate: '2026-12-22',
         preferredSlot: '09:00 AM – 11:00 AM',
         status: 'Pending',
         quotedAmount: 399,
+        pricingType: 'fixed',
+        needsLocationReview: false,
         customerNotes: 'Overhead tank float valve replacement needed before guests arrive.',
         completionNotes: '',
         beforePhotoUrl: null,
@@ -602,6 +747,8 @@ export class DemoDataStore {
       customerName: 'Ananya Baruah',
       propertyId: 1,
       propertyLabel: 'Milan Nagar Ancestral Home',
+      cityId: 1,
+      cityName: 'Dibrugarh',
       planId: 1,
       planName: 'Property Watch',
       monthlyFee: 699,
@@ -619,6 +766,7 @@ export class DemoDataStore {
       propertyId: 1,
       propertyLabel: 'Milan Nagar Ancestral Home',
       propertyLocality: 'Milan Nagar',
+      cityName: 'Dibrugarh',
       customerId: 2,
       customerName: 'Ananya Baruah',
       inspectorId: 4,
@@ -659,7 +807,9 @@ export class DemoDataStore {
         customerName: 'Ananya Baruah',
         bookingId: 1,
         subscriptionId: null,
-        description: 'Property Inspection — Milan Nagar Ancestral Home (GS-2026-101)',
+        cityId: 1,
+        cityName: 'Dibrugarh',
+        description: 'Property Inspection — Milan Nagar Ancestral Home (GB-2026-101)',
         subtotal: 899,
         taxAmount: 0,
         totalAmount: 899,
@@ -676,7 +826,7 @@ export class DemoDataStore {
             method: 'upi_manual',
             utrOrReference: 'UPI434510293847',
             verificationStatus: 'Verified',
-            verifiedByName: 'GharSathi Operations',
+            verifiedByName: 'GharBondhu Operations',
             verifiedAt: '2026-12-10T16:00:00.000Z',
             notes: 'Verified via bank statement.',
             createdAt: '2026-12-10T14:20:00.000Z',
@@ -690,6 +840,8 @@ export class DemoDataStore {
         customerName: 'Ananya Baruah',
         bookingId: null,
         subscriptionId: 1,
+        cityId: 1,
+        cityName: 'Dibrugarh',
         description: 'Property Watch Subscription — December 2026',
         subtotal: 699,
         taxAmount: 0,
@@ -716,26 +868,80 @@ export class DemoDataStore {
       }
     );
 
+    this.providerPayouts.push({
+      id: 1,
+      providerId: 4,
+      providerName: 'Bikash Chetia',
+      cityId: 1,
+      cityName: 'Dibrugarh',
+      amount: 719,
+      paymentMethod: 'upi',
+      paymentReference: 'UPI634601992831',
+      confirmedByName: 'GharBondhu Operations',
+      notes: 'Settled GB-2026-101 payout (80/20 split)',
+      paidAt: '2026-12-12T10:00:00.000Z',
+    });
+
+    this.providerEarnings.push({
+      id: 1,
+      bookingId: 1,
+      bookingCode: 'GB-2026-101',
+      serviceName: 'Property Inspection',
+      providerId: 4,
+      providerName: 'Bikash Chetia',
+      cityId: 1,
+      cityName: 'Dibrugarh',
+      grossAmount: 899,
+      platformPercent: 20,
+      platformCommission: 180,
+      providerEarning: 719,
+      commissionRuleDesc: 'Default Marketplace Split (80% Provider / 20% Platform)',
+      paymentStatus: 'Paid',
+      commissionStatus: 'Settled',
+      payoutId: 1,
+      createdAt: '2026-12-10T11:45:00.000Z',
+    });
+
     this.commissions.push({
       id: 1,
       partnerId: 4,
       partnerName: 'Bikash Chetia',
       bookingId: 1,
-      bookingCode: 'GS-2026-101',
+      bookingCode: 'GB-2026-101',
       serviceName: 'Property Inspection',
+      cityId: 1,
+      cityName: 'Dibrugarh',
       grossAmount: 899,
-      commissionRate: 18,
-      platformFee: 162,
-      partnerPayout: 737,
+      commissionRate: 20,
+      platformFee: 180,
+      partnerPayout: 719,
+      commissionRuleDesc: 'Default Marketplace Split (80% Provider / 20% Platform)',
       payoutStatus: 'Paid',
       paidAt: '2026-12-12T10:00:00.000Z',
       createdAt: '2026-12-10T11:45:00.000Z',
+    });
+
+    this.serviceAreaRequests.push({
+      id: 1,
+      userId: null,
+      requesterName: 'Saurav Phukan',
+      requesterPhone: '+91 94350 44123',
+      cityId: 4,
+      cityName: 'Tinsukia',
+      serviceAreaId: 402,
+      areaName: 'Borguri',
+      serviceId: 7,
+      serviceName: 'Full Home Deep Cleaning',
+      notes: 'Looking for move-in deep cleaning team for a 3BHK house.',
+      status: 'Open',
+      createdAt: '2026-12-15T10:20:00.000Z',
     });
 
     this.notifications.push(
       {
         id: 1,
         userId: 2,
+        cityId: 1,
         title: 'Inspection Report Ready',
         message: 'Bikash Chetia submitted your Property Inspection report for Milan Nagar Ancestral Home.',
         isRead: false,
@@ -744,6 +950,7 @@ export class DemoDataStore {
       {
         id: 2,
         userId: 2,
+        cityId: 1,
         title: 'Payment Verified',
         message: 'Invoice INV-2026-0001 (₹899) has been marked Paid.',
         isRead: true,
@@ -752,8 +959,9 @@ export class DemoDataStore {
       {
         id: 3,
         userId: 4,
+        cityId: 1,
         title: 'New Job Assigned',
-        message: 'Booking GS-2026-102 (AC Servicing at Chowkidinghee) has been assigned to you.',
+        message: 'Booking GB-2026-102 (AC Servicing at Chowkidinghee, Dibrugarh) has been assigned to you.',
         isRead: false,
         createdAt: '2026-12-17T09:00:00.000Z',
       }
@@ -764,7 +972,9 @@ export class DemoDataStore {
       customerId: 3,
       customerName: 'Rohan Saikia',
       bookingId: 2,
-      bookingCode: 'GS-2026-102',
+      bookingCode: 'GB-2026-102',
+      cityId: 1,
+      cityName: 'Dibrugarh',
       subject: 'Request evening call before arrival',
       description: 'Please have the assigned technician call 30 minutes prior so the tenant can unlock the balcony gate.',
       status: 'Open',
@@ -777,10 +987,10 @@ export class DemoDataStore {
       id: 1,
       adminId: 1,
       adminName: 'System Seed',
-      action: 'DEMO_DATA_INITIALIZED',
+      action: 'MULTICITY_MARKETPLACE_READY',
       entityType: 'system',
       entityId: null,
-      details: 'Preview sample data loaded because MySQL environment variables are not configured.',
+      details: 'GharBondhu multi-city Assam sample data initialized (7 cities, 24 services).',
       createdAt: now,
     });
   }
@@ -794,6 +1004,7 @@ export class DemoDataStore {
     return this.users.some((u) => u.role === 'admin');
   }
 
+  // ---------- Sessions & Auth ----------
   async createSession(userId: number, ttlMs: number): Promise<string> {
     const id = crypto.randomBytes(32).toString('hex');
     this.sessions.set(id, { id, userId, expiresAt: Date.now() + ttlMs });
@@ -825,9 +1036,7 @@ export class DemoDataStore {
   }
 
   async createAdmin(fullName: string, email: string, phone: string, password: string): Promise<SafeUser> {
-    if (this.hasAdmin()) {
-      throw new Error('Administrator account has already been configured.');
-    }
+    if (this.hasAdmin()) throw new Error('Super administrator account has already been configured.');
     const id = this.nextId.user++;
     const user: InternalUser = {
       id,
@@ -840,7 +1049,7 @@ export class DemoDataStore {
       passwordHash: await bcrypt.hash(password, BCRYPT_ROUNDS),
     };
     this.users.push(user);
-    this.addLog(id, fullName, 'ADMIN_INITIALIZED', 'user', id, 'One-time admin setup completed.');
+    this.addLog(id, fullName, 'ADMIN_INITIALIZED', 'user', id, 'One-time super admin setup completed.');
     return this.toSafeUser(user);
   }
 
@@ -855,6 +1064,8 @@ export class DemoDataStore {
     const existing = await this.findUserByEmail(input.email);
     if (existing) throw new Error('An account with this email already exists.');
     const id = this.nextId.user++;
+    const cityName = input.city || 'Dibrugarh';
+    const matchedCity = this.cities.find((c) => c.name.toLowerCase() === cityName.toLowerCase());
     const user: InternalUser = {
       id,
       fullName: input.fullName,
@@ -866,7 +1077,7 @@ export class DemoDataStore {
       passwordHash: await bcrypt.hash(input.password, BCRYPT_ROUNDS),
       customerProfile: {
         addressLine: '',
-        city: input.city || 'Dibrugarh',
+        city: cityName,
         state: 'Assam',
         pincode: '',
         alternatePhone: '',
@@ -877,8 +1088,9 @@ export class DemoDataStore {
     this.users.push(user);
     this.pushNotification(
       id,
-      'Welcome to GharSathi',
-      'Add your first property in Dibrugarh to schedule inspections, watch visits, or home services.'
+      'Welcome to GharBondhu',
+      `Explore verified services in ${cityName} or add a property to schedule inspections and home care.`,
+      matchedCity?.id ?? null
     );
     return this.toSafeUser(user);
   }
@@ -891,12 +1103,54 @@ export class DemoDataStore {
     primarySkill: string;
     experienceYears: number;
     serviceArea: string;
+    cityId?: number | null;
+    serviceAreaIds?: number[];
+    serviceIds?: number[];
     idProofType: string;
     idProofLast4: string;
     bio: string;
+    profilePhotoUrl?: string | null;
+    bankAccountName?: string;
+    bankAccountLast4?: string;
+    ifscCode?: string;
+    upiId?: string;
+    workingHours?: string;
   }): Promise<SafeUser> {
     const existing = await this.findUserByEmail(input.email);
     if (existing) throw new Error('An account with this email already exists.');
+    const city = input.cityId ? this.cities.find((c) => c.id === input.cityId) : null;
+    const areaRecords: ProviderServiceAreaRecord[] = [];
+    if (city && input.serviceAreaIds?.length) {
+      for (const areaId of input.serviceAreaIds) {
+        const area = city.areas.find((a) => a.id === areaId);
+        if (area) {
+          areaRecords.push({
+            cityId: city.id,
+            cityName: city.name,
+            serviceAreaId: area.id,
+            serviceAreaName: area.name,
+            approvalStatus: 'pending',
+          });
+        }
+      }
+    }
+    const offeredServices: ProviderServiceOffer[] = [];
+    if (input.serviceIds?.length) {
+      for (const sid of input.serviceIds) {
+        const svc = this.services.find((s) => s.id === sid);
+        if (svc) {
+          offeredServices.push({
+            serviceId: svc.id,
+            serviceName: svc.name,
+            category: svc.category,
+            customPrice: city ? this.getServiceCityPrice(city.id, svc.id).startingPrice : svc.basePrice,
+            pricingType: svc.pricingType,
+            isActive: true,
+          });
+        }
+      }
+    }
+    const workingHours = input.workingHours || '08:00 - 19:00';
     const id = this.nextId.user++;
     const user: InternalUser = {
       id,
@@ -908,22 +1162,38 @@ export class DemoDataStore {
       createdAt: formatDateISO(),
       passwordHash: await bcrypt.hash(input.password, BCRYPT_ROUNDS),
       partnerProfile: {
+        cityId: city?.id ?? null,
+        cityName: city?.name ?? null,
         primarySkill: input.primarySkill,
         experienceYears: input.experienceYears,
-        serviceArea: input.serviceArea,
+        serviceArea: areaRecords.length ? areaRecords.map((a) => a.serviceAreaName).join(', ') : input.serviceArea,
+        serviceAreas: areaRecords,
+        servicesOffered: offeredServices,
         idProofType: input.idProofType,
         idProofLast4: input.idProofLast4,
         approvalStatus: 'pending',
         verifiedAt: null,
-        commissionRate: 18,
+        commissionRate: DEFAULT_PLATFORM_COMMISSION_PERCENT,
         bio: input.bio,
+        profilePhotoUrl: input.profilePhotoUrl || null,
+        bankAccountName: input.bankAccountName || input.fullName,
+        bankAccountLast4: input.bankAccountLast4 || '',
+        ifscCode: (input.ifscCode || '').toUpperCase(),
+        upiId: input.upiId || '',
+        workingHours,
+        availabilityStatus: 'available',
+        availabilitySlots: defaultWeeklySlots(workingHours),
+        needsLocationReview: !city || areaRecords.length === 0,
+        ratingAvg: 0,
+        ratingCount: 0,
       },
     };
     this.users.push(user);
     this.pushNotification(
       id,
       'Application Under Review',
-      'Your service partner application is pending verification by the GharSathi Dibrugarh admin team.'
+      `Your GharBondhu service provider application${city ? ` for ${city.name}` : ''} is pending admin verification.`,
+      city?.id ?? null
     );
     return this.toSafeUser(user);
   }
@@ -943,6 +1213,13 @@ export class DemoDataStore {
       experienceYears?: number;
       serviceArea?: string;
       bio?: string;
+      profilePhotoUrl?: string | null;
+      bankAccountName?: string;
+      bankAccountLast4?: string;
+      ifscCode?: string;
+      upiId?: string;
+      workingHours?: string;
+      availabilityStatus?: ProviderAvailabilityStatus;
     }
   ): SafeUser | null {
     const u = this.users.find((x) => x.id === userId);
@@ -962,55 +1239,699 @@ export class DemoDataStore {
       if (patch.experienceYears !== undefined) u.partnerProfile.experienceYears = patch.experienceYears;
       if (patch.serviceArea !== undefined) u.partnerProfile.serviceArea = patch.serviceArea;
       if (patch.bio !== undefined) u.partnerProfile.bio = patch.bio;
+      if (patch.profilePhotoUrl !== undefined) u.partnerProfile.profilePhotoUrl = patch.profilePhotoUrl;
+      if (patch.bankAccountName !== undefined) u.partnerProfile.bankAccountName = patch.bankAccountName;
+      if (patch.bankAccountLast4 !== undefined) u.partnerProfile.bankAccountLast4 = patch.bankAccountLast4;
+      if (patch.ifscCode !== undefined) u.partnerProfile.ifscCode = patch.ifscCode.toUpperCase();
+      if (patch.upiId !== undefined) u.partnerProfile.upiId = patch.upiId;
+      if (patch.workingHours !== undefined) u.partnerProfile.workingHours = patch.workingHours;
+      if (patch.availabilityStatus !== undefined) u.partnerProfile.availabilityStatus = patch.availabilityStatus;
     }
     return this.toSafeUser(u);
   }
 
-  listUsersByRole(role: UserRole): SafeUser[] {
-    return this.users.filter((u) => u.role === role).map((u) => this.toSafeUser(u));
-  }
-
-  updatePartnerApproval(
-    admin: SafeUser,
+  updateProviderMarketplaceSettings(
     partnerId: number,
-    status: PartnerApprovalStatus,
-    commissionRate?: number
+    input: {
+      services?: { serviceId: number; customPrice: number | null; pricingType: PricingType; isActive: boolean }[];
+      serviceAreaIds?: number[];
+      availabilityStatus?: ProviderAvailabilityStatus;
+      workingHours?: string;
+      availabilitySlots?: ProviderAvailabilitySlot[];
+    }
   ): SafeUser | null {
     const u = this.users.find((x) => x.id === partnerId && x.role === 'partner');
     if (!u || !u.partnerProfile) return null;
+
+    if (input.services) {
+      const nextOffers: ProviderServiceOffer[] = [];
+      for (const item of input.services) {
+        const svc = this.services.find((s) => s.id === item.serviceId);
+        if (!svc) continue;
+        nextOffers.push({
+          serviceId: svc.id,
+          serviceName: svc.name,
+          category: svc.category,
+          customPrice: item.customPrice,
+          pricingType: item.pricingType,
+          isActive: item.isActive,
+        });
+      }
+      u.partnerProfile.servicesOffered = nextOffers;
+    }
+
+    if (input.serviceAreaIds && u.partnerProfile.cityId) {
+      const city = this.cities.find((c) => c.id === u.partnerProfile!.cityId);
+      if (city) {
+        const existingMap = new Map(u.partnerProfile.serviceAreas.map((a) => [a.serviceAreaId, a.approvalStatus]));
+        const nextAreas: ProviderServiceAreaRecord[] = [];
+        for (const areaId of input.serviceAreaIds) {
+          const area = city.areas.find((a) => a.id === areaId);
+          if (!area) continue;
+          nextAreas.push({
+            cityId: city.id,
+            cityName: city.name,
+            serviceAreaId: area.id,
+            serviceAreaName: area.name,
+            // Preserve approved status only for previously approved areas; new areas start pending
+            approvalStatus: existingMap.get(area.id) || 'pending',
+          });
+        }
+        u.partnerProfile.serviceAreas = nextAreas;
+        u.partnerProfile.serviceArea = nextAreas.map((a) => a.serviceAreaName).join(', ');
+      }
+    }
+
+    if (input.availabilityStatus) u.partnerProfile.availabilityStatus = input.availabilityStatus;
+    if (input.workingHours) u.partnerProfile.workingHours = input.workingHours;
+    if (input.availabilitySlots) u.partnerProfile.availabilitySlots = input.availabilitySlots;
+
+    return this.toSafeUser(u);
+  }
+
+  // ---------- Location Hierarchy ----------
+  listStates(): StateRecord[] {
+    return this.states.filter((s) => s.isActive);
+  }
+
+  listCities(includeInactive = false): CityRecord[] {
+    return this.cities
+      .filter((c) => includeInactive || c.isActive)
+      .sort((a, b) => a.launchOrder - b.launchOrder || a.name.localeCompare(b.name))
+      .map((city) => ({
+        ...city,
+        areas: city.areas.filter((a) => includeInactive || a.isActive).map((a) => ({ ...a, pincodes: [...a.pincodes] })),
+        activeProvidersCount: this.users.filter(
+          (u) => u.role === 'partner' && u.partnerProfile?.approvalStatus === 'approved' && u.partnerProfile.cityId === city.id
+        ).length,
+        activeServicesCount: this.services.filter(
+          (s) => s.isActive && (this.cityServices.get(this.svcKey(city.id, s.id)) ?? true)
+        ).length,
+      }));
+  }
+
+  upsertCity(admin: SafeUser, id: number | null, input: { stateId?: number; name: string; isActive: boolean; launchOrder?: number }): CityRecord {
+    const state = this.states.find((s) => s.id === (input.stateId || 1)) || this.states[0];
+    if (id) {
+      const city = this.cities.find((c) => c.id === id);
+      if (!city) throw new Error('City not found.');
+      city.name = input.name.trim();
+      city.slug = slugify(input.name);
+      city.isActive = input.isActive;
+      if (input.launchOrder !== undefined) city.launchOrder = input.launchOrder;
+      this.addLog(admin.id, admin.fullName, 'CITY_UPDATED', 'city', id, `${city.name} (${city.isActive ? 'active' : 'inactive'})`);
+      return city;
+    }
+    const slug = slugify(input.name);
+    if (this.cities.some((c) => c.slug === slug)) throw new Error('A city with this name already exists.');
+    const city: CityRecord = {
+      id: this.nextId.city++,
+      stateId: state.id,
+      stateName: state.name,
+      country: state.country,
+      name: input.name.trim(),
+      slug,
+      isActive: input.isActive,
+      launchOrder: input.launchOrder ?? this.cities.length + 1,
+      areas: [],
+    };
+    this.cities.push(city);
+    // Enable catalog services by default in new city
+    for (const svc of this.services) {
+      const key = this.svcKey(city.id, svc.id);
+      this.cityServices.set(key, true);
+      this.cityServicePricing.set(key, { startingPrice: svc.basePrice, pricingType: svc.pricingType });
+    }
+    this.addLog(admin.id, admin.fullName, 'CITY_CREATED', 'city', city.id, `Added city ${city.name}, ${state.name}`);
+    return city;
+  }
+
+  addOrUpdateServiceArea(
+    admin: SafeUser,
+    cityId: number,
+    areaId: number | null,
+    input: { name: string; pincodes: string[]; isActive: boolean }
+  ): ServiceAreaRecord {
+    const city = this.cities.find((c) => c.id === cityId);
+    if (!city) throw new Error('City not found.');
+    const cleanPincodes = Array.from(new Set(input.pincodes.map((p) => p.trim()).filter((p) => /^\d{6}$/.test(p))));
+    if (areaId) {
+      const area = city.areas.find((a) => a.id === areaId);
+      if (!area) throw new Error('Service area not found in this city.');
+      area.name = input.name.trim();
+      area.slug = slugify(input.name);
+      area.pincodes = cleanPincodes;
+      area.isActive = input.isActive;
+      this.addLog(admin.id, admin.fullName, 'AREA_UPDATED', 'service_area', areaId, `${area.name} (${city.name})`);
+      return area;
+    }
+    const slug = slugify(input.name);
+    if (city.areas.some((a) => a.slug === slug)) throw new Error('This service area already exists in the selected city.');
+    const area: ServiceAreaRecord = {
+      id: this.nextId.area++,
+      cityId,
+      name: input.name.trim(),
+      slug,
+      isActive: input.isActive,
+      pincodes: cleanPincodes,
+    };
+    city.areas.push(area);
+    this.addLog(admin.id, admin.fullName, 'AREA_CREATED', 'service_area', area.id, `${area.name} (${city.name})`);
+    return area;
+  }
+
+  // ---------- City Admins (Super Admin Managed) ----------
+  listCityAdmins(): CityAdminRecord[] {
+    return this.cityAdmins;
+  }
+
+  async createCityAdmin(
+    superAdmin: SafeUser,
+    input: { fullName: string; email: string; phone: string; password: string; cityId: number; permissions: CityAdminPermissions }
+  ): Promise<CityAdminRecord> {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can create City Admins.');
+    const existing = await this.findUserByEmail(input.email);
+    if (existing) throw new Error('An account with this email already exists.');
+    const city = this.cities.find((c) => c.id === input.cityId);
+    if (!city) throw new Error('Selected city not found.');
+    const userId = this.nextId.user++;
+    const now = formatDateISO();
+    const user: InternalUser = {
+      id: userId,
+      fullName: input.fullName.trim(),
+      email: input.email.trim().toLowerCase(),
+      phone: input.phone.trim(),
+      role: 'city_admin',
+      isActive: true,
+      createdAt: now,
+      passwordHash: await bcrypt.hash(input.password, BCRYPT_ROUNDS),
+      cityAdminProfile: {
+        cityId: city.id,
+        cityName: city.name,
+        permissions: { ...input.permissions },
+      },
+    };
+    this.users.push(user);
+    const rec: CityAdminRecord = {
+      id: this.nextId.cityAdmin++,
+      userId,
+      fullName: user.fullName,
+      email: user.email,
+      phone: user.phone,
+      cityId: city.id,
+      cityName: city.name,
+      permissions: { ...input.permissions },
+      isActive: true,
+      createdAt: now,
+    };
+    this.cityAdmins.push(rec);
+    this.addLog(superAdmin.id, superAdmin.fullName, 'CITY_ADMIN_CREATED', 'city_admin', rec.id, `${user.fullName} assigned to ${city.name}`);
+    return rec;
+  }
+
+  updateCityAdmin(
+    superAdmin: SafeUser,
+    id: number,
+    patch: { cityId?: number; permissions?: CityAdminPermissions; isActive?: boolean }
+  ): CityAdminRecord {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can manage City Admins.');
+    const rec = this.cityAdmins.find((a) => a.id === id);
+    if (!rec) throw new Error('City Admin not found.');
+    const user = this.users.find((u) => u.id === rec.userId);
+    if (patch.cityId !== undefined) {
+      const city = this.cities.find((c) => c.id === patch.cityId);
+      if (!city) throw new Error('City not found.');
+      rec.cityId = city.id;
+      rec.cityName = city.name;
+      if (user?.cityAdminProfile) {
+        user.cityAdminProfile.cityId = city.id;
+        user.cityAdminProfile.cityName = city.name;
+      }
+    }
+    if (patch.permissions) {
+      rec.permissions = { ...patch.permissions };
+      if (user?.cityAdminProfile) user.cityAdminProfile.permissions = { ...patch.permissions };
+    }
+    if (patch.isActive !== undefined) {
+      rec.isActive = patch.isActive;
+      if (user) user.isActive = patch.isActive;
+    }
+    this.addLog(superAdmin.id, superAdmin.fullName, 'CITY_ADMIN_UPDATED', 'city_admin', id, `${rec.fullName} (${rec.cityName})`);
+    return rec;
+  }
+
+  deleteCityAdmin(superAdmin: SafeUser, id: number): boolean {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can remove City Admins.');
+    const idx = this.cityAdmins.findIndex((a) => a.id === id);
+    if (idx === -1) return false;
+    const rec = this.cityAdmins[idx];
+    const user = this.users.find((u) => u.id === rec.userId);
+    if (user) user.isActive = false;
+    this.cityAdmins.splice(idx, 1);
+    this.addLog(superAdmin.id, superAdmin.fullName, 'CITY_ADMIN_REMOVED', 'city_admin', id, `Removed ${rec.fullName} (${rec.cityName})`);
+    return true;
+  }
+
+  // ---------- City-Specific Service Pricing & Search ----------
+  getServiceCityPrice(cityId: number, serviceId: number): { startingPrice: number; pricingType: PricingType; isAvailable: boolean } {
+    const svc = this.services.find((s) => s.id === serviceId);
+    const key = this.svcKey(cityId, serviceId);
+    const isAvailable = this.cityServices.get(key) ?? true;
+    const override = this.cityServicePricing.get(key);
+    return {
+      startingPrice: override ? override.startingPrice : svc?.basePrice ?? 0,
+      pricingType: override ? override.pricingType : svc?.pricingType ?? 'fixed',
+      isAvailable,
+    };
+  }
+
+  listCityServicePricing(cityId?: number): CityServicePricingRecord[] {
+    const targetCities = cityId ? this.cities.filter((c) => c.id === cityId) : this.cities;
+    const rows: CityServicePricingRecord[] = [];
+    for (const city of targetCities) {
+      for (const svc of this.services) {
+        const info = this.getServiceCityPrice(city.id, svc.id);
+        rows.push({
+          cityId: city.id,
+          cityName: city.name,
+          serviceId: svc.id,
+          serviceName: svc.name,
+          category: svc.category,
+          isAvailable: info.isAvailable,
+          startingPrice: info.startingPrice,
+          pricingType: info.pricingType,
+        });
+      }
+    }
+    return rows;
+  }
+
+  upsertCityServicePricing(
+    actor: SafeUser,
+    input: { cityId: number; serviceId: number; isAvailable: boolean; startingPrice: number; pricingType: PricingType }
+  ): CityServicePricingRecord {
+    const city = this.cities.find((c) => c.id === input.cityId);
+    const svc = this.services.find((s) => s.id === input.serviceId);
+    if (!city || !svc) throw new Error('City or service not found.');
+    const key = this.svcKey(city.id, svc.id);
+    this.cityServices.set(key, input.isAvailable);
+    this.cityServicePricing.set(key, { startingPrice: input.startingPrice, pricingType: input.pricingType });
+    this.addLog(actor.id, actor.fullName, 'CITY_PRICING_UPDATED', 'city_service_pricing', svc.id, `${svc.name} in ${city.name}: ₹${input.startingPrice} (${input.isAvailable ? 'available' : 'unavailable'})`);
+    return {
+      cityId: city.id,
+      cityName: city.name,
+      serviceId: svc.id,
+      serviceName: svc.name,
+      category: svc.category,
+      isAvailable: input.isAvailable,
+      startingPrice: input.startingPrice,
+      pricingType: input.pricingType,
+    };
+  }
+
+  listServicesForLocation(cityId?: number | null, serviceAreaId?: number | null): ServiceRecord[] {
+    return this.services
+      .filter((s) => s.isActive)
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((s) => {
+        const cityInfo = cityId ? this.getServiceCityPrice(cityId, s.id) : null;
+        const providerCountInArea = cityId
+          ? this.listPublicProviders({ cityId, serviceAreaId: serviceAreaId || undefined, serviceId: s.id, availableOnly: true }).length
+          : this.listPublicProviders({ serviceId: s.id, availableOnly: true }).length;
+        return {
+          ...s,
+          cityPrice: cityInfo ? cityInfo.startingPrice : s.basePrice,
+          pricingType: cityInfo ? cityInfo.pricingType : s.pricingType,
+          isAvailableInCity: cityInfo ? cityInfo.isAvailable : true,
+          providerCountInArea,
+        };
+      });
+  }
+
+  listPublicProviders(filters: {
+    cityId?: number;
+    serviceAreaId?: number;
+    serviceId?: number;
+    category?: string;
+    q?: string;
+    minPrice?: number;
+    maxPrice?: number;
+    minRating?: number;
+    availableOnly?: boolean;
+  }): PublicProviderCard[] {
+    const q = filters.q?.trim().toLowerCase() || '';
+    const cards: PublicProviderCard[] = [];
+
+    for (const u of this.users) {
+      if (u.role !== 'partner' || !u.isActive || !u.partnerProfile) continue;
+      const pp = u.partnerProfile;
+      if (pp.approvalStatus !== 'approved') continue;
+      if (filters.availableOnly && pp.availabilityStatus !== 'available') continue;
+      if (filters.cityId && pp.cityId !== filters.cityId) continue;
+
+      const approvedAreas = pp.serviceAreas.filter((a) => a.approvalStatus === 'approved');
+      if (filters.serviceAreaId) {
+        const coversArea = approvedAreas.some((a) => a.serviceAreaId === filters.serviceAreaId);
+        if (!coversArea) continue;
+      }
+
+      const activeOffers = pp.servicesOffered.filter((o) => o.isActive);
+      if (filters.serviceId && !activeOffers.some((o) => o.serviceId === filters.serviceId)) continue;
+      if (filters.category && !activeOffers.some((o) => o.category.toUpperCase() === filters.category!.toUpperCase())) continue;
+
+      if (q) {
+        const haystack = `${u.fullName} ${pp.primarySkill} ${pp.bio} ${activeOffers.map((o) => o.serviceName).join(' ')} ${approvedAreas.map((a) => a.serviceAreaName).join(' ')}`.toLowerCase();
+        if (!haystack.includes(q)) continue;
+      }
+
+      const relevantOffer = filters.serviceId ? activeOffers.find((o) => o.serviceId === filters.serviceId) : activeOffers[0];
+      const cityInfo = pp.cityId && relevantOffer ? this.getServiceCityPrice(pp.cityId, relevantOffer.serviceId) : null;
+      const startingPrice = relevantOffer?.customPrice ?? cityInfo?.startingPrice ?? 0;
+      const pricingType = relevantOffer?.pricingType ?? cityInfo?.pricingType ?? 'fixed';
+
+      if (filters.minPrice !== undefined && startingPrice < filters.minPrice) continue;
+      if (filters.maxPrice !== undefined && startingPrice > filters.maxPrice) continue;
+
+      const ratingAvg = pp.ratingAvg ?? 0;
+      if (filters.minRating !== undefined && ratingAvg < filters.minRating) continue;
+
+      const completedJobs = this.bookings.filter((b) => b.assignedPartnerId === u.id && b.status === 'Completed').length;
+
+      // Public-safe projection: strictly omits phone, email, bank details, UPI ID, and ID proof numbers!
+      cards.push({
+        id: u.id,
+        fullName: u.fullName,
+        profilePhotoUrl: pp.profilePhotoUrl,
+        primarySkill: pp.primarySkill,
+        experienceYears: pp.experienceYears,
+        bio: pp.bio,
+        cityId: pp.cityId || 0,
+        cityName: pp.cityName || 'Assam',
+        approvedAreaNames: approvedAreas.map((a) => a.serviceAreaName),
+        serviceIds: activeOffers.map((o) => o.serviceId),
+        serviceNames: activeOffers.map((o) => o.serviceName),
+        startingPrice,
+        pricingType,
+        workingHours: pp.workingHours,
+        availabilityStatus: pp.availabilityStatus,
+        ratingAvg,
+        ratingCount: pp.ratingCount ?? 0,
+        completedJobs,
+        isVerified: true,
+      });
+    }
+
+    return cards.sort((a, b) => b.ratingAvg - a.ratingAvg || b.completedJobs - a.completedJobs);
+  }
+
+  getRecentPublicReviews() {
+    return this.bookings
+      .filter((b) => b.review)
+      .slice(0, 6)
+      .map((b) => ({
+        id: b.id,
+        customerName: b.customerName.split(' ')[0],
+        cityName: b.cityName || 'Assam',
+        serviceName: b.serviceName,
+        providerName: b.assignedPartnerName || 'Verified Provider',
+        rating: b.review!.rating,
+        comment: b.review!.comment,
+        createdAt: b.review!.createdAt,
+      }));
+  }
+
+  // ---------- Commission Rules, Earnings & Confirmed Payouts ----------
+  listCommissionRules(): CommissionRuleRecord[] {
+    return this.commissionRules;
+  }
+
+  upsertCommissionRule(
+    superAdmin: SafeUser,
+    id: number | null,
+    input: {
+      scope: CommissionScope;
+      cityId?: number | null;
+      category?: string | null;
+      providerId?: number | null;
+      platformPercent: number;
+      label: string;
+      isActive: boolean;
+    }
+  ): CommissionRuleRecord {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can configure commission rules.');
+    const platformPercent = Math.round(input.platformPercent * 100) / 100;
+    const providerPercent = Math.round((100 - platformPercent) * 100) / 100;
+    const cityName = input.cityId ? this.cities.find((c) => c.id === input.cityId)?.name ?? null : null;
+    const providerName = input.providerId ? this.users.find((u) => u.id === input.providerId)?.fullName ?? null : null;
+    if (id) {
+      const rule = this.commissionRules.find((r) => r.id === id);
+      if (!rule) throw new Error('Commission rule not found.');
+      Object.assign(rule, {
+        scope: input.scope,
+        cityId: input.cityId || null,
+        cityName,
+        category: input.category || null,
+        providerId: input.providerId || null,
+        providerName,
+        platformPercent,
+        providerPercent,
+        label: input.label,
+        isActive: input.isActive,
+      });
+      this.addLog(superAdmin.id, superAdmin.fullName, 'COMMISSION_RULE_UPDATED', 'commission_rule', id, `${rule.label} (${providerPercent}/${platformPercent})`);
+      return rule;
+    }
+    const rule: CommissionRuleRecord = {
+      id: this.nextId.commissionRule++,
+      scope: input.scope,
+      cityId: input.cityId || null,
+      cityName,
+      category: input.category || null,
+      providerId: input.providerId || null,
+      providerName,
+      platformPercent,
+      providerPercent,
+      label: input.label,
+      isActive: input.isActive,
+      createdAt: formatDateISO(),
+    };
+    this.commissionRules.unshift(rule);
+    this.addLog(superAdmin.id, superAdmin.fullName, 'COMMISSION_RULE_CREATED', 'commission_rule', rule.id, `${rule.label} (${providerPercent}/${platformPercent})`);
+    return rule;
+  }
+
+  deleteCommissionRule(superAdmin: SafeUser, id: number): boolean {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can remove commission rules.');
+    const rule = this.commissionRules.find((r) => r.id === id);
+    if (!rule) return false;
+    if (rule.scope === 'global' && this.commissionRules.filter((r) => r.scope === 'global' && r.isActive).length <= 1) {
+      throw new Error('At least one active global commission rule must remain.');
+    }
+    this.commissionRules = this.commissionRules.filter((r) => r.id !== id);
+    this.addLog(superAdmin.id, superAdmin.fullName, 'COMMISSION_RULE_DELETED', 'commission_rule', id, `Deleted rule ${rule.label}`);
+    return true;
+  }
+
+  recordProviderPayout(
+    superAdmin: SafeUser,
+    input: {
+      providerId: number;
+      earningIds: number[];
+      paymentMethod: PayoutMethod;
+      paymentReference: string;
+      notes: string;
+    }
+  ): ProviderPayoutRecord {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can record provider payouts.');
+    const cleanRef = input.paymentReference.trim();
+    if (cleanRef.length < 4) {
+      throw new Error('An actual payment confirmation reference (UTR / transfer ref / receipt #) is required to record a payout.');
+    }
+    const provider = this.users.find((u) => u.id === input.providerId && u.role === 'partner');
+    if (!provider) throw new Error('Provider not found.');
+
+    const earningsToSettle = this.providerEarnings.filter(
+      (e) => e.providerId === input.providerId && input.earningIds.includes(e.id) && e.paymentStatus === 'Pending'
+    );
+    if (earningsToSettle.length === 0) throw new Error('No pending earnings selected for this provider.');
+
+    const amount = earningsToSettle.reduce((sum, e) => sum + e.providerEarning, 0);
+    const now = formatDateISO();
+    const payout: ProviderPayoutRecord = {
+      id: this.nextId.payout++,
+      providerId: provider.id,
+      providerName: provider.fullName,
+      cityId: provider.partnerProfile?.cityId ?? null,
+      cityName: provider.partnerProfile?.cityName ?? null,
+      amount,
+      paymentMethod: input.paymentMethod,
+      paymentReference: cleanRef,
+      confirmedByName: superAdmin.fullName,
+      notes: input.notes.trim(),
+      paidAt: now,
+    };
+    this.providerPayouts.unshift(payout);
+
+    for (const earn of earningsToSettle) {
+      earn.paymentStatus = 'Paid';
+      earn.commissionStatus = 'Settled';
+      earn.payoutId = payout.id;
+      const legacyComm = this.commissions.find((c) => c.bookingId === earn.bookingId);
+      if (legacyComm) {
+        legacyComm.payoutStatus = 'Paid';
+        legacyComm.paidAt = now;
+      }
+    }
+
+    this.pushNotification(
+      provider.id,
+      'Payout Transferred',
+      `₹${amount} payout recorded via ${input.paymentMethod.toUpperCase()} (Ref: ${cleanRef}).`,
+      provider.partnerProfile?.cityId ?? null
+    );
+    this.addLog(superAdmin.id, superAdmin.fullName, 'PROVIDER_PAYOUT_RECORDED', 'provider_payout', payout.id, `${provider.fullName}: ₹${amount} (Ref ${cleanRef})`);
+    return payout;
+  }
+
+  // ---------- Unavailable Service Area Requests ----------
+  createServiceAreaRequest(
+    user: SafeUser | null,
+    input: {
+      requesterName: string;
+      requesterPhone: string;
+      cityId?: number | null;
+      cityName: string;
+      serviceAreaId?: number | null;
+      areaName: string;
+      serviceId?: number | null;
+      serviceName: string;
+      notes?: string;
+    }
+  ): ServiceAreaRequestRecord {
+    const rec: ServiceAreaRequestRecord = {
+      id: this.nextId.areaRequest++,
+      userId: user?.id ?? null,
+      requesterName: input.requesterName.trim(),
+      requesterPhone: input.requesterPhone.trim(),
+      cityId: input.cityId ?? null,
+      cityName: input.cityName.trim(),
+      serviceAreaId: input.serviceAreaId ?? null,
+      areaName: input.areaName.trim(),
+      serviceId: input.serviceId ?? null,
+      serviceName: input.serviceName.trim(),
+      notes: (input.notes || '').trim(),
+      status: 'Open',
+      createdAt: formatDateISO(),
+    };
+    this.serviceAreaRequests.unshift(rec);
+    return rec;
+  }
+
+  updateServiceAreaRequestStatus(actor: SafeUser, id: number, status: ServiceAreaRequestStatus): ServiceAreaRequestRecord {
+    const req = this.serviceAreaRequests.find((r) => r.id === id);
+    if (!req) throw new Error('Service request not found.');
+    req.status = status;
+    this.addLog(actor.id, actor.fullName, 'AREA_REQUEST_UPDATED', 'service_area_request', id, `${req.cityName} / ${req.areaName} → ${status}`);
+    return req;
+  }
+
+  // ---------- Users & Partner Approval (strict city scope for City Admin) ----------
+  listUsersByRole(role: UserRole, scopedCityId?: number | null): SafeUser[] {
+    return this.users
+      .filter((u) => {
+        if (u.role !== role) return false;
+        if (scopedCityId && role === 'partner') {
+          return u.partnerProfile?.cityId === scopedCityId;
+        }
+        if (scopedCityId && role === 'customer') {
+          const city = this.cities.find((c) => c.id === scopedCityId);
+          return this.properties.some((p) => p.customerId === u.id && p.cityId === scopedCityId) ||
+            (city ? u.customerProfile?.city.toLowerCase() === city.name.toLowerCase() : false);
+        }
+        return true;
+      })
+      .map((u) => this.toSafeUser(u));
+  }
+
+  updatePartnerApproval(
+    actor: SafeUser,
+    partnerId: number,
+    status: PartnerApprovalStatus,
+    commissionRate?: number,
+    approvedAreaIds?: number[],
+    assignCityId?: number | null
+  ): SafeUser | null {
+    const u = this.users.find((x) => x.id === partnerId && x.role === 'partner');
+    if (!u || !u.partnerProfile) return null;
+    if (actor.role === 'city_admin') {
+      if (!actor.cityAdminProfile?.permissions.canApproveProviders) {
+        throw new Error('You do not have permission to approve service providers.');
+      }
+      if (u.partnerProfile.cityId !== actor.cityAdminProfile.cityId) {
+        throw new Error('Forbidden: You can only manage providers assigned to your city.');
+      }
+    }
+    if (assignCityId && actor.role === 'admin') {
+      const city = this.cities.find((c) => c.id === assignCityId);
+      if (city) {
+        u.partnerProfile.cityId = city.id;
+        u.partnerProfile.cityName = city.name;
+        u.partnerProfile.needsLocationReview = false;
+      }
+    }
     u.partnerProfile.approvalStatus = status;
     if (status === 'approved') {
       u.partnerProfile.verifiedAt = formatDateISO();
+      // Approve specified areas (or all requested areas in their city)
+      for (const area of u.partnerProfile.serviceAreas) {
+        if (!approvedAreaIds || approvedAreaIds.includes(area.serviceAreaId)) {
+          area.approvalStatus = 'approved';
+        }
+      }
+      if (u.partnerProfile.serviceAreas.length === 0 && u.partnerProfile.cityId) {
+        const city = this.cities.find((c) => c.id === u.partnerProfile!.cityId);
+        if (city?.areas[0]) {
+          u.partnerProfile.serviceAreas.push({
+            cityId: city.id,
+            cityName: city.name,
+            serviceAreaId: city.areas[0].id,
+            serviceAreaName: city.areas[0].name,
+            approvalStatus: 'approved',
+          });
+        }
+      }
     }
-    if (typeof commissionRate === 'number' && commissionRate >= 0 && commissionRate <= 50) {
+    if (typeof commissionRate === 'number' && commissionRate >= 0 && commissionRate <= 50 && actor.role === 'admin') {
       u.partnerProfile.commissionRate = commissionRate;
     }
     this.pushNotification(
       partnerId,
       `Account ${status.charAt(0).toUpperCase() + status.slice(1)}`,
       status === 'approved'
-        ? 'Your GharSathi partner profile is now verified. You can accept assigned jobs in Dibrugarh.'
-        : `Your partner verification status was updated to ${status}.`
+        ? `Your GharBondhu provider profile is verified for ${u.partnerProfile.cityName || 'your city'}. You can now receive and accept bookings.`
+        : `Your provider verification status was updated to ${status}.`,
+      u.partnerProfile.cityId
     );
     this.addLog(
-      admin.id,
-      admin.fullName,
+      actor.id,
+      actor.fullName,
       'PARTNER_STATUS_UPDATED',
       'partner',
       partnerId,
-      `${u.fullName} set to ${status}${commissionRate !== undefined ? ` (commission ${commissionRate}%)` : ''}`
+      `${u.fullName} set to ${status}${u.partnerProfile.cityName ? ` (${u.partnerProfile.cityName})` : ''}`
     );
     return this.toSafeUser(u);
   }
 
-  addNotification(userId: number, title: string, message: string) {
-    this.pushNotification(userId, title, message);
+  addNotification(userId: number, title: string, message: string, cityId?: number | null) {
+    this.pushNotification(userId, title, message, cityId);
   }
 
-  private pushNotification(userId: number, title: string, message: string) {
+  private pushNotification(userId: number, title: string, message: string, cityId?: number | null) {
     this.notifications.unshift({
       id: this.nextId.notification++,
       userId,
+      cityId: cityId ?? null,
       title,
       message,
       isRead: false,
@@ -1038,12 +1959,25 @@ export class DemoDataStore {
     });
   }
 
-  createProperty(customer: SafeUser, input: Omit<PropertyRecord, 'id' | 'customerId' | 'customerName' | 'createdAt'>): PropertyRecord {
+  // ---------- Properties (Location-Aware, Full Legacy Support) ----------
+  createProperty(
+    customer: SafeUser,
+    input: Omit<PropertyRecord, 'id' | 'customerId' | 'customerName' | 'createdAt'>
+  ): PropertyRecord {
+    const city = input.cityId
+      ? this.cities.find((c) => c.id === input.cityId)
+      : this.cities.find((c) => c.name.toLowerCase() === input.city.toLowerCase());
+    const area = city && input.serviceAreaId ? city.areas.find((a) => a.id === input.serviceAreaId) : null;
     const rec: PropertyRecord = {
       id: this.nextId.property++,
       customerId: customer.id,
       customerName: customer.fullName,
       ...input,
+      city: city?.name || input.city,
+      cityId: city?.id ?? null,
+      serviceAreaId: area?.id ?? null,
+      serviceAreaName: area?.name ?? null,
+      needsLocationReview: !city || !area,
       createdAt: formatDateISO(),
     };
     this.properties.unshift(rec);
@@ -1057,21 +1991,66 @@ export class DemoDataStore {
   ): PropertyRecord | null {
     const idx = this.properties.findIndex((p) => p.id === propertyId && p.customerId === customer.id);
     if (idx === -1) return null;
-    this.properties[idx] = { ...this.properties[idx], ...patch };
+    const merged = { ...this.properties[idx], ...patch };
+    const city = merged.cityId ? this.cities.find((c) => c.id === merged.cityId) : null;
+    const area = city && merged.serviceAreaId ? city.areas.find((a) => a.id === merged.serviceAreaId) : null;
+    if (city) merged.city = city.name;
+    merged.serviceAreaName = area?.name ?? merged.serviceAreaName ?? null;
+    merged.needsLocationReview = !merged.cityId || !merged.serviceAreaId;
+    this.properties[idx] = merged;
     return this.properties[idx];
   }
 
   deleteProperty(customer: SafeUser, propertyId: number): boolean {
     const idx = this.properties.findIndex((p) => p.id === propertyId && p.customerId === customer.id);
     if (idx === -1) return false;
-    const hasBooking = this.bookings.some((b) => b.propertyId === propertyId);
-    if (hasBooking) {
+    if (this.bookings.some((b) => b.propertyId === propertyId)) {
       throw new Error('Cannot delete a property that has existing bookings.');
     }
     this.properties.splice(idx, 1);
     return true;
   }
 
+  // ---------- Automatic Provider Matching & Assignment ----------
+  suggestProvidersForBooking(bookingId: number): ProviderSuggestion[] {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking || !booking.cityId) return [];
+    const suggestions: ProviderSuggestion[] = [];
+
+    for (const u of this.users) {
+      if (u.role !== 'partner' || !u.isActive || !u.partnerProfile) continue;
+      const pp = u.partnerProfile;
+      // Strict eligibility: approved + SAME city + approved service area + offers service + available
+      if (pp.approvalStatus !== 'approved') continue;
+      if (pp.cityId !== booking.cityId) continue;
+      const approvedAreas = pp.serviceAreas.filter((a) => a.approvalStatus === 'approved');
+      if (booking.serviceAreaId && !approvedAreas.some((a) => a.serviceAreaId === booking.serviceAreaId)) continue;
+      const offer = pp.servicesOffered.find((o) => o.serviceId === booking.serviceId && o.isActive);
+      if (!offer) continue;
+
+      const completedJobs = this.bookings.filter((b) => b.assignedPartnerId === u.id && b.status === 'Completed').length;
+      const ratingAvg = pp.ratingAvg ?? 0;
+      const matchScore = (pp.availabilityStatus === 'available' ? 50 : 10) + ratingAvg * 8 + Math.min(completedJobs, 10);
+
+      suggestions.push({
+        providerId: u.id,
+        fullName: u.fullName,
+        primarySkill: pp.primarySkill,
+        ratingAvg,
+        completedJobs,
+        availabilityStatus: pp.availabilityStatus,
+        workingHours: pp.workingHours,
+        approvedAreaNames: approvedAreas.map((a) => a.serviceAreaName),
+        customPrice: offer.customPrice,
+        pricingType: offer.pricingType,
+        matchScore: Math.round(matchScore),
+      });
+    }
+
+    return suggestions.sort((a, b) => b.matchScore - a.matchScore);
+  }
+
+  // ---------- Bookings ----------
   createBooking(
     customer: SafeUser,
     input: {
@@ -1080,6 +2059,7 @@ export class DemoDataStore {
       preferredDate: string;
       preferredSlot: string;
       customerNotes: string;
+      preferredProviderId?: number | null;
     }
   ): BookingRecord {
     const property = this.properties.find((p) => p.id === input.propertyId && p.customerId === customer.id);
@@ -1087,8 +2067,37 @@ export class DemoDataStore {
     const service = this.services.find((s) => s.id === input.serviceId && s.isActive);
     if (!service) throw new Error('Selected service is unavailable.');
 
+    const cityInfo = property.cityId ? this.getServiceCityPrice(property.cityId, service.id) : null;
+    if (cityInfo && !cityInfo.isAvailable) {
+      throw new Error(`${service.name} is not currently available in ${property.city}. Submit an area request instead.`);
+    }
+
+    let quotedAmount = cityInfo ? cityInfo.startingPrice : service.basePrice;
+    const pricingType = cityInfo ? cityInfo.pricingType : service.pricingType;
+
+    // Validate optional preferred provider strictly matches city + approved area + service
+    let preferredPartner: InternalUser | null = null;
+    if (input.preferredProviderId) {
+      const candidate = this.users.find((u) => u.id === input.preferredProviderId && u.role === 'partner' && u.isActive);
+      const pp = candidate?.partnerProfile;
+      if (!candidate || !pp || pp.approvalStatus !== 'approved') {
+        throw new Error('Selected provider is not currently available.');
+      }
+      if (property.cityId && pp.cityId !== property.cityId) {
+        throw new Error('Cannot book a provider from a different city.');
+      }
+      if (property.serviceAreaId && !pp.serviceAreas.some((a) => a.serviceAreaId === property.serviceAreaId && a.approvalStatus === 'approved')) {
+        throw new Error('Selected provider does not serve this property area.');
+      }
+      const offer = pp.servicesOffered.find((o) => o.serviceId === service.id && o.isActive);
+      if (offer?.customPrice !== null && offer?.customPrice !== undefined) {
+        quotedAmount = offer.customPrice;
+      }
+      preferredPartner = candidate;
+    }
+
     const id = this.nextId.booking++;
-    const code = `GS-2026-${100 + id}`;
+    const code = `GB-2026-${100 + id}`;
     const now = formatDateISO();
     const booking: BookingRecord = {
       id,
@@ -1100,15 +2109,21 @@ export class DemoDataStore {
       propertyLabel: property.label,
       propertyAddress: property.addressLine,
       propertyLocality: property.locality,
+      cityId: property.cityId,
+      cityName: property.city,
+      serviceAreaId: property.serviceAreaId,
+      serviceAreaName: property.serviceAreaName ?? null,
       serviceId: service.id,
       serviceName: service.name,
       serviceCategory: service.category,
-      assignedPartnerId: null,
-      assignedPartnerName: null,
+      assignedPartnerId: preferredPartner?.id ?? null,
+      assignedPartnerName: preferredPartner?.fullName ?? null,
       preferredDate: input.preferredDate,
       preferredSlot: input.preferredSlot,
-      status: 'Pending',
-      quotedAmount: service.basePrice,
+      status: preferredPartner ? 'Partner Assigned' : 'Pending',
+      quotedAmount,
+      pricingType,
+      needsLocationReview: !property.cityId || !property.serviceAreaId,
       customerNotes: input.customerNotes,
       completionNotes: '',
       beforePhotoUrl: null,
@@ -1120,10 +2135,10 @@ export class DemoDataStore {
           id: this.nextId.history++,
           bookingId: id,
           fromStatus: null,
-          toStatus: 'Pending',
+          toStatus: preferredPartner ? 'Partner Assigned' : 'Pending',
           changedByName: customer.fullName,
           changedByRole: customer.role,
-          note: 'Booking submitted by customer',
+          note: preferredPartner ? `Requested with ${preferredPartner.fullName}` : 'Booking submitted by customer',
           changedAt: now,
         },
       ],
@@ -1131,7 +2146,6 @@ export class DemoDataStore {
     };
     this.bookings.unshift(booking);
 
-    // Auto-create unpaid invoice for transparent tracking
     const invId = this.nextId.invoice++;
     this.invoices.unshift({
       id: invId,
@@ -1140,10 +2154,12 @@ export class DemoDataStore {
       customerName: customer.fullName,
       bookingId: id,
       subscriptionId: null,
+      cityId: property.cityId,
+      cityName: property.city,
       description: `${service.name} — ${property.label} (${code})`,
-      subtotal: service.basePrice,
+      subtotal: quotedAmount,
       taxAmount: 0,
-      totalAmount: service.basePrice,
+      totalAmount: quotedAmount,
       status: 'Unpaid',
       dueDate: input.preferredDate,
       paidAt: null,
@@ -1154,18 +2170,48 @@ export class DemoDataStore {
     this.pushNotification(
       customer.id,
       `Booking ${code} Received`,
-      `Your ${service.name} request for ${property.label} is pending confirmation.`
+      `Your ${service.name} request for ${property.label} (${property.city}) is ${booking.status}.`,
+      property.cityId
     );
+    if (preferredPartner) {
+      this.pushNotification(
+        preferredPartner.id,
+        `New Job Assigned: ${code}`,
+        `${service.name} in ${property.locality}, ${property.city} on ${input.preferredDate}.`,
+        property.cityId
+      );
+    }
     return booking;
   }
 
-  assignPartner(admin: SafeUser, bookingId: number, partnerId: number, note?: string): BookingRecord {
+  assignPartner(actor: SafeUser, bookingId: number, partnerId: number, note?: string): BookingRecord {
     const booking = this.bookings.find((b) => b.id === bookingId);
     if (!booking) throw new Error('Booking not found.');
+    if (actor.role === 'city_admin' && booking.cityId !== actor.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Booking belongs to another city.');
+    }
     const partner = this.users.find(
       (u) => u.id === partnerId && u.role === 'partner' && u.partnerProfile?.approvalStatus === 'approved'
     );
-    if (!partner) throw new Error('Only approved service partners can be assigned.');
+    if (!partner || !partner.partnerProfile) throw new Error('Only approved service providers can be assigned.');
+
+    // CRITICAL MARKETPLACE INVARIANT: Never assign cross-city or unapproved-area provider!
+    if (booking.cityId && partner.partnerProfile.cityId !== booking.cityId) {
+      throw new Error(
+        `Cross-city assignment blocked: ${partner.fullName} operates in ${partner.partnerProfile.cityName || 'another city'}, not ${booking.cityName || 'this city'}.`
+      );
+    }
+    if (
+      booking.serviceAreaId &&
+      partner.partnerProfile.serviceAreas.length > 0 &&
+      !partner.partnerProfile.serviceAreas.some(
+        (a) => a.serviceAreaId === booking.serviceAreaId && a.approvalStatus === 'approved'
+      )
+    ) {
+      throw new Error(
+        `${partner.fullName} is not approved to serve ${booking.serviceAreaName || booking.propertyLocality}.`
+      );
+    }
 
     const prev = booking.status;
     booking.assignedPartnerId = partner.id;
@@ -1177,8 +2223,8 @@ export class DemoDataStore {
       bookingId: booking.id,
       fromStatus: prev,
       toStatus: 'Partner Assigned',
-      changedByName: admin.fullName,
-      changedByRole: admin.role,
+      changedByName: actor.fullName,
+      changedByRole: actor.role,
       note: note || `Assigned to ${partner.fullName}`,
       changedAt: booking.updatedAt,
     });
@@ -1186,21 +2232,16 @@ export class DemoDataStore {
     this.pushNotification(
       partner.id,
       `New Job Assigned: ${booking.bookingCode}`,
-      `${booking.serviceName} at ${booking.propertyLabel} (${booking.propertyLocality}) on ${booking.preferredDate}.`
+      `${booking.serviceName} at ${booking.propertyLabel} (${booking.propertyLocality}, ${booking.cityName || ''}) on ${booking.preferredDate}.`,
+      booking.cityId
     );
     this.pushNotification(
       booking.customerId,
-      `Partner Assigned for ${booking.bookingCode}`,
-      `${partner.fullName} has been assigned to your ${booking.serviceName} visit.`
+      `Provider Assigned for ${booking.bookingCode}`,
+      `${partner.fullName} has been assigned to your ${booking.serviceName} visit.`,
+      booking.cityId
     );
-    this.addLog(
-      admin.id,
-      admin.fullName,
-      'BOOKING_ASSIGNED',
-      'booking',
-      booking.id,
-      `${booking.bookingCode} assigned to ${partner.fullName}`
-    );
+    this.addLog(actor.id, actor.fullName, 'BOOKING_ASSIGNED', 'booking', booking.id, `${booking.bookingCode} assigned to ${partner.fullName}`);
     return booking;
   }
 
@@ -1223,8 +2264,11 @@ export class DemoDataStore {
     if (actor.role === 'partner') {
       if (booking.assignedPartnerId !== actor.id) throw new Error('Forbidden');
       if (actor.partnerProfile?.approvalStatus !== 'approved') {
-        throw new Error('Partner account must be approved first.');
+        throw new Error('Provider account must be approved first.');
       }
+    }
+    if (actor.role === 'city_admin' && booking.cityId !== actor.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Booking belongs to another city.');
     }
 
     const prev = booking.status;
@@ -1245,25 +2289,52 @@ export class DemoDataStore {
       changedAt: booking.updatedAt,
     });
 
-    // Generate partner commission record upon completion
+    // Generate commission + provider earnings ledger upon completion using precedence rules
     if (nextStatus === 'Completed' && booking.assignedPartnerId) {
-      const exists = this.commissions.some((c) => c.bookingId === booking.id);
+      const exists = this.providerEarnings.some((e) => e.bookingId === booking.id);
       if (!exists) {
-        const partner = this.users.find((u) => u.id === booking.assignedPartnerId);
-        const rate = partner?.partnerProfile?.commissionRate ?? 18;
-        const platformFee = Math.round((booking.quotedAmount * rate) / 100);
-        const payout = booking.quotedAmount - platformFee;
-        this.commissions.unshift({
-          id: this.nextId.commission++,
-          partnerId: booking.assignedPartnerId,
-          partnerName: booking.assignedPartnerName || 'Partner',
+        const resolved = resolveCommissionRule(this.commissionRules, {
+          providerId: booking.assignedPartnerId,
+          cityId: booking.cityId,
+          category: booking.serviceCategory,
+        });
+        const platformCommission = Math.round((booking.quotedAmount * resolved.platformPercent) / 100);
+        const providerEarning = booking.quotedAmount - platformCommission;
+
+        this.providerEarnings.unshift({
+          id: this.nextId.earning++,
           bookingId: booking.id,
           bookingCode: booking.bookingCode,
           serviceName: booking.serviceName,
+          providerId: booking.assignedPartnerId,
+          providerName: booking.assignedPartnerName || 'Provider',
+          cityId: booking.cityId,
+          cityName: booking.cityName,
           grossAmount: booking.quotedAmount,
-          commissionRate: rate,
-          platformFee,
-          partnerPayout: payout,
+          platformPercent: resolved.platformPercent,
+          platformCommission,
+          providerEarning,
+          commissionRuleDesc: resolved.description,
+          paymentStatus: 'Pending',
+          commissionStatus: 'Accrued',
+          payoutId: null,
+          createdAt: booking.updatedAt,
+        });
+
+        this.commissions.unshift({
+          id: this.nextId.commission++,
+          partnerId: booking.assignedPartnerId,
+          partnerName: booking.assignedPartnerName || 'Provider',
+          bookingId: booking.id,
+          bookingCode: booking.bookingCode,
+          serviceName: booking.serviceName,
+          cityId: booking.cityId,
+          cityName: booking.cityName,
+          grossAmount: booking.quotedAmount,
+          commissionRate: resolved.platformPercent,
+          platformFee: platformCommission,
+          partnerPayout: providerEarning,
+          commissionRuleDesc: resolved.description,
           payoutStatus: 'Pending',
           paidAt: null,
           createdAt: booking.updatedAt,
@@ -1274,13 +2345,12 @@ export class DemoDataStore {
     this.pushNotification(
       booking.customerId,
       `Booking ${booking.bookingCode}: ${nextStatus}`,
-      note || `Your ${booking.serviceName} request is now ${nextStatus}.`
+      note || `Your ${booking.serviceName} request is now ${nextStatus}.`,
+      booking.cityId
     );
-
-    if (actor.role === 'admin') {
+    if (actor.role === 'admin' || actor.role === 'city_admin') {
       this.addLog(actor.id, actor.fullName, 'BOOKING_STATUS_CHANGED', 'booking', booking.id, `${booking.bookingCode}: ${prev} → ${nextStatus}`);
     }
-
     return booking;
   }
 
@@ -1290,21 +2360,28 @@ export class DemoDataStore {
     const prev = booking.status;
     booking.assignedPartnerId = null;
     booking.assignedPartnerName = null;
-    booking.status = 'Confirmed';
+    booking.status = 'Rejected';
     booking.updatedAt = formatDateISO();
     booking.history.push({
       id: this.nextId.history++,
       bookingId: booking.id,
       fromStatus: prev,
-      toStatus: 'Confirmed',
+      toStatus: 'Rejected',
       changedByName: partner.fullName,
       changedByRole: 'partner',
-      note: `Declined by partner: ${reason || 'Unavailable'}`,
+      note: `Rejected by provider: ${reason || 'Unavailable'}`,
       changedAt: booking.updatedAt,
     });
+    this.pushNotification(
+      booking.customerId,
+      `Booking ${booking.bookingCode} Re-assigning`,
+      `The assigned provider declined due to schedule. Our local team is assigning another verified provider.`,
+      booking.cityId
+    );
     return booking;
   }
 
+  // ---------- Subscriptions, Invoices & Payments (Preserved) ----------
   createSubscription(
     customer: SafeUser,
     input: { propertyId: number; planId: number; paymentMethod: PaymentMethod; paymentReference: string }
@@ -1323,6 +2400,8 @@ export class DemoDataStore {
       customerName: customer.fullName,
       propertyId: prop.id,
       propertyLabel: prop.label,
+      cityId: prop.cityId,
+      cityName: prop.city,
       planId: plan.id,
       planName: plan.name,
       monthlyFee: plan.defaultMonthlyPrice,
@@ -1343,7 +2422,9 @@ export class DemoDataStore {
       customerName: customer.fullName,
       bookingId: null,
       subscriptionId: id,
-      description: `${plan.name} Monthly Plan — ${prop.label}`,
+      cityId: prop.cityId,
+      cityName: prop.city,
+      description: `${plan.name} Monthly Plan — ${prop.label} (${prop.city})`,
       subtotal: plan.defaultMonthlyPrice,
       taxAmount: 0,
       totalAmount: plan.defaultMonthlyPrice,
@@ -1372,7 +2453,8 @@ export class DemoDataStore {
     this.pushNotification(
       customer.id,
       `${plan.name} Requested`,
-      `Your subscription for ${prop.label} will activate once payment is verified by GharSathi.`
+      `Your subscription for ${prop.label} will activate once payment is verified by GharBondhu.`,
+      prop.cityId
     );
     return sub;
   }
@@ -1404,7 +2486,8 @@ export class DemoDataStore {
     this.pushNotification(
       customer.id,
       `Payment Submitted (${inv.invoiceNumber})`,
-      `Your ${method === 'upi_manual' ? 'UPI reference' : 'cash request'} is pending admin verification.`
+      `Your ${method === 'upi_manual' ? 'UPI reference' : 'cash request'} is pending verification.`,
+      inv.cityId
     );
     return inv;
   }
@@ -1412,6 +2495,9 @@ export class DemoDataStore {
   verifyPayment(admin: SafeUser, invoiceId: number, paymentId: number, approve: boolean, notes: string): InvoiceRecord {
     const inv = this.invoices.find((i) => i.id === invoiceId);
     if (!inv) throw new Error('Invoice not found.');
+    if (admin.role === 'city_admin' && inv.cityId !== admin.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Invoice belongs to another city.');
+    }
     const pay = inv.payments.find((p) => p.id === paymentId);
     if (!pay) throw new Error('Payment record not found.');
     pay.verificationStatus = approve ? 'Verified' : 'Rejected';
@@ -1428,14 +2514,16 @@ export class DemoDataStore {
       this.pushNotification(
         inv.customerId,
         `Payment Verified: ${inv.invoiceNumber}`,
-        `₹${inv.totalAmount} received and verified. Thank you for choosing GharSathi.`
+        `₹${inv.totalAmount} received and verified. Thank you for choosing GharBondhu.`,
+        inv.cityId
       );
     } else {
       inv.status = 'Unpaid';
       this.pushNotification(
         inv.customerId,
         `Payment Rejected: ${inv.invoiceNumber}`,
-        notes || 'Please re-check your UPI reference or contact WhatsApp support.'
+        notes || 'Please re-check your UPI reference or contact WhatsApp support.',
+        inv.cityId
       );
     }
     this.addLog(
@@ -1449,6 +2537,7 @@ export class DemoDataStore {
     return inv;
   }
 
+  // ---------- Inspections (Preserved) ----------
   createInspectionReport(
     actor: SafeUser,
     input: {
@@ -1472,9 +2561,7 @@ export class DemoDataStore {
       const assigned = input.bookingId
         ? this.bookings.some((b) => b.id === input.bookingId && b.propertyId === property.id && b.assignedPartnerId === actor.id)
         : this.bookings.some((b) => b.propertyId === property.id && b.assignedPartnerId === actor.id);
-      if (!assigned) {
-        throw new Error('Forbidden');
-      }
+      if (!assigned) throw new Error('Forbidden');
     }
     const id = this.nextId.inspection++;
     const now = formatDateISO();
@@ -1484,6 +2571,7 @@ export class DemoDataStore {
       propertyId: property.id,
       propertyLabel: property.label,
       propertyLocality: property.locality,
+      cityName: property.city,
       customerId: property.customerId,
       customerName: property.customerName || 'Customer',
       inspectorId: actor.id,
@@ -1510,15 +2598,18 @@ export class DemoDataStore {
     this.pushNotification(
       property.customerId,
       'New Inspection Report Available',
-      `${actor.fullName} uploaded a ${input.overallCondition.toLowerCase()} condition report for ${property.label}.`
+      `${actor.fullName} uploaded a ${input.overallCondition.toLowerCase()} condition report for ${property.label}.`,
+      property.cityId
     );
-    if (actor.role === 'admin') {
+    if (actor.role === 'admin' || actor.role === 'city_admin') {
       this.addLog(actor.id, actor.fullName, 'INSPECTION_CREATED', 'inspection_report', id, `${property.label} (${input.overallCondition})`);
     }
     return report;
   }
 
+  // ---------- Services, Plans, Legacy Triage & Complaints ----------
   upsertService(admin: SafeUser, id: number | null, data: Omit<ServiceRecord, 'id'>): ServiceRecord {
+    if (admin.role !== 'admin') throw new Error('Only Super Admin can edit the master service catalog.');
     if (id) {
       const idx = this.services.findIndex((s) => s.id === id);
       if (idx === -1) throw new Error('Service not found.');
@@ -1529,11 +2620,17 @@ export class DemoDataStore {
     const newId = this.nextId.service++;
     const rec: ServiceRecord = { id: newId, ...data };
     this.services.push(rec);
+    for (const city of this.cities) {
+      const key = this.svcKey(city.id, newId);
+      this.cityServices.set(key, true);
+      this.cityServicePricing.set(key, { startingPrice: data.basePrice, pricingType: data.pricingType });
+    }
     this.addLog(admin.id, admin.fullName, 'SERVICE_CREATED', 'service', newId, `${data.name} (₹${data.basePrice})`);
     return rec;
   }
 
   disableService(admin: SafeUser, id: number): boolean {
+    if (admin.role !== 'admin') throw new Error('Only Super Admin can disable master services.');
     const svc = this.services.find((s) => s.id === id);
     if (!svc) return false;
     svc.isActive = false;
@@ -1542,15 +2639,10 @@ export class DemoDataStore {
   }
 
   updatePlan(admin: SafeUser, id: number, data: Partial<SubscriptionPlanRecord>): SubscriptionPlanRecord {
+    if (admin.role !== 'admin') throw new Error('Only Super Admin can modify subscription plans.');
     const plan = this.plans.find((p) => p.id === id);
     if (!plan) throw new Error('Plan not found.');
-    if (data.name !== undefined) plan.name = data.name;
-    if (data.tagline !== undefined) plan.tagline = data.tagline;
-    if (data.priceMin !== undefined) plan.priceMin = data.priceMin;
-    if (data.priceMax !== undefined) plan.priceMax = data.priceMax;
-    if (data.defaultMonthlyPrice !== undefined) plan.defaultMonthlyPrice = data.defaultMonthlyPrice;
-    if (data.features !== undefined) plan.features = data.features;
-    if (data.isActive !== undefined) plan.isActive = data.isActive;
+    Object.assign(plan, data);
     this.addLog(admin.id, admin.fullName, 'PLAN_UPDATED', 'subscription_plan', id, `${plan.name} set to ₹${plan.defaultMonthlyPrice}/mo`);
     return plan;
   }
@@ -1558,8 +2650,11 @@ export class DemoDataStore {
   updateSubscriptionStatus(admin: SafeUser, id: number, status: SubscriptionStatus): SubscriptionRecord {
     const sub = this.subscriptions.find((s) => s.id === id);
     if (!sub) throw new Error('Subscription not found.');
+    if (admin.role === 'city_admin' && sub.cityId !== admin.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Subscription belongs to another city.');
+    }
     sub.status = status;
-    this.pushNotification(sub.customerId, `Subscription ${status}`, `${sub.planName} for ${sub.propertyLabel} is now ${status}.`);
+    this.pushNotification(sub.customerId, `Subscription ${status}`, `${sub.planName} for ${sub.propertyLabel} is now ${status}.`, sub.cityId);
     this.addLog(admin.id, admin.fullName, 'SUBSCRIPTION_UPDATED', 'subscription', id, `${sub.planName} → ${status}`);
     return sub;
   }
@@ -1569,7 +2664,7 @@ export class DemoDataStore {
     if (!comm) throw new Error('Commission record not found.');
     comm.payoutStatus = 'Paid';
     comm.paidAt = formatDateISO();
-    this.pushNotification(comm.partnerId, 'Payout Released', `₹${comm.partnerPayout} for ${comm.bookingCode} has been marked Paid.`);
+    this.pushNotification(comm.partnerId, 'Payout Released', `₹${comm.partnerPayout} for ${comm.bookingCode} has been marked Paid.`, comm.cityId);
     this.addLog(admin.id, admin.fullName, 'COMMISSION_PAID', 'partner_commission', id, `${comm.partnerName} ₹${comm.partnerPayout}`);
     return comm;
   }
@@ -1582,6 +2677,8 @@ export class DemoDataStore {
       customerName: customer.fullName,
       bookingId: booking ? booking.id : null,
       bookingCode: booking ? booking.bookingCode : null,
+      cityId: booking?.cityId ?? null,
+      cityName: booking?.cityName ?? null,
       subject: input.subject,
       description: input.description,
       status: 'Open',
@@ -1596,29 +2693,200 @@ export class DemoDataStore {
   resolveComplaint(admin: SafeUser, id: number, status: ComplaintStatus, adminResponse: string): ComplaintRecord {
     const comp = this.complaints.find((c) => c.id === id);
     if (!comp) throw new Error('Complaint not found.');
+    if (admin.role === 'city_admin' && comp.cityId !== admin.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Complaint belongs to another city.');
+    }
     comp.status = status;
     comp.adminResponse = adminResponse;
     if (status === 'Resolved' || status === 'Closed') comp.resolvedAt = formatDateISO();
-    this.pushNotification(comp.customerId, `Ticket ${status}: ${comp.subject}`, adminResponse || `Your support request is now ${status}.`);
+    this.pushNotification(comp.customerId, `Ticket ${status}: ${comp.subject}`, adminResponse || `Your support request is now ${status}.`, comp.cityId);
     this.addLog(admin.id, admin.fullName, 'COMPLAINT_UPDATED', 'complaint', id, `${comp.subject} → ${status}`);
     return comp;
   }
 
-  getOverviewStats(): AdminOverviewStats {
+  assignLegacyLocation(
+    superAdmin: SafeUser,
+    entityType: 'property' | 'booking' | 'partner',
+    entityId: number,
+    cityId: number,
+    serviceAreaId: number | null
+  ) {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can update legacy location assignments.');
+    const city = this.cities.find((c) => c.id === cityId);
+    if (!city) throw new Error('City not found.');
+    const area = serviceAreaId ? city.areas.find((a) => a.id === serviceAreaId) : null;
+
+    if (entityType === 'property') {
+      const p = this.properties.find((x) => x.id === entityId);
+      if (!p) throw new Error('Property not found.');
+      p.city = city.name;
+      p.cityId = city.id;
+      p.serviceAreaId = area?.id ?? null;
+      p.serviceAreaName = area?.name ?? null;
+      p.needsLocationReview = !area;
+    } else if (entityType === 'booking') {
+      const b = this.bookings.find((x) => x.id === entityId);
+      if (!b) throw new Error('Booking not found.');
+      b.cityId = city.id;
+      b.cityName = city.name;
+      b.serviceAreaId = area?.id ?? null;
+      b.serviceAreaName = area?.name ?? null;
+      b.needsLocationReview = !area;
+    } else {
+      const u = this.users.find((x) => x.id === entityId && x.role === 'partner');
+      if (!u?.partnerProfile) throw new Error('Provider not found.');
+      u.partnerProfile.cityId = city.id;
+      u.partnerProfile.cityName = city.name;
+      u.partnerProfile.needsLocationReview = false;
+    }
+    this.addLog(superAdmin.id, superAdmin.fullName, 'LEGACY_LOCATION_ASSIGNED', entityType, entityId, `Assigned to ${city.name}${area ? ` / ${area.name}` : ''}`);
+  }
+
+  // ---------- Reports & City-Wise Analytics ----------
+  getCityRevenueSummaries(scopedCityId?: number | null): CityRevenueSummary[] {
+    const targetCities = scopedCityId ? this.cities.filter((c) => c.id === scopedCityId) : this.cities;
+    return targetCities.map((city) => {
+      const cityBookings = this.bookings.filter((b) => b.cityId === city.id);
+      const cityEarnings = this.providerEarnings.filter((e) => e.cityId === city.id);
+      const customerIds = new Set(cityBookings.map((b) => b.customerId));
+      this.properties.filter((p) => p.cityId === city.id).forEach((p) => customerIds.add(p.customerId));
+      return {
+        cityId: city.id,
+        cityName: city.name,
+        bookingsCount: cityBookings.length,
+        completedBookings: cityBookings.filter((b) => b.status === 'Completed').length,
+        grossRevenue: this.invoices.filter((i) => i.cityId === city.id && i.status === 'Paid').reduce((s, i) => s + i.totalAmount, 0),
+        platformCommission: cityEarnings.reduce((s, e) => s + e.platformCommission, 0),
+        providerEarnings: cityEarnings.reduce((s, e) => s + e.providerEarning, 0),
+        activeProviders: this.users.filter((u) => u.role === 'partner' && u.partnerProfile?.approvalStatus === 'approved' && u.partnerProfile.cityId === city.id).length,
+        activeCustomers: customerIds.size,
+      };
+    });
+  }
+
+  getOverviewStats(scopedCityId?: number | null): AdminOverviewStats {
     const currentMonth = new Date().toISOString().slice(0, 7);
-    const monthlyRevenue = this.invoices
-      .filter((i) => i.status === 'Paid' && (i.paidAt || i.createdAt).startsWith(currentMonth))
-      .reduce((acc, i) => acc + i.totalAmount, 0);
+    const bookings = scopedCityId ? this.bookings.filter((b) => b.cityId === scopedCityId) : this.bookings;
+    const properties = scopedCityId ? this.properties.filter((p) => p.cityId === scopedCityId) : this.properties;
+    const subs = scopedCityId ? this.subscriptions.filter((s) => s.cityId === scopedCityId) : this.subscriptions;
+    const invoices = scopedCityId ? this.invoices.filter((i) => i.cityId === scopedCityId) : this.invoices;
+    const partners = scopedCityId
+      ? this.users.filter((u) => u.role === 'partner' && u.partnerProfile?.cityId === scopedCityId)
+      : this.users.filter((u) => u.role === 'partner');
+    const complaints = scopedCityId ? this.complaints.filter((c) => c.cityId === scopedCityId) : this.complaints;
+    const earnings = scopedCityId ? this.providerEarnings.filter((e) => e.cityId === scopedCityId) : this.providerEarnings;
+    const areaRequests = scopedCityId ? this.serviceAreaRequests.filter((r) => r.cityId === scopedCityId) : this.serviceAreaRequests;
+
     return {
-      totalCustomers: this.users.filter((u) => u.role === 'customer').length,
-      totalProperties: this.properties.length,
-      totalBookings: this.bookings.length,
-      pendingBookings: this.bookings.filter((b) => b.status === 'Pending' || b.status === 'Confirmed').length,
-      activeSubscriptions: this.subscriptions.filter((s) => s.status === 'Active').length,
-      monthlyRevenue,
-      pendingPartnerApprovals: this.users.filter((u) => u.role === 'partner' && u.partnerProfile?.approvalStatus === 'pending').length,
-      openComplaints: this.complaints.filter((c) => c.status === 'Open' || c.status === 'In Review').length,
-      pendingPayments: this.invoices.filter((i) => i.status === 'Verification Pending').length,
+      totalCustomers: scopedCityId
+        ? new Set(properties.map((p) => p.customerId).concat(bookings.map((b) => b.customerId))).size
+        : this.users.filter((u) => u.role === 'customer').length,
+      totalProperties: properties.length,
+      totalBookings: bookings.length,
+      pendingBookings: bookings.filter((b) => b.status === 'Pending' || b.status === 'Confirmed' || b.status === 'Rejected').length,
+      activeSubscriptions: subs.filter((s) => s.status === 'Active').length,
+      monthlyRevenue: invoices
+        .filter((i) => i.status === 'Paid' && (i.paidAt || i.createdAt).startsWith(currentMonth))
+        .reduce((acc, i) => acc + i.totalAmount, 0),
+      totalPlatformCommission: earnings.reduce((acc, e) => acc + e.platformCommission, 0),
+      pendingPartnerApprovals: partners.filter((u) => u.partnerProfile?.approvalStatus === 'pending').length,
+      openComplaints: complaints.filter((c) => c.status === 'Open' || c.status === 'In Review').length,
+      pendingPayments: invoices.filter((i) => i.status === 'Verification Pending').length,
+      activeCities: scopedCityId ? 1 : this.cities.filter((c) => c.isActive).length,
+      totalProviders: partners.length,
+      openAreaRequests: areaRequests.filter((r) => r.status === 'Open').length,
+      legacyReviewCount:
+        this.properties.filter((p) => p.needsLocationReview).length +
+        this.bookings.filter((b) => b.needsLocationReview).length +
+        this.users.filter((u) => u.role === 'partner' && u.partnerProfile?.needsLocationReview).length,
     };
+  }
+
+  checkUploadAccess(user: SafeUser, uploadUrl: string): 'allow' | 'deny' | 'unlinked' {
+    if (user.role === 'admin') return 'allow';
+
+    const cityAdminCityId =
+      user.role === 'city_admin' ? (user.cityAdminProfile?.cityId ?? null) : null;
+    let found = false;
+
+    const isAllowedCity = (cityIdVal: number | null | undefined): boolean =>
+      user.role === 'city_admin' &&
+      cityAdminCityId !== null &&
+      cityIdVal !== null &&
+      cityIdVal !== undefined &&
+      cityIdVal === cityAdminCityId;
+
+    // 1. Property photos
+    const matchedProps = this.properties.filter((p) => p.photoUrl === uploadUrl);
+    if (matchedProps.length > 0) {
+      found = true;
+      for (const p of matchedProps) {
+        if (user.role === 'customer' && p.customerId === user.id) return 'allow';
+        if (
+          user.role === 'partner' &&
+          this.bookings.some((b) => b.propertyId === p.id && b.assignedPartnerId === user.id)
+        ) {
+          return 'allow';
+        }
+        if (isAllowedCity(p.cityId)) return 'allow';
+      }
+    }
+
+    // 2. Inspection report photos
+    const matchedInspections = this.inspections.filter((ir) =>
+      ir.photos.some((ph) => ph.photoUrl === uploadUrl)
+    );
+    if (matchedInspections.length > 0) {
+      found = true;
+      for (const ir of matchedInspections) {
+        const prop = this.properties.find((p) => p.id === ir.propertyId);
+        const booking = ir.bookingId ? this.bookings.find((b) => b.id === ir.bookingId) : undefined;
+        if (user.role === 'customer' && (prop?.customerId === user.id || ir.customerId === user.id)) {
+          return 'allow';
+        }
+        if (
+          user.role === 'partner' &&
+          (ir.inspectorId === user.id ||
+            booking?.assignedPartnerId === user.id ||
+            (prop ? this.bookings.some((b) => b.propertyId === prop.id && b.assignedPartnerId === user.id) : false))
+        ) {
+          return 'allow';
+        }
+        if (isAllowedCity(prop?.cityId ?? booking?.cityId)) return 'allow';
+      }
+    }
+
+    // 3. Booking before/after photos
+    const matchedBookings = this.bookings.filter(
+      (b) => b.beforePhotoUrl === uploadUrl || b.afterPhotoUrl === uploadUrl
+    );
+    if (matchedBookings.length > 0) {
+      found = true;
+      for (const b of matchedBookings) {
+        if (user.role === 'customer' && b.customerId === user.id) return 'allow';
+        if (user.role === 'partner' && b.assignedPartnerId === user.id) return 'allow';
+        if (isAllowedCity(b.cityId)) return 'allow';
+      }
+    }
+
+    // 4. Partner profile photos
+    const matchedPartners = this.users.filter(
+      (u) => u.role === 'partner' && u.partnerProfile?.profilePhotoUrl === uploadUrl
+    );
+    if (matchedPartners.length > 0) {
+      found = true;
+      for (const p of matchedPartners) {
+        if (p.id === user.id) return 'allow';
+        if (p.partnerProfile?.approvalStatus === 'approved') return 'allow';
+        if (isAllowedCity(p.partnerProfile?.cityId)) return 'allow';
+      }
+    }
+
+    // 5. Public catalog service images
+    if (this.services.some((s) => s.imageUrl === uploadUrl)) {
+      return 'allow';
+    }
+
+    return found ? 'deny' : 'unlinked';
   }
 }

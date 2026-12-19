@@ -103,7 +103,7 @@ export const PWAInstallButton: React.FC<{ variant?: 'light' | 'dark' | 'inline' 
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4" role="dialog" aria-modal="true">
             <div className="w-full max-w-sm rounded-xl bg-white p-6 text-slate-900 shadow-xl animate-panel-enter">
               <div className="flex items-start justify-between gap-4">
-                <h3 className="text-base font-semibold font-display">Install GharSathi on iOS</h3>
+                <h3 className="text-base font-semibold font-display">Install GharBondhu on iOS</h3>
                 <button
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
@@ -116,7 +116,7 @@ export const PWAInstallButton: React.FC<{ variant?: 'light' | 'dark' | 'inline' 
               <ol className="mt-3 space-y-2 text-sm text-slate-600 list-decimal list-inside">
                 <li>Tap the <strong>Share</strong> icon in your Safari toolbar.</li>
                 <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
-                <li>Tap <strong>Add</strong> to launch GharSathi like an app.</li>
+                <li>Tap <strong>Add</strong> to launch GharBondhu like an app.</li>
               </ol>
               <button
                 type="button"

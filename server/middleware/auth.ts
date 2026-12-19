@@ -1,7 +1,12 @@
 import type { CookieOptions, NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import type { SafeUser, UserRole } from '../../src/shared/types.ts';
-import { SESSION_COOKIE_NAME, SESSION_TTL_MS } from '../config.ts';
+import {
+  LEGACY_SESSION_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
+  resolveCookiePolicy,
+} from '../config.ts';
 import { demoStore, mysqlStore } from '../db/index.ts';
 
 export interface AuthRequest extends Request {
@@ -23,22 +28,23 @@ function buildCookieConfig(req: Request): {
   isCrossSite: boolean;
   options: CookieOptions & { partitioned?: boolean };
 } {
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const configuredSameSite = (process.env.COOKIE_SAME_SITE || '').toLowerCase();
-  const forceSecure = String(process.env.COOKIE_SECURE || '').toLowerCase() === 'true';
-  const useCrossSiteCookie = configuredSameSite === 'none' || isHttps;
-  const secure = useCrossSiteCookie || forceSecure;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const isHttps = req.secure || forwardedProto === 'https';
+  const policy = resolveCookiePolicy(isHttps);
 
   const options: CookieOptions & { partitioned?: boolean } = {
     httpOnly: true,
-    secure,
-    sameSite: useCrossSiteCookie ? 'none' : 'lax',
+    secure: policy.secure,
+    sameSite: policy.sameSite,
     path: '/',
   };
-  if (useCrossSiteCookie) {
+  if (policy.partitioned) {
     options.partitioned = true;
   }
-  return { isCrossSite: useCrossSiteCookie, options };
+  return { isCrossSite: policy.sameSite === 'none', options };
 }
 
 export function setSessionCookie(req: Request, res: Response, sessionId: string) {
@@ -52,6 +58,7 @@ export function setSessionCookie(req: Request, res: Response, sessionId: string)
 export function clearSessionCookie(req: Request, res: Response) {
   const { options } = buildCookieConfig(req);
   res.clearCookie(SESSION_COOKIE_NAME, options);
+  res.clearCookie(LEGACY_SESSION_COOKIE_NAME, options);
 }
 
 // CSRF guard for cookie-authenticated mutations
@@ -61,7 +68,7 @@ export function verifyMutationOrigin(req: Request, res: Response, next: NextFunc
     return next();
   }
   const requestedWith = req.headers['x-requested-with'];
-  if (requestedWith === 'GharSathi') {
+  if (requestedWith === 'GharBondhu' || requestedWith === 'GharSathi') {
     return next();
   }
   const origin = req.headers.origin;
@@ -83,7 +90,7 @@ export function verifyMutationOrigin(req: Request, res: Response, next: NextFunc
 }
 
 export async function attachSession(req: AuthRequest, _res: Response, next: NextFunction) {
-  const sid = req.cookies?.[SESSION_COOKIE_NAME];
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] || req.cookies?.[LEGACY_SESSION_COOKIE_NAME];
   if (!sid || typeof sid !== 'string' || !SESSION_ID_PATTERN.test(sid)) {
     return next();
   }

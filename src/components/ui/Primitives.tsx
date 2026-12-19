@@ -16,7 +16,7 @@ export const BrandMark: React.FC<{ tone?: 'light' | 'dark' }> = ({ tone = 'dark'
       tone === 'light' ? 'text-white' : 'text-[#0F2342]'
     }`}
   >
-    Ghar<span className="text-[#EA580C]">Sathi</span>
+    Ghar<span className="text-[#EA580C]">Bondhu</span>
   </span>
 );
 
@@ -56,16 +56,16 @@ export const StatusLabel: React.FC<{ status: string }> = ({ status }) => {
   let tone = 'text-slate-700';
   let Icon = Clock;
 
-  if (['completed', 'paid', 'active', 'approved', 'verified', 'excellent', 'resolved', 'closed'].includes(s)) {
+  if (['completed', 'paid', 'active', 'approved', 'verified', 'excellent', 'resolved', 'closed', 'launched', 'settled', 'available'].includes(s)) {
     tone = 'text-emerald-700';
     Icon = CheckCircle2;
-  } else if (['cancelled', 'rejected', 'suspended', 'urgent repair', 'unpaid', 'void'].includes(s)) {
+  } else if (['cancelled', 'rejected', 'suspended', 'urgent repair', 'unpaid', 'void', 'offline'].includes(s)) {
     tone = 'text-rose-700';
     Icon = XCircle;
-  } else if (['pending', 'pending payment', 'verification pending', 'pending verification', 'needs attention', 'open', 'in review'].includes(s)) {
+  } else if (['pending', 'pending payment', 'verification pending', 'pending verification', 'needs attention', 'open', 'in review', 'busy', 'accrued'].includes(s)) {
     tone = 'text-amber-700';
     Icon = AlertCircle;
-  } else if (['confirmed', 'partner assigned', 'accepted', 'in progress', 'good'].includes(s)) {
+  } else if (['confirmed', 'partner assigned', 'provider assigned', 'accepted', 'in progress', 'good', 'reviewed'].includes(s)) {
     tone = 'text-[#0F2342]';
     Icon = Clock;
   }
@@ -158,7 +158,7 @@ export const DemoModeNotice: React.FC<{ dataMode: 'live' | 'demo' }> = ({ dataMo
   if (dataMode !== 'demo') return null;
   return (
     <div className="border-b border-amber-200 bg-amber-50/90 px-4 py-2 text-center text-xs text-amber-900">
-      <strong className="font-semibold">Preview Demo Mode:</strong> Showing sample Dibrugarh data in memory. Connect MySQL in <code className="font-mono text-[11px]">.env</code> for live persistent storage.
+      <strong className="font-semibold">Preview Demo Mode:</strong> Showing multi-city Assam sample data in memory. Connect MySQL in <code className="font-mono text-[11px]">.env</code> for live persistent storage.
     </div>
   );
 };

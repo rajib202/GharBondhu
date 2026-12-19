@@ -27,7 +27,7 @@ function validateStrongAdminPassword(password: string): string | null {
  *
  * Usage:
  *   Option A (non-interactive via environment variables):
- *     ADMIN_NAME="Your Name" ADMIN_EMAIL="admin@gharsathi.in" ADMIN_PHONE="+919435000000" ADMIN_PASSWORD="StrongPassword123" npm run admin:setup
+ *     ADMIN_NAME="Your Name" ADMIN_EMAIL="admin@gharbondhu.in" ADMIN_PHONE="+919435000000" ADMIN_PASSWORD="StrongPassword123" npm run admin:setup
  *
  *   Option B (interactive prompt):
  *     npm run admin:setup
@@ -86,7 +86,7 @@ async function main() {
       [res.insertId, res.insertId]
     );
     await conn.commit();
-    console.log(`[GharSathi] Initial administrator created successfully for ${email}. Setup is now locked.`);
+    console.log(`[GharBondhu] Initial super administrator created successfully for ${email}. Setup is now locked.`);
   } catch (err) {
     await conn.rollback();
     throw err;
@@ -96,6 +96,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('[GharSathi] Admin setup aborted:', err instanceof Error ? err.message : err);
+  console.error('[GharBondhu] Admin setup aborted:', err instanceof Error ? err.message : err);
   process.exit(1);
 });

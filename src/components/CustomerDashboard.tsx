@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Building2,
@@ -22,6 +22,7 @@ import type {
   ComplaintRecord,
   InspectionReportRecord,
   InvoiceRecord,
+  LocationPreference,
   NotificationRecord,
   PaymentMethod,
   PropertyRecord,
@@ -31,6 +32,7 @@ import type {
 import { apiFetch, formatDateShort, formatDateTimeShort, formatINR, uploadSinglePhoto } from '../lib/api.ts';
 import { PWAInstallButton } from '../lib/pwa.tsx';
 import { InspectionReportCard } from './InspectionReportView.tsx';
+import { LocationTriggerButton } from './LocationSelector.tsx';
 import { BrandMark, DemoModeNotice, EmptyState, Modal, SafeImage, StatusLabel, WhatsAppLink } from './ui/Primitives.tsx';
 
 type CustomerTab =
@@ -57,7 +59,10 @@ interface CustomerOverviewPayload {
 interface CustomerDashboardProps {
   user: SafeUser;
   catalog: CatalogResponse;
+  location: LocationPreference | null;
+  onOpenLocationModal: () => void;
   initialServiceId?: number | null;
+  initialProviderId?: number | null;
   onUserUpdated: (user: SafeUser) => void;
   onLogout: () => void;
   onHome: () => void;
@@ -66,7 +71,10 @@ interface CustomerDashboardProps {
 export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   user,
   catalog,
+  location,
+  onOpenLocationModal,
   initialServiceId,
+  initialProviderId,
   onUserUpdated,
   onLogout,
   onHome,
@@ -77,6 +85,13 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
 
+  const defaultCity = useMemo(() => {
+    if (location?.cityId) {
+      return catalog.cities.find((c) => c.id === location.cityId) || catalog.cities[0];
+    }
+    return catalog.cities[0];
+  }, [catalog.cities, location?.cityId]);
+
   // Property modal
   const [showAddProperty, setShowAddProperty] = useState(false);
   const [propLabel, setPropLabel] = useState('');
@@ -84,9 +99,13 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [propArea, setPropArea] = useState('1400');
   const [propBeds, setPropBeds] = useState('3');
   const [propOcc, setPropOcc] = useState<PropertyRecord['occupancyStatus']>('vacant');
+  const [propCityId, setPropCityId] = useState<string>(defaultCity ? String(defaultCity.id) : '');
+  const [propServiceAreaId, setPropServiceAreaId] = useState<string>(
+    location?.serviceAreaId ? String(location.serviceAreaId) : ''
+  );
   const [propAddr, setPropAddr] = useState('');
-  const [propLocality, setPropLocality] = useState('Milan Nagar');
-  const [propPin, setPropPin] = useState('786003');
+  const [propLocality, setPropLocality] = useState(location?.serviceAreaName || defaultCity?.areas[0]?.name || '');
+  const [propPin, setPropPin] = useState(location?.pincode || defaultCity?.areas[0]?.pincodes[0] || '');
   const [propNotes, setPropNotes] = useState('');
   const [propPhoto, setPropPhoto] = useState<string | null>(null);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
@@ -94,6 +113,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   // Booking form
   const [bookPropId, setBookPropId] = useState('');
   const [bookServiceId, setBookServiceId] = useState(initialServiceId ? String(initialServiceId) : '');
+  const [bookProviderId, setBookProviderId] = useState(initialProviderId ? String(initialProviderId) : '');
   const [bookDate, setBookDate] = useState(() => {
     const d = new Date();
     d.setDate(d.getDate() + 2);
@@ -128,7 +148,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [profName, setProfName] = useState(user.fullName);
   const [profPhone, setProfPhone] = useState(user.phone);
   const [profAddr, setProfAddr] = useState(user.customerProfile?.addressLine || '');
-  const [profCity, setProfCity] = useState(user.customerProfile?.city || 'Dibrugarh');
+  const [profCity, setProfCity] = useState(user.customerProfile?.city || location?.cityName || 'Dibrugarh');
   const [profPin, setProfPin] = useState(user.customerProfile?.pincode || '');
   const [profEmergency, setProfEmergency] = useState(user.customerProfile?.emergencyContact || '');
 
@@ -157,6 +177,53 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     loadData();
   }, [loadData]);
 
+  const selectedPropCity = useMemo(
+    () => catalog.cities.find((c) => String(c.id) === propCityId) || defaultCity,
+    [catalog.cities, propCityId, defaultCity]
+  );
+
+  const selectedBookingProperty = useMemo(
+    () => data?.properties.find((p) => String(p.id) === bookPropId) || null,
+    [data?.properties, bookPropId]
+  );
+
+  const selectedService = catalog.services.find((s) => String(s.id) === bookServiceId);
+
+  const eligibleProviders = useMemo(() => {
+    if (!selectedBookingProperty || !bookServiceId) return [];
+    const sId = Number(bookServiceId);
+    return catalog.providers.filter((pr) => {
+      if (selectedBookingProperty.cityId && pr.cityId !== selectedBookingProperty.cityId) return false;
+      if (!pr.serviceIds.includes(sId)) return false;
+      if (
+        selectedBookingProperty.serviceAreaName &&
+        pr.approvedAreaNames.length > 0 &&
+        !pr.approvedAreaNames.some((n) => n.toLowerCase() === selectedBookingProperty.serviceAreaName?.toLowerCase())
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [catalog.providers, selectedBookingProperty, bookServiceId]);
+
+  const handlePropCityChange = (nextCityId: string) => {
+    setPropCityId(nextCityId);
+    const city = catalog.cities.find((c) => String(c.id) === nextCityId);
+    const firstArea = city?.areas[0];
+    setPropServiceAreaId(firstArea ? String(firstArea.id) : '');
+    setPropLocality(firstArea?.name || '');
+    setPropPin(firstArea?.pincodes[0] || '');
+  };
+
+  const handlePropAreaChange = (nextAreaId: string) => {
+    setPropServiceAreaId(nextAreaId);
+    const area = selectedPropCity?.areas.find((a) => String(a.id) === nextAreaId);
+    if (area) {
+      setPropLocality(area.name);
+      if (area.pincodes[0]) setPropPin(area.pincodes[0]);
+    }
+  };
+
   const handlePropPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -174,6 +241,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const handleAddProperty = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const city = catalog.cities.find((c) => String(c.id) === propCityId);
       await apiFetch('/api/customer/properties', {
         method: 'POST',
         body: JSON.stringify({
@@ -184,7 +252,9 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
           occupancyStatus: propOcc,
           addressLine: propAddr,
           locality: propLocality,
-          city: 'Dibrugarh',
+          city: city?.name || 'Dibrugarh',
+          cityId: city?.id ?? null,
+          serviceAreaId: propServiceAreaId ? Number(propServiceAreaId) : null,
           pincode: propPin,
           notes: propNotes,
           photoUrl: propPhoto,
@@ -213,9 +283,11 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
           preferredDate: bookDate,
           preferredSlot: bookSlot,
           customerNotes: bookNotes,
+          preferredProviderId: bookProviderId ? Number(bookProviderId) : null,
         }),
       });
       setBookNotes('');
+      setBookProviderId('');
       setTab('bookings');
       showNotice('Service request submitted. Pending confirmation.');
       await loadData();
@@ -355,7 +427,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     { id: 'profile', label: 'Profile', icon: User },
   ];
 
-  const selectedService = catalog.services.find((s) => String(s.id) === bookServiceId);
+  const effectiveServicePrice = selectedService ? (selectedService.cityPrice ?? selectedService.basePrice) : 0;
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] flex flex-col">
@@ -406,7 +478,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
 
         {/* Main Workspace */}
         <div className="flex-1 flex flex-col min-w-0 pb-20 lg:pb-8">
-          <header className="sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 sm:px-6 h-16">
+          <header className="sticky top-0 z-30 flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 sm:px-6 h-16">
             <div className="flex items-center gap-3 min-w-0">
               <button type="button" onClick={onHome} className="lg:hidden shrink-0">
                 <BrandMark />
@@ -415,11 +487,14 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                 {navItems.find((i) => i.id === tab)?.label}
               </h1>
             </div>
-            <div className="flex items-center gap-2.5 shrink-0">
-              <PWAInstallButton variant="light" />
+            <div className="flex items-center gap-2 shrink-0">
+              <LocationTriggerButton location={location} onClick={onOpenLocationModal} />
+              <div className="hidden sm:block">
+                <PWAInstallButton variant="light" />
+              </div>
               <WhatsAppLink
                 phone={catalog.whatsappNumber}
-                message={`Hello GharSathi, I am ${user.fullName} and need assistance.`}
+                message={`Hello GharBondhu, I am ${user.fullName} and need assistance.`}
                 label="WhatsApp"
               />
               <button
@@ -466,7 +541,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                       <div className="rounded-xl border border-slate-200 bg-white p-5">
                         <p className="text-xs text-slate-500">Active Bookings</p>
                         <p className="mt-1 font-display text-2xl font-bold text-[#0F2342] tabular-nums">
-                          {data.bookings.filter((b) => !['Completed', 'Cancelled'].includes(b.status)).length}
+                          {data.bookings.filter((b) => !['Completed', 'Cancelled', 'Rejected'].includes(b.status)).length}
                         </p>
                       </div>
                       <div className="rounded-xl border border-slate-200 bg-white p-5">
@@ -504,7 +579,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                 <div className="min-w-0">
                                   <p className="text-sm font-semibold text-[#0F2342] truncate">{b.serviceName}</p>
                                   <p className="text-xs text-slate-500 truncate">
-                                    {b.bookingCode} · {b.propertyLabel} · {formatDateShort(b.preferredDate)}
+                                    {b.bookingCode} · {b.propertyLabel} · {b.cityName || ''} · {formatDateShort(b.preferredDate)}
                                   </p>
                                 </div>
                                 <StatusLabel status={b.status} />
@@ -551,8 +626,10 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
 
                 {tab === 'properties' && (
                   <div className="space-y-5">
-                    <div className="flex items-center justify-between gap-4">
-                      <p className="text-sm text-slate-600">Manage homes, flats, commercial units, and vacant plots in Dibrugarh.</p>
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <p className="text-sm text-slate-600">
+                        Manage homes, flats, commercial units, and vacant plots across active GharBondhu cities.
+                      </p>
                       <button
                         type="button"
                         onClick={() => setShowAddProperty(true)}
@@ -565,7 +642,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     {data.properties.length === 0 ? (
                       <EmptyState
                         title="No properties saved yet"
-                        description="Add your first Dibrugarh property to book inspections, cleaning, or monthly watch plans."
+                        description="Add your first property in any active city to book inspections, repairs, cleaning, or monthly watch plans."
                         actionLabel="Add Property"
                         onAction={() => setShowAddProperty(true)}
                       />
@@ -581,7 +658,9 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                 {p.propertyType.replace('_', ' ')} · {p.areaSqft} sq ft · {p.occupancyStatus.replace('_', ' ')}
                               </p>
                               <h3 className="mt-1 font-display text-lg font-bold text-[#0F2342]">{p.label}</h3>
-                              <p className="mt-1 text-sm text-slate-600">{p.addressLine}, {p.locality}, {p.city} – {p.pincode}</p>
+                              <p className="mt-1 text-sm text-slate-600">
+                                {p.addressLine}, {p.serviceAreaName || p.locality}, {p.city} – {p.pincode}
+                              </p>
                               {p.notes && <p className="mt-2 text-xs text-slate-500 border-t border-slate-100 pt-2">{p.notes}</p>}
                             </div>
                           </div>
@@ -595,13 +674,13 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                   <div className="rounded-xl border border-slate-200 bg-white p-6">
                     <h2 className="font-display text-lg font-bold text-[#0F2342]">Book a Home Service or Inspection</h2>
                     <p className="mt-1 text-sm text-slate-500">
-                      Select one of your saved properties, pick a service, and choose your preferred date and time slot.
+                      Select your saved property, choose a service available in that city, and optionally pick a preferred verified local professional.
                     </p>
                     {data.properties.length === 0 ? (
                       <div className="mt-5">
                         <EmptyState
                           title="Add a property first"
-                          description="We need the property address in Dibrugarh before creating a booking."
+                          description="We need your property city and street address before matching local service professionals."
                           actionLabel="Add Property"
                           onAction={() => { setTab('properties'); setShowAddProperty(true); }}
                         />
@@ -614,11 +693,16 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                             <select
                               required
                               value={bookPropId}
-                              onChange={(e) => setBookPropId(e.target.value)}
+                              onChange={(e) => {
+                                setBookPropId(e.target.value);
+                                setBookProviderId('');
+                              }}
                               className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm"
                             >
                               {data.properties.map((p) => (
-                                <option key={p.id} value={p.id}>{p.label} ({p.locality})</option>
+                                <option key={p.id} value={p.id}>
+                                  {p.label} ({p.serviceAreaName || p.locality}, {p.city})
+                                </option>
                               ))}
                             </select>
                           </div>
@@ -627,14 +711,22 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                             <select
                               required
                               value={bookServiceId}
-                              onChange={(e) => setBookServiceId(e.target.value)}
+                              onChange={(e) => {
+                                setBookServiceId(e.target.value);
+                                setBookProviderId('');
+                              }}
                               className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm"
                             >
-                              {catalog.services.map((s) => (
-                                <option key={s.id} value={s.id}>
-                                  {s.name} — {formatINR(s.basePrice)} {s.priceUnit}
-                                </option>
-                              ))}
+                              {catalog.services.map((s) => {
+                                const price = s.cityPrice ?? s.basePrice;
+                                const avail = s.isAvailableInCity !== false;
+                                return (
+                                  <option key={s.id} value={s.id} disabled={!avail}>
+                                    {s.name} — {s.pricingType === 'quotation' && price === 0 ? 'On quote' : `${formatINR(price)} ${s.priceUnit}`}
+                                    {!avail ? ' (Unavailable in city)' : ''}
+                                  </option>
+                                );
+                              })}
                             </select>
                           </div>
                           <div>
@@ -662,6 +754,30 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                             </select>
                           </div>
                         </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">
+                            Preferred Verified Local Provider (Optional)
+                          </label>
+                          <select
+                            value={bookProviderId}
+                            onChange={(e) => setBookProviderId(e.target.value)}
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm"
+                          >
+                            <option value="">Auto-match best available local professional</option>
+                            {eligibleProviders.map((pr) => (
+                              <option key={pr.id} value={pr.id}>
+                                {pr.fullName} — {pr.primarySkill} · ★ {pr.ratingAvg || 'New'} · {pr.availabilityStatus}
+                              </option>
+                            ))}
+                          </select>
+                          {selectedBookingProperty && eligibleProviders.length === 0 && (
+                            <p className="mt-1 text-xs text-slate-500">
+                              No provider is directly listed in this area for that service yet; GharBondhu operations will match and confirm an approved local pro for {selectedBookingProperty.city}.
+                            </p>
+                          )}
+                        </div>
+
                         <div>
                           <label className="block text-xs font-semibold text-slate-700 mb-1">Instructions / Notes</label>
                           <textarea
@@ -674,15 +790,21 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                         </div>
                         {selectedService && (
                           <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
-                            <span className="text-slate-600">{selectedService.name} ({selectedService.durationLabel})</span>
+                            <span className="text-slate-600">
+                              {selectedService.name} ({selectedService.durationLabel}) ·{' '}
+                              <span className="capitalize">{selectedService.pricingType} pricing</span>
+                            </span>
                             <span className="font-mono font-bold text-[#0F2342] tabular-nums">
-                              Estimated {formatINR(selectedService.basePrice)} {selectedService.priceUnit}
+                              {selectedService.pricingType === 'quotation' && effectiveServicePrice === 0
+                                ? 'Quotation after site check'
+                                : `Estimated ${formatINR(effectiveServicePrice)} ${selectedService.priceUnit}`}
                             </span>
                           </div>
                         )}
                         <button
                           type="submit"
-                          className="rounded-lg bg-[#EA580C] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#C2410C]"
+                          disabled={selectedService?.isAvailableInCity === false}
+                          className="rounded-lg bg-[#EA580C] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#C2410C] disabled:opacity-50"
                         >
                           Submit Booking Request
                         </button>
@@ -696,7 +818,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     {data.bookings.length === 0 ? (
                       <EmptyState
                         title="No bookings found"
-                        description="Submit a service request to track partner assignment and status history."
+                        description="Submit a service request to track local provider assignment and status history."
                         actionLabel="Book a Service"
                         onAction={() => setTab('book')}
                       />
@@ -710,13 +832,16 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               </p>
                               <h3 className="mt-1 font-display text-lg font-bold text-[#0F2342]">{b.serviceName}</h3>
                               <p className="text-sm text-slate-600">
-                                {b.propertyLabel} ({b.propertyLocality})
-                                {b.assignedPartnerName ? ` · Partner: ${b.assignedPartnerName}` : ' · Partner pending assignment'}
+                                {b.propertyLabel} ({b.serviceAreaName || b.propertyLocality}
+                                {b.cityName ? `, ${b.cityName}` : ''})
+                                {b.assignedPartnerName ? ` · Provider: ${b.assignedPartnerName}` : ' · Provider pending assignment'}
                               </p>
                             </div>
                             <div className="text-right">
                               <StatusLabel status={b.status} />
-                              <p className="mt-1 font-mono text-sm font-bold text-[#0F2342] tabular-nums">{formatINR(b.quotedAmount)}</p>
+                              <p className="mt-1 font-mono text-sm font-bold text-[#0F2342] tabular-nums">
+                                {b.pricingType === 'quotation' && b.quotedAmount === 0 ? 'On quote' : formatINR(b.quotedAmount)}
+                              </p>
                             </div>
                           </div>
 
@@ -760,7 +885,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-3 pt-1">
-                            {!['Completed', 'Cancelled'].includes(b.status) && (
+                            {!['Completed', 'Cancelled', 'Rejected'].includes(b.status) && (
                               <button
                                 type="button"
                                 onClick={() => handleCancelBooking(b.id)}
@@ -863,7 +988,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     {data.inspections.length === 0 ? (
                       <EmptyState
                         title="No inspection reports yet"
-                        description="Once a GharSathi inspector completes a site visit, your photo-documented report will appear here."
+                        description="Once a GharBondhu inspector completes a site visit, your photo-documented report will appear here."
                       />
                     ) : (
                       data.inspections.map((r) => <InspectionReportCard key={r.id} report={r} />)
@@ -978,7 +1103,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                         </button>
                         <WhatsAppLink
                           phone={catalog.whatsappNumber}
-                          message={`Hello GharSathi Support, I am ${user.fullName} and need help with my property.`}
+                          message={`Hello GharBondhu Support, I am ${user.fullName} and need help with my property.`}
                           label="Message on WhatsApp"
                         />
                       </div>
@@ -998,7 +1123,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                             <p className="text-xs text-slate-600">{c.description}</p>
                             {c.adminResponse && (
                               <p className="rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700">
-                                <strong>GharSathi Response:</strong> {c.adminResponse}
+                                <strong>GharBondhu Response:</strong> {c.adminResponse}
                               </p>
                             )}
                           </div>
@@ -1049,7 +1174,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
       </div>
 
       {/* Mobile Bottom Navigation */}
-      <nav className="lg:hidden fixed inset-x-0 bottom-0 z-30 flex items-center justify-around border-t border-slate-200 bg-white h-16 px-1">
+      <nav className="lg:hidden fixed inset-x-0 bottom-0 z-30 flex items-center justify-around border-t border-slate-200 bg-white min-h-16 pb-[env(safe-area-inset-bottom)] px-1" aria-label="Customer quick navigation">
         {navItems.slice(0, 5).map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
@@ -1088,6 +1213,44 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               </select>
             </div>
             <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">City</label>
+              <select
+                required
+                value={propCityId}
+                onChange={(e) => handlePropCityChange(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              >
+                {catalog.cities.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name} ({c.stateName})</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Service Area / Locality</label>
+              {selectedPropCity && selectedPropCity.areas.length > 0 ? (
+                <select
+                  value={propServiceAreaId}
+                  onChange={(e) => handlePropAreaChange(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                >
+                  <option value="">Select neighborhood...</option>
+                  {selectedPropCity.areas.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name} {a.pincodes.length ? `(${a.pincodes[0]})` : ''}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  required
+                  value={propLocality}
+                  onChange={(e) => setPropLocality(e.target.value)}
+                  placeholder="Locality name"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              )}
+            </div>
+            <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Area (sq ft)</label>
               <input type="number" required min={100} value={propArea} onChange={(e) => setPropArea(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
             </div>
@@ -1104,19 +1267,13 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               </select>
             </div>
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Locality (Dibrugarh)</label>
-              <input required value={propLocality} onChange={(e) => setPropLocality(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Pincode</label>
+              <input required pattern="\d{6}" value={propPin} onChange={(e) => setPropPin(e.target.value)} placeholder="6-digit PIN" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
             </div>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Street Address</label>
-              <input required value={propAddr} onChange={(e) => setPropAddr(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Pincode</label>
-              <input required pattern="\d{6}" value={propPin} onChange={(e) => setPropPin(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
-            </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Street Address</label>
+            <input required value={propAddr} onChange={(e) => setPropAddr(e.target.value)} placeholder="House no, road, landmark" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
           </div>
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">Access / Key Notes</label>
@@ -1177,7 +1334,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
             <label className="block text-xs font-semibold text-slate-700 mb-1">Select Property</label>
             <select value={subPropId} onChange={(e) => setSubPropId(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
               {data?.properties.map((p) => (
-                <option key={p.id} value={p.id}>{p.label}</option>
+                <option key={p.id} value={p.id}>{p.label} ({p.city})</option>
               ))}
             </select>
           </div>

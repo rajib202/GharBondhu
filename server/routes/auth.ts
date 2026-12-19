@@ -12,6 +12,7 @@ import {
   requireAuth,
   setSessionCookie,
 } from '../middleware/auth.ts';
+import { canUserAccessUpload, parsePrivateUploadUrl } from '../middleware/upload.ts';
 import { translateDatabaseError } from '../utils/errors.ts';
 
 const router = Router();
@@ -37,7 +38,7 @@ const strongAdminPassword = z
 const loginSchema = z.object({
   email: z.string().trim().email().max(190),
   password: z.string().min(6).max(128),
-  expectedRole: z.enum(['customer', 'partner', 'admin']).optional(),
+  expectedRole: z.enum(['customer', 'partner', 'city_admin', 'admin']).optional(),
 });
 
 const registerCustomerSchema = z.object({
@@ -56,10 +57,19 @@ const registerPartnerSchema = z.object({
   password: strongUserPassword,
   primarySkill: z.string().trim().min(2).max(120),
   experienceYears: z.coerce.number().int().min(0).max(60),
-  serviceArea: z.string().trim().min(2).max(160),
+  serviceArea: z.string().trim().min(2).max(220),
+  cityId: z.coerce.number().int().positive().nullable().optional(),
+  serviceAreaIds: z.array(z.coerce.number().int().positive()).max(30).optional(),
+  serviceIds: z.array(z.coerce.number().int().positive()).max(30).optional(),
   idProofType: z.enum(['Aadhaar', 'PAN', 'Voter ID', 'Driving Licence']),
   idProofLast4: z.string().trim().min(4).max(8),
   bio: z.string().trim().max(500).default(''),
+  profilePhotoUrl: z.string().trim().max(255).nullable().optional(),
+  bankAccountName: z.string().trim().max(120).optional(),
+  bankAccountLast4: z.string().trim().max(8).optional(),
+  ifscCode: z.string().trim().max(20).optional(),
+  upiId: z.string().trim().max(120).optional(),
+  workingHours: z.string().trim().max(60).optional(),
 });
 
 const setupAdminSchema = z.object({
@@ -83,6 +93,13 @@ const updateProfileSchema = z.object({
   experienceYears: z.coerce.number().int().min(0).max(60).optional(),
   serviceArea: z.string().trim().max(160).optional(),
   bio: z.string().trim().max(500).optional(),
+  profilePhotoUrl: z.string().trim().max(255).nullable().optional(),
+  bankAccountName: z.string().trim().max(120).optional(),
+  bankAccountLast4: z.string().trim().max(8).optional(),
+  ifscCode: z.string().trim().max(20).optional(),
+  upiId: z.string().trim().max(120).optional(),
+  workingHours: z.string().trim().max(60).optional(),
+  availabilityStatus: z.enum(['available', 'busy', 'offline']).optional(),
 });
 
 function handleError(res: Response, err: unknown) {
@@ -114,16 +131,22 @@ async function performLogin(req: AuthRequest, res: Response, forcedRole?: UserRo
     return res.status(401).json({ error: 'Invalid email or password.' });
   }
 
-  if (requiredRole && found.role !== requiredRole) {
-    const portalLabel =
-      requiredRole === 'admin'
-        ? 'Administrator'
-        : requiredRole === 'partner'
-          ? 'Service Partner'
-          : 'Customer';
-    return res.status(403).json({
-      error: `This account is not authorized for the ${portalLabel} login portal.`,
-    });
+  if (requiredRole) {
+    const allowed =
+      requiredRole === 'admin' && found.role === 'city_admin' ? true : found.role === requiredRole;
+    if (!allowed) {
+      const portalLabel =
+        requiredRole === 'admin'
+          ? 'Administrator'
+          : requiredRole === 'city_admin'
+            ? 'City Administrator'
+            : requiredRole === 'partner'
+              ? 'Service Provider'
+              : 'Customer';
+      return res.status(403).json({
+        error: `This account is not authorized for the ${portalLabel} login portal.`,
+      });
+    }
   }
 
   const { passwordHash: _ignored, ...safeUser } = found;
@@ -154,7 +177,8 @@ router.get('/status', async (req: AuthRequest, res) => {
           demoHints: {
             customerEmail: 'ananya.baruah@example.in',
             partnerEmail: 'bikash.partner@example.in',
-            note: 'Preview uses in-memory sample data until MySQL env vars are configured.',
+            cityAdminEmail: 'guwahati.admin@example.in',
+            note: 'Preview uses multi-city Assam sample data until MySQL env vars are configured.',
           },
         }
       : {}),
@@ -250,6 +274,14 @@ router.post('/admin/login', authRateLimiter, async (req: AuthRequest, res) => {
   }
 });
 
+router.post('/city-admin/login', authRateLimiter, async (req: AuthRequest, res) => {
+  try {
+    return await performLogin(req, res, 'city_admin');
+  } catch (err) {
+    return handleError(res, err);
+  }
+});
+
 // Customer registration (always assigns role='customer')
 router.post('/register', authRateLimiter, async (req: AuthRequest, res) => {
   try {
@@ -278,6 +310,9 @@ router.post('/partner-register', authRateLimiter, async (req: AuthRequest, res) 
     const parsed = registerPartnerSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Please complete all partner details.' });
+    }
+    if (parsePrivateUploadUrl(parsed.data.profilePhotoUrl).isUploadPath) {
+      return res.status(403).json({ error: 'Private upload URLs cannot be attached during unauthenticated registration.' });
     }
     const user = mysqlStore
       ? await mysqlStore.registerPartner(parsed.data)
@@ -308,6 +343,15 @@ router.put('/profile', requireAuth, async (req: AuthRequest, res) => {
     const parsed = updateProfileSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Invalid profile details.' });
+    }
+    const allowedPhoto = await canUserAccessUpload(
+      req.user!,
+      parsed.data.profilePhotoUrl,
+      (actor, uploadUrl) =>
+        mysqlStore ? mysqlStore.checkUploadAccess(actor, uploadUrl) : demoStore.checkUploadAccess(actor, uploadUrl)
+    );
+    if (!allowedPhoto) {
+      return res.status(403).json({ error: 'You do not have permission to attach this profile photo.' });
     }
     const updated = mysqlStore
       ? await mysqlStore.updateProfile(req.user!, parsed.data)

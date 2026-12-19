@@ -1,121 +1,159 @@
-# GharSathi — Property Management & Home Services Platform
+# GharBondhu — Multi-City Home Services & Property Management Marketplace
 
-> **Your Property. Our Responsibility.**  
-> Built for homeowners, landlords, outstation/NRI families, and verified service partners in **Dibrugarh, Assam, India**.
+**Tagline:** *Your City. Your Services. Your Trusted Partner.*
+
+GharBondhu is a full-stack, mobile-first Progressive Web App (PWA) connecting homeowners with verified local service professionals and property management care plans across Assam — launching in **Dibrugarh, Guwahati, Jorhat, Tinsukia, Sivasagar, Tezpur, and Nagaon**, with unlimited admin-managed cities and service areas.
 
 ---
 
 ## Tech Stack
 
-- **Frontend:** React 19, TypeScript, Tailwind CSS v4, Lucide Icons, PWA (`vite-plugin-pwa`)
-- **Backend:** Node.js + Express (`server.ts`, modular routes/middleware)
-- **Database:** MySQL 8.0+ using `mysql2/promise` with parameterized queries
-- **Authentication:** `bcryptjs` password hashing + HTTP-only cookie sessions + rate limiting + RBAC
-- **Payments:** Manual verification workflow for UPI (UTR reference) and Cash — no paid payment gateways required
-- **No Firebase, Supabase, PostgreSQL, or MongoDB**
+- **Frontend:** React 19, TypeScript, Tailwind CSS v4, Vite, Lucide Icons, `vite-plugin-pwa`
+- **Backend:** Node.js, Express 4, Zod validation
+- **Database:** MySQL 8.0+ / MariaDB 10.6+ via `mysql2/promise` (strictly parameterized queries)
+- **Authentication:** `bcryptjs` password hashing + HTTP-only secure cookies (`gharbondhu_sid`, with fallback read for legacy `gharsathi_sid` cookies during upgrades)
+- **Zero paid third-party APIs or external BaaS.**
 
 ---
 
-## Database & Preview Mode Honesty
+## Role-Based Dashboards (Server-Enforced RBAC)
 
-- When `MYSQL_HOST`, `MYSQL_USER`, and `MYSQL_DATABASE` are **configured** in `.env`, GharSathi connects to your **live MySQL database** (`server/db/mysqlPool.ts`).
-- When MySQL environment variables are **not set** (such as inside a preview sandbox), the server runs in a clearly labeled **Preview Demo Mode** backed by an in-memory store (`server/db/demoStore.ts`) seeded with realistic Dibrugarh sample records. A yellow banner always distinguishes demo data from live MySQL data.
-
----
-
-## Local Setup
-
-1. **Install dependencies**
-   ```bash
-   npm install
-   ```
-
-2. **Create your `.env` file**
-   ```bash
-   cp .env.example .env
-   ```
-   Fill in your MySQL credentials, `SESSION_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `VITE_WHATSAPP_NUMBER`, and `UPI_ID`.
-
-3. **Create the MySQL schema & seed initial services/plans**
-   ```bash
-   # Option A: Automated migration runner (recommended)
-   npm run db:migrate
-
-   # Verify connection & table count
-   npm run db:check
-
-   # Option B: Direct SQL import (works in phpMyAdmin or MySQL CLI)
-   mysql -u YOUR_USER -p YOUR_DATABASE < database/migrations/001_initial_schema.sql
-   mysql -u YOUR_USER -p YOUR_DATABASE < database/migrations/002_seed_catalog.sql
-   ```
-   Tables created (20 total, including all 18 required domain tables + `schema_migrations`):
-   `users`, `sessions`, `customer_profiles`, `partner_profiles`, `properties`, `services`, `subscription_plans`, `bookings`, `booking_status_history`, `booking_assignments`, `subscriptions`, `inspection_reports`, `inspection_photos`, `invoices`, `payments`, `partner_commissions`, `notifications`, `reviews`, `complaints`, `admin_activity_logs`.
-
-4. **Start the development server**
-   ```bash
-   npm run dev
-   ```
-   Opens on `http://localhost:3000`. In development (`NODE_ENV !== production`), if MySQL variables are unset, the server starts in clearly-labeled **Preview Demo Mode**. In production (`NODE_ENV=production`), real MySQL connectivity and `SESSION_SECRET` are **strictly enforced** and startup aborts if missing.
+1. **Customer (`/customer`)**
+   - City/area/pincode location selector with search and optional GPS helper
+   - Multi-property management mapped to city and neighborhood
+   - Browse 24 services across 4 categories with city-specific pricing (`fixed` / `quotation`)
+   - Book services with optional preferred verified local provider
+   - Submit unavailable-area expansion requests
+   - Retained Property Management module: Monthly Care Plans, Photo Inspection Reports, Invoices (manual UPI/Cash verification), Reviews, Support & WhatsApp escalation
+2. **Service Provider (`/partner`)**
+   - Extended onboarding: city, multi-area checkboxes, services offered, working hours, bank/IFSC/UPI, ID proof
+   - Admin approval before dispatch
+   - Manage availability (`available` / `busy` / `offline`), offered services, custom pricing, and service areas
+   - Accept / Reject (`Rejected`) / Start / Upload Before & After Photos & Complete jobs
+   - Earnings ledger with transparent commission rule split (default **80% provider / 20% platform**) + confirmed payout history + customer reviews
+3. **City Admin (`/admin`, strictly scoped server-side)**
+   - Scoped exclusively to assigned city (cannot view or mutate other cities, master catalog, commission rules, or global payouts)
+   - Manage city bookings with smart local provider matching, approve/suspend city providers, edit city pricing (if permitted), handle city complaints, triage city area requests
+4. **Super Admin (`/admin`)**
+   - Full marketplace control across all cities
+   - Add/pause cities, add service areas & 6-digit pincodes
+   - Create/pause/delete City Admins with granular permissions
+   - Master catalog (24 services across 4 categories) and monthly care plans
+   - Precedence-based Commission Rules (`provider > city + category > category > city > global`)
+   - Confirmed manual provider payouts requiring an actual payment confirmation reference (UTR / transfer ID / receipt #)
+   - Legacy location review queue for unmapped pre-upgrade records
+   - City-wise revenue dashboard and audit activity logs
 
 ---
 
-## Admin Account Setup (No Public Admin Registration)
+## Preview Demo Credentials
 
-- **Recommended (Production):** Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env`. The server automatically creates the admin account on first boot if it does not exist.
-- **First-Run Fallback:** If `ADMIN_PASSWORD` is left blank and no admin exists yet in the database, the Sign In page shows a one-time **Admin Setup** tab. Creating the first administrator uses a database transaction with row locking and permanently locks that setup endpoint.
+When MySQL environment variables are not configured in development/preview, the server runs in **Demo Mode** (production strictly requires real MySQL and `SESSION_SECRET`). All demo accounts share password `Demo@1234`:
 
----
+- **Customer (Dibrugarh):** `ananya.baruah@example.in`
+- **Provider (Dibrugarh, Approved):** `bikash.partner@example.in`
+- **Provider (Dibrugarh, Pending):** `dipankar.partner@example.in`
+- **Provider (Guwahati, Approved):** `pranjal.guwahati@example.in`
+- **Provider (Jorhat, Approved):** `himanshu.jorhat@example.in`
+- **City Admin (Guwahati only):** `guwahati.admin@example.in`
 
-## Deploying to Hostinger Node.js Web Hosting
-
-1. **Create a MySQL Database in Hostinger hPanel**
-   - Go to **Websites → Manage → Databases → MySQL Databases**.
-   - Create a database name, username, and strong password. Note these values.
-   - Open **phpMyAdmin** and import `database/migrations/001_initial_schema.sql`, then `database/migrations/002_seed_catalog.sql` (or run `npm run db:migrate` via SSH).
-
-2. **Upload & Build the App**
-   - Upload the project folder (excluding `node_modules/` and `.env`).
-   - In hPanel **Node.js** settings (Node 20+ or 22+):
-     - **Install command:** `npm install`
-     - **Build command:** `npm run build`
-     - **Startup file / command:** `dist/server.js` (or `npm start`)
-
-3. **Configure Environment Variables in hPanel**
-
-   | Variable | Required in Prod | Description |
-   | --- | --- | --- |
-   | `NODE_ENV` | Yes | Set to `production` (disables Demo Mode, requires live MySQL) |
-   | `PORT` | Yes | Hostinger assigned port (defaults to `3000`) |
-   | `APP_URL` | Yes | Your full HTTPS domain (e.g., `https://gharsathi.in`) |
-   | `SESSION_SECRET` | Yes | Long random string (min 16 chars; 64-char hex recommended) |
-   | `COOKIE_SAME_SITE` | Yes | `lax` for same-origin production |
-   | `COOKIE_SECURE` | Yes | `true` (requires SSL/HTTPS) |
-   | `MYSQL_HOST` | Yes | Hostinger MySQL host (`127.0.0.1` or `localhost` / assigned host) |
-   | `MYSQL_PORT` | Yes | Usually `3306` |
-   | `MYSQL_DATABASE` | Yes | Full Hostinger DB name (e.g., `u123456789_gharsathi`) |
-   | `MYSQL_USER` | Yes | Full Hostinger DB username (e.g., `u123456789_admin`) |
-   | `MYSQL_PASSWORD` | Yes | Strong MySQL database password |
-   | `MYSQL_SSL` | Optional | Set `true` only if your MySQL provider mandates TLS |
-   | `ADMIN_EMAIL` | Recommended | Initial administrator email |
-   | `ADMIN_PASSWORD` | Recommended | Initial administrator password |
-   | `ADMIN_NAME` | Optional | Admin display name (defaults to `GharSathi Administrator`) |
-   | `VITE_WHATSAPP_NUMBER` | Optional | Support WhatsApp number with country code (digits only) |
-   | `UPI_ID` | Optional | UPI address displayed for manual payment verification |
-   | `UPI_MERCHANT_NAME` | Optional | Merchant display name for UPI |
-
-4. **Verify Uploads Directory**
-   - Ensure the Node process has write permissions to `./uploads` (created automatically on startup). Uploaded photos are validated (JPG/PNG/WebP, max 5 MB) and served through the authenticated `/api/uploads/:filename` route.
-
-5. **SSL & PWA**
-   - Enable Free SSL (HTTPS) in Hostinger hPanel so secure cookies and PWA phone installation work smoothly.
+Public Super Admin registration is always blocked (`403`). Use the one-time setup script for initial Super Admin provisioning.
 
 ---
 
-## Security Highlights
+## Safe Non-Destructive Database Migrations (Upgrading Existing Installs)
 
-- Passwords hashed with `bcryptjs` on the server (never returned in API responses).
-- All SQL queries use `mysql2` parameterized placeholders (`?`).
-- Role-based access control (`customer`, `partner`, `admin`) enforced on every backend route.
-- Ownership checks prevent customers from reading other customers' properties, bookings, inspections, or invoices.
-- Rate limiting enabled on authentication endpoints (`/api/auth/login`, `/register`, `/partner-register`, `/setup-admin`).
-- Strict file-upload type/size checks and normalized path-traversal protection for `/api/uploads/:filename`.
+Existing tables and customer records are preserved. Migrations are tracked in `schema_migrations` and run in filename order via `npm run db:migrate`:
+
+1. `database/migrations/001_initial_schema.sql` — core schema (fresh installs only).
+2. `database/migrations/002_seed_catalog.sql` — initial catalog seed (`INSERT IGNORE`, idempotent).
+3. `database/migrations/003_multicity_marketplace.sql` — idempotent upgrade creating multi-city, RBAC, commission, earnings, payouts, and expansion-request tables; flags unmapped legacy rows with `needs_location_review = 1`.
+4. `database/migrations/004_seed_multicity.sql` — idempotent seed (`INSERT IGNORE` / `WHERE NOT EXISTS`) for India → Assam → 7 cities, 26 neighborhoods & pincodes, 24 services across 4 categories, city-specific pricing, and default 80/20 global commission rule.
+5. `database/migrations/005_multicity_indexes_fks.sql` — additive, idempotent migration adding multi-city indexes and orphan-checked nullable foreign keys (`ON DELETE SET NULL`) without modifying legacy records or `needs_location_review` flags.
+
+```bash
+npm run db:check     # Verify MySQL connectivity
+npm run db:migrate   # Apply pending SQL migrations in database/migrations/
+```
+
+---
+
+## Environment Variables (Hostinger Node.js Hosting)
+
+Configure these in Hostinger hPanel → Node.js → Environment Variables (never commit `.env`):
+
+```env
+NODE_ENV=production
+PORT=3000
+APP_URL=https://yourdomain.com
+
+# Required in production (server refuses to start without MySQL + SESSION_SECRET)
+# Canonical MySQL variables (recommended):
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_DATABASE=your_mysql_db_name
+MYSQL_USER=your_mysql_username
+MYSQL_PASSWORD=your_mysql_password
+MYSQL_SSL=false
+SESSION_SECRET=replace_with_at_least_32_random_characters
+
+# Optional DB_* compatibility aliases supported by server/config.ts:
+# DB_HOST -> MYSQL_HOST
+# DB_PORT -> MYSQL_PORT
+# DB_NAME -> MYSQL_DATABASE
+# DB_USER -> MYSQL_USER
+# DB_PASSWORD -> MYSQL_PASSWORD
+# (MYSQL_SSL has no DB_* alias)
+
+# Optional upload directory (defaults to ./uploads inside the app directory)
+# Relative paths must stay inside the app directory; absolute paths may point to a persistent volume.
+UPLOAD_DIR=./uploads
+
+# Optional cookie & setup configuration
+COOKIE_SAME_SITE=lax
+COOKIE_SECURE=true
+ADMIN_SETUP_TOKEN=one_time_setup_secret
+ADMIN_NAME=GharBondhu Super Administrator
+ADMIN_EMAIL=
+ADMIN_PASSWORD=
+
+# Optional business configuration
+VITE_WHATSAPP_NUMBER=919435000000
+UPI_ID=gharbondhu@upi
+UPI_MERCHANT_NAME=GharBondhu Marketplace
+```
+
+> **Uploads directory:** If `UPLOAD_DIR` is omitted or blank, uploads are stored in `uploads/` relative to the application working directory. Relative paths containing traversal outside the project root, null bytes, or pointing directly at the filesystem/project root are rejected at startup. Missing directories are created automatically. Uploaded files remain protected by filename validation (`safeUploadPath`) and authenticated backend access checks.
+
+### Development, Build, Migration & Production Commands
+
+```bash
+# Local development (runs Express + Vite middleware via tsx)
+npm run dev
+
+# Type-check TypeScript
+npm run lint
+
+# Verify database connection and apply migrations
+npm run db:check
+npm run db:migrate
+
+# One-time Super Admin creation (interactive prompt or ADMIN_* env vars; locks once an admin exists)
+npm run admin:setup
+
+# Production build (builds frontend to dist/ and bundles backend to dist/server.js)
+npm run build
+
+# Production start (runs: node dist/server.js)
+npm start
+```
+
+On Hostinger Node.js hosting, set the build command to `npm run build`, the start command to `npm start` (`node dist/server.js`), run `npm run db:migrate` once against your database, and run `npm run admin:setup` once over SSH (or use the token-protected one-time setup flow with `ADMIN_SETUP_TOKEN`).
+
+---
+
+## PWA & Privacy Guarantee
+
+- Installable Web App Manifest (`/manifest.webmanifest`) with standalone mobile layout and bottom navigation
+- Offline fallback page (`/offline.html`)
+- **Service Worker strictly uses `NetworkOnly` for `/api/*` and `/uploads/*`** — private customer records, invoices, inspection photos, and authenticated API responses are never stored in public caches.

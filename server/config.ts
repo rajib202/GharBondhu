@@ -9,7 +9,8 @@ export const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const rawSessionSecret = (process.env.SESSION_SECRET || '').trim();
 export const HAS_SESSION_SECRET_ENV = rawSessionSecret.length >= 16;
 export const SESSION_SECRET = rawSessionSecret || crypto.randomBytes(32).toString('hex');
-export const SESSION_COOKIE_NAME = 'gharsathi_sid';
+export const SESSION_COOKIE_NAME = 'gharbondhu_sid';
+export const LEGACY_SESSION_COOKIE_NAME = 'gharsathi_sid';
 export const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
 // Supports MYSQL_* (canonical) with optional DB_* aliases for Hostinger convenience
@@ -31,25 +32,130 @@ export const BCRYPT_ROUNDS = 12;
 export const ADMIN_ENV = {
   email: (process.env.ADMIN_EMAIL || '').trim().toLowerCase(),
   password: process.env.ADMIN_PASSWORD || '',
-  name: (process.env.ADMIN_NAME || 'GharSathi Administrator').trim(),
+  name: (process.env.ADMIN_NAME || 'GharBondhu Super Administrator').trim(),
   setupToken: (process.env.ADMIN_SETUP_TOKEN || '').trim(),
 };
 
 export const BUSINESS_CONFIG = {
   whatsappNumber: (process.env.VITE_WHATSAPP_NUMBER || '919435000000').replace(/\D/g, ''),
-  upiId: (process.env.UPI_ID || 'gharsathi@upi').trim(),
-  upiMerchantName: (process.env.UPI_MERCHANT_NAME || 'GharSathi Property Care').trim(),
+  upiId: (process.env.UPI_ID || 'gharbondhu@upi').trim(),
+  upiMerchantName: (process.env.UPI_MERCHANT_NAME || 'GharBondhu Marketplace').trim(),
 };
 
-export const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+export function resolveUploadsDir(rawDir: string | undefined = process.env.UPLOAD_DIR): string {
+  const baseDir = path.resolve(process.cwd());
+  const defaultDir = path.resolve(baseDir, 'uploads');
+  const configured = (rawDir || '').trim();
+  if (!configured) return defaultDir;
+  if (configured.includes('\0')) {
+    throw new Error('Invalid UPLOAD_DIR configuration.');
+  }
+  const normalized = path.normalize(configured);
+  const isAbs = path.isAbsolute(normalized);
+  const resolved = isAbs ? path.resolve(normalized) : path.resolve(baseDir, normalized);
+  if (resolved === path.parse(resolved).root || resolved === baseDir) {
+    throw new Error('UPLOAD_DIR must point to a dedicated subdirectory.');
+  }
+  if (!isAbs) {
+    const relativeToBase = path.relative(baseDir, resolved);
+    if (relativeToBase.startsWith('..') || path.isAbsolute(relativeToBase)) {
+      throw new Error('Relative UPLOAD_DIR must stay inside the application directory.');
+    }
+  }
+  return resolved;
+}
 
-export function safeUploadPath(filename: string): string | null {
+export function ensureUploadsDir(targetDir: string = UPLOADS_DIR): string {
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+  }
+  return targetDir;
+}
+
+export const UPLOADS_DIR = resolveUploadsDir();
+ensureUploadsDir(UPLOADS_DIR);
+
+export const ALLOWED_UPLOAD_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+
+export type CookieSameSitePolicy = 'lax' | 'strict' | 'none';
+
+export interface CookiePolicyResult {
+  sameSite: CookieSameSitePolicy;
+  secure: boolean;
+  partitioned: boolean;
+}
+
+const VALID_COOKIE_SAME_SITE = new Set<CookieSameSitePolicy>(['lax', 'strict', 'none']);
+
+export function validateCookieEnv(
+  sameSiteEnv: string | undefined = process.env.COOKIE_SAME_SITE,
+  secureEnv: string | undefined = process.env.COOKIE_SECURE,
+  isProduction: boolean = IS_PRODUCTION
+): string[] {
+  const errors: string[] = [];
+  const rawSameSite = (sameSiteEnv || '').trim().toLowerCase();
+  if (rawSameSite && !VALID_COOKIE_SAME_SITE.has(rawSameSite as CookieSameSitePolicy)) {
+    errors.push('COOKIE_SAME_SITE (must be lax, strict, or none)');
+  }
+  const rawSecure = (secureEnv || '').trim().toLowerCase();
+  if (rawSecure && rawSecure !== 'true' && rawSecure !== 'false') {
+    errors.push('COOKIE_SECURE (must be true or false)');
+  }
+  if (isProduction && rawSecure === 'false') {
+    errors.push('COOKIE_SECURE (cannot be false in production)');
+  }
+  return errors;
+}
+
+export function resolveCookiePolicy(
+  isHttps: boolean,
+  opts?: {
+    isProduction?: boolean;
+    sameSiteEnv?: string;
+    secureEnv?: string;
+  }
+): CookiePolicyResult {
+  const isProduction = opts?.isProduction ?? IS_PRODUCTION;
+  const rawSameSite = (opts?.sameSiteEnv ?? process.env.COOKIE_SAME_SITE ?? '').trim().toLowerCase();
+  const rawSecure = (opts?.secureEnv ?? process.env.COOKIE_SECURE ?? '').trim().toLowerCase();
+
+  if (rawSameSite && !VALID_COOKIE_SAME_SITE.has(rawSameSite as CookieSameSitePolicy)) {
+    throw new Error(`Invalid COOKIE_SAME_SITE value "${rawSameSite}". Expected lax, strict, or none.`);
+  }
+  if (rawSecure && rawSecure !== 'true' && rawSecure !== 'false') {
+    throw new Error(`Invalid COOKIE_SECURE value "${rawSecure}". Expected true or false.`);
+  }
+  if (isProduction && rawSecure === 'false') {
+    throw new Error('COOKIE_SECURE cannot be false in production.');
+  }
+
+  // Honor explicit COOKIE_SAME_SITE under HTTPS/HTTP.
+  // When unset: default to 'lax' in production; in non-production keep 'none' on HTTPS
+  // so cross-origin preview iframes continue to work.
+  const sameSite: CookieSameSitePolicy = rawSameSite
+    ? (rawSameSite as CookieSameSitePolicy)
+    : isProduction
+      ? 'lax'
+      : isHttps
+        ? 'none'
+        : 'lax';
+
+  const forceSecure = rawSecure === 'true';
+  const secure = isProduction || isHttps || forceSecure || sameSite === 'none';
+  const partitioned = sameSite === 'none';
+
+  return { sameSite, secure, partitioned };
+}
+
+export function safeUploadPath(filename: string, baseDir: string = UPLOADS_DIR): string | null {
   const baseName = path.basename(filename);
-  if (!baseName || baseName !== filename) return null;
+  if (!baseName || baseName !== filename || baseName === '.' || baseName === '..' || baseName.startsWith('.')) {
+    return null;
+  }
   if (!/^[a-zA-Z0-9._-]+$/.test(baseName)) return null;
-  const resolved = path.resolve(UPLOADS_DIR, baseName);
-  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) return null;
+  const resolvedBase = path.resolve(baseDir);
+  const resolved = path.resolve(resolvedBase, baseName);
+  if (!resolved.startsWith(resolvedBase + path.sep)) return null;
   return resolved;
 }
 
@@ -60,6 +166,7 @@ export function getMissingProductionEnvVars(): string[] {
   if (!MYSQL_CONFIG.user) missing.push('MYSQL_USER');
   if (!MYSQL_CONFIG.password) missing.push('MYSQL_PASSWORD');
   if (!HAS_SESSION_SECRET_ENV) missing.push('SESSION_SECRET (min 16 characters)');
+  missing.push(...validateCookieEnv(process.env.COOKIE_SAME_SITE, process.env.COOKIE_SECURE, true));
   return missing;
 }
 

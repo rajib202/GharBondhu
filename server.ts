@@ -56,7 +56,7 @@ async function bootstrap() {
       const mapped = translateDatabaseError(err);
       return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
     }
-    console.error('[GharSathi Error]', err.message);
+    console.error('[GharBondhu Error]', err.message);
     return res.status(500).json({ error: 'Internal server error.' });
   });
 
@@ -96,11 +96,11 @@ async function bootstrap() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[GharSathi] Server listening on http://0.0.0.0:${PORT} (${IS_PRODUCTION ? 'production' : 'development'})`);
+    console.log(`[GharBondhu] Server listening on http://0.0.0.0:${PORT} (${IS_PRODUCTION ? 'production' : 'development'})`);
   });
 }
 
 bootstrap().catch((err) => {
-  console.error('[GharSathi] Fatal startup error:', err);
+  console.error('[GharBondhu] Fatal startup error:', err);
   process.exit(1);
 });

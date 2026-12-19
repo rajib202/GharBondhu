@@ -12,17 +12,26 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
+        includeAssets: [
+          'icon.svg',
+          'apple-touch-icon.png',
+          'pwa-192x192.png',
+          'pwa-512x512.png',
+          'pwa-maskable-512x512.png',
+          'offline.html',
+        ],
         manifest: {
           id: '/',
-          name: 'GharSathi — Property Management & Home Services',
-          short_name: 'GharSathi',
-          description: 'Your Property. Our Responsibility. Trusted home care and property management in Dibrugarh, Assam.',
+          name: 'GharBondhu — Multi-City Home Services & Property Management',
+          short_name: 'GharBondhu',
+          description: 'Your City. Your Services. Your Trusted Partner. Multi-city home services and property management marketplace.',
           theme_color: '#0F2342',
           background_color: '#F8FAFC',
           display: 'standalone',
+          orientation: 'portrait',
           start_url: '/',
           scope: '/',
+          categories: ['lifestyle', 'business', 'utilities'],
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -45,9 +54,24 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
+          clientsClaim: true,
+          skipWaiting: true,
+          // Only precache public static app-shell assets; never customer/API data
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//],
+          navigateFallback: '/index.html',
+          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/offline\.html$/],
           runtimeCaching: [
+            {
+              // Never cache authenticated API responses or private customer data
+              urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+              handler: 'NetworkOnly',
+            },
+            {
+              // Never cache private property or inspection photos
+              urlPattern: ({ url }) => url.pathname.startsWith('/uploads/'),
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
