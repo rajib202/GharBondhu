@@ -148,7 +148,31 @@ npm run build
 npm start
 ```
 
-On Hostinger Node.js hosting, set the build command to `npm run build`, the start command to `npm start` (`node dist/server.js`), run `npm run db:migrate` once against your database, and run `npm run admin:setup` once over SSH (or use the token-protected one-time setup flow with `ADMIN_SETUP_TOKEN`).
+### Hostinger Node.js Install, Build & Start Commands
+
+Hostinger Node.js environments commonly set `NODE_ENV=production` during deployment, which causes `npm install` / `npm ci` to skip `devDependencies` (including `esbuild`, needed to bundle `server.ts` into `dist/server.js`). Ensure development dependencies are installed for the build step:
+
+```bash
+# Recommended install command (with committed package-lock.json)
+npm ci --include=dev
+
+# Alternative if you are not using npm ci
+npm install --include=dev
+
+# Complete production build (Vite client -> dist/, esbuild server -> dist/server.js)
+npm run build
+
+# Production start
+npm start   # runs: node dist/server.js
+```
+
+> **Hostinger setting checklist:**
+> - **Node.js version:** 22.x (minimum `>=20.0.0`)
+> - **Install command:** `npm ci --include=dev` (if your host strips flags, unset `NODE_ENV=production` during install or run `NODE_ENV=development npm ci`)
+> - **Build command:** `npm run build` (invokes `./node_modules/.bin/esbuild` directly)
+> - **Start command:** `npm start` (`node dist/server.js`)
+> - **One-time setup (SSH):** run `npm run db:migrate` once against your database and `npm run admin:setup` once to create the initial Super Admin (or use the token-protected setup flow with `ADMIN_SETUP_TOKEN`).
+> - **Fallback note:** `esbuild` is intentionally kept in `devDependencies` as a build-time tool. Only move `esbuild` to `dependencies` if your Hostinger plan strictly enforces `--omit=dev` and provides no way to install dev dependencies during the build phase.
 
 ---
 
