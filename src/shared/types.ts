@@ -114,6 +114,8 @@ export interface CityAdminRecord {
   cityId: number;
   cityName: string;
   permissions: CityAdminPermissions;
+  commissionRate: number | null;
+  effectiveCommissionRate?: number;
   isActive: boolean;
   createdAt: string;
 }
@@ -154,6 +156,8 @@ export interface SafeUser {
     cityId: number;
     cityName: string;
     permissions: CityAdminPermissions;
+    commissionRate?: number | null;
+    effectiveCommissionRate?: number;
   };
   customerProfile?: {
     addressLine: string;
@@ -168,13 +172,16 @@ export interface SafeUser {
     cityId: number | null;
     cityName: string | null;
     primarySkill: string;
+    businessName?: string | null;
     experienceYears: number;
     serviceArea: string;
     serviceAreas: ProviderServiceAreaRecord[];
     servicesOffered: ProviderServiceOffer[];
     idProofType: string;
     idProofLast4: string;
+    idProofDocUrl?: string | null;
     approvalStatus: PartnerApprovalStatus;
+    statusRemarks?: string | null;
     verifiedAt: string | null;
     commissionRate: number;
     bio: string;
@@ -298,6 +305,77 @@ export interface BookingStatusHistoryEntry {
   changedAt: string;
 }
 
+export interface BookingAssignmentEntry {
+  id: number;
+  bookingId: number;
+  partnerId: number;
+  partnerName: string;
+  assignedByName: string;
+  assignmentStatus: 'assigned' | 'accepted' | 'rejected' | 'completed';
+  rejectionReason: string | null;
+  assignedAt: string;
+  respondedAt: string | null;
+}
+
+export interface BookingMediaEntry {
+  id: number;
+  bookingId: number;
+  mediaType: 'before' | 'after' | 'evidence';
+  photoUrl: string;
+  uploadedBy: number;
+  uploadedByName: string;
+  notes: string;
+  uploadedAt: string;
+}
+
+export interface BookingCorrectionEntry {
+  id: number;
+  bookingId: number;
+  adminId: number;
+  adminName: string;
+  correctionType: 'status_reopen' | 'amount_adjustment' | 'notes_correction' | 'metadata_correction';
+  previousSnapshot: Record<string, unknown>;
+  newSnapshot: Record<string, unknown>;
+  reason: string;
+  createdAt: string;
+}
+
+export type ReviewModerationStatus = 'pending' | 'approved' | 'hidden' | 'rejected';
+
+export interface ReviewModerationHistoryEntry {
+  id: number;
+  reviewId: number;
+  previousStatus: ReviewModerationStatus | null;
+  action: 'approve' | 'hide' | 'reject';
+  newStatus: ReviewModerationStatus;
+  moderatorId: number;
+  moderatorName: string;
+  remarks: string;
+  createdAt: string;
+}
+
+export interface AdminReviewRecord {
+  id: number;
+  bookingId: number;
+  bookingCode: string;
+  serviceId: number;
+  serviceName: string;
+  cityId: number | null;
+  cityName: string | null;
+  customerId: number;
+  customerName: string;
+  partnerId: number | null;
+  providerName: string;
+  rating: number;
+  comment: string;
+  moderationStatus: ReviewModerationStatus;
+  adminRemarks: string;
+  moderatedByName: string | null;
+  moderatedAt: string | null;
+  createdAt: string;
+  history: ReviewModerationHistoryEntry[];
+}
+
 export interface BookingRecord {
   id: number;
   bookingCode: string;
@@ -330,9 +408,13 @@ export interface BookingRecord {
   createdAt: string;
   updatedAt: string;
   history: BookingStatusHistoryEntry[];
+  assignments?: BookingAssignmentEntry[];
+  media?: BookingMediaEntry[];
+  corrections?: BookingCorrectionEntry[];
   review?: {
     rating: number;
     comment: string;
+    moderationStatus?: ReviewModerationStatus;
     createdAt: string;
   } | null;
 }
@@ -456,6 +538,9 @@ export interface CommissionRuleRecord {
   createdAt: string;
 }
 
+export type CustomerPaymentMode = 'unsettled' | 'upi_platform' | 'cash_provider';
+export type PlatformFeeStatus = 'unsettled' | 'collected' | 'waived';
+
 export interface ProviderEarningRecord {
   id: number;
   bookingId: number;
@@ -473,6 +558,11 @@ export interface ProviderEarningRecord {
   paymentStatus: 'Pending' | 'Paid';
   commissionStatus: 'Accrued' | 'Settled';
   payoutId: number | null;
+  customerPaymentMode?: CustomerPaymentMode;
+  platformFeeStatus?: PlatformFeeStatus;
+  platformFeeSettledAt?: string | null;
+  settledAmount?: number;
+  cashCollectionId?: number | null;
   createdAt: string;
 }
 
@@ -485,9 +575,234 @@ export interface ProviderPayoutRecord {
   amount: number;
   paymentMethod: PayoutMethod;
   paymentReference: string;
+  receiptUrl?: string | null;
   confirmedByName: string;
   notes: string;
   paidAt: string;
+}
+
+export type PayoutRequestStatus = 'Pending' | 'Approved' | 'Processing' | 'Paid' | 'Rejected' | 'Failed';
+
+export interface ProviderPayoutRequestRecord {
+  id: number;
+  providerId: number;
+  providerName: string;
+  providerPhone?: string;
+  cityId: number | null;
+  cityName: string | null;
+  requestedAmount: number;
+  availableSnapshot: number;
+  currentAvailableBalance?: number;
+  paymentMethod: 'upi' | 'bank_transfer';
+  payoutDestination: string;
+  status: PayoutRequestStatus;
+  providerNotes: string;
+  adminRemarks: string;
+  paymentReference: string;
+  receiptUrl: string | null;
+  reviewedByName: string | null;
+  reviewedAt: string | null;
+  paidByName: string | null;
+  paidAt: string | null;
+  payoutId: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProviderCashLiabilityRecord {
+  id: number;
+  bookingId: number;
+  bookingCode: string;
+  serviceName: string;
+  earningId: number;
+  providerId: number;
+  providerName: string;
+  cityId: number | null;
+  cityName: string | null;
+  grossCashReceived: number;
+  platformCommissionDue: number;
+  amountCollected: number;
+  remainingDue: number;
+  status: 'outstanding' | 'partially_collected' | 'settled';
+  lastCollectionId: number | null;
+  createdAt: string;
+}
+
+export interface ProviderCashCollectionRecord {
+  id: number;
+  providerId: number;
+  providerName: string;
+  cityId: number | null;
+  cityName: string | null;
+  collectedById: number;
+  collectedByName: string;
+  amount: number;
+  paymentMethod: 'cash' | 'upi' | 'bank_transfer';
+  receiptNumber: string;
+  receiptUrl: string;
+  status: 'pending' | 'confirmed' | 'cancelled';
+  notes: string;
+  bookingCodes?: string[];
+  collectedAt: string;
+}
+
+export interface ProviderFinancialSummary {
+  providerId: number;
+  providerName: string;
+  cityId: number | null;
+  cityName: string | null;
+  completedBookingsCount: number;
+  grossBookingValue: number;
+  totalPlatformCommission: number;
+  totalProviderShare: number;
+  upiPlatformShare: number;
+  cashCollectedDirectShare: number;
+  pendingCustomerSettlementShare: number;
+  paidOutTotal: number;
+  lockedInRequests: number;
+  outstandingCashLiability: number;
+  cashCollectedFromProvider: number;
+  availableBalance: number;
+}
+
+export interface CityManagerRateConfig {
+  cityId: number;
+  cityName: string;
+  commissionPercent: number;
+  updatedAt: string | null;
+}
+
+export interface ManagerCommissionLedgerRecord {
+  id: number;
+  cityAdminId: number;
+  managerUserId: number;
+  managerName: string;
+  cityId: number;
+  cityName: string;
+  bookingId: number;
+  bookingCode: string;
+  serviceName: string;
+  earningId: number;
+  ledgerMonth: string;
+  platformCommissionBase: number;
+  managerPercent: number;
+  managerCommission: number;
+  settledAmount: number;
+  remainingPayable: number;
+  status: 'payable' | 'partially_settled' | 'settled';
+  settlementId: number | null;
+  createdAt: string;
+}
+
+export interface ManagerCommissionSettlementRecord {
+  id: number;
+  cityAdminId: number;
+  managerUserId: number;
+  managerName: string;
+  cityId: number;
+  cityName: string;
+  amount: number;
+  paymentMethod: PayoutMethod;
+  paymentReference: string;
+  receiptUrl: string;
+  confirmedById: number;
+  confirmedByName: string;
+  notes: string;
+  settledAt: string;
+}
+
+export interface ManagerFinancialSummary {
+  cityAdminId: number;
+  managerUserId: number;
+  managerName: string;
+  email: string;
+  phone: string;
+  cityId: number;
+  cityName: string;
+  configuredRate: number | null;
+  cityDefaultRate: number;
+  effectiveRate: number;
+  isActive: boolean;
+  totalEarned: number;
+  totalSettled: number;
+  remainingPayable: number;
+  monthlyBreakdown: {
+    month: string;
+    bookingsCount: number;
+    platformCommissionBase: number;
+    earned: number;
+    settled: number;
+    remaining: number;
+  }[];
+}
+
+export interface FinanceDashboardOverview {
+  totalCompletedBookingValue: number;
+  totalPlatformCommission: number;
+  settledPlatformCommission: number;
+  unsettledPlatformCommission: number;
+  totalProviderEarnings: number;
+  totalProviderPayouts: number;
+  pendingPayoutLiabilities: number;
+  lockedPayoutRequests: number;
+  totalCashCollected: number;
+  outstandingCashCollection: number;
+  totalManagerCommissionEarned: number;
+  totalManagerCommissionSettled: number;
+  remainingManagerCommissionPayable: number;
+  monthlySummary: {
+    month: string;
+    bookingsCount: number;
+    bookingValue: number;
+    platformCommission: number;
+    providerEarnings: number;
+    providerPayouts: number;
+    cashCollected: number;
+    managerCommission: number;
+  }[];
+  yearlySummary: {
+    year: string;
+    bookingsCount: number;
+    bookingValue: number;
+    platformCommission: number;
+    providerEarnings: number;
+    providerPayouts: number;
+    cashCollected: number;
+    managerCommission: number;
+  }[];
+  providerSummaries: ProviderFinancialSummary[];
+  cashLiabilities: ProviderCashLiabilityRecord[];
+  cashCollections: ProviderCashCollectionRecord[];
+  payoutRequests: ProviderPayoutRequestRecord[];
+  cityManagerRates: CityManagerRateConfig[];
+  managerSummaries: ManagerFinancialSummary[];
+  managerLedger: ManagerCommissionLedgerRecord[];
+  managerSettlements: ManagerCommissionSettlementRecord[];
+}
+
+export interface ProviderApprovalHistoryEntry {
+  id: number;
+  providerId: number;
+  previousStatus: string | null;
+  newStatus: string;
+  changedByName: string;
+  remarks: string;
+  createdAt: string;
+}
+
+export interface ProviderFullProfileDetail {
+  provider: SafeUser;
+  financialSummary: ProviderFinancialSummary;
+  approvalHistory: ProviderApprovalHistoryEntry[];
+  jobs: BookingRecord[];
+  reviews: AdminReviewRecord[];
+  complaints: ComplaintRecord[];
+  earnings: ProviderEarningRecord[];
+  cashLiabilities: ProviderCashLiabilityRecord[];
+  cashCollections: ProviderCashCollectionRecord[];
+  payoutRequests: ProviderPayoutRequestRecord[];
+  payouts: ProviderPayoutRecord[];
+  activityLogs: AdminActivityLogRecord[];
 }
 
 export interface ServiceAreaRequestRecord {
@@ -584,6 +899,9 @@ export interface AdminOverviewStats {
   totalProviders: number;
   openAreaRequests: number;
   legacyReviewCount: number;
+  pendingReviews?: number;
+  pendingPayoutRequests?: number;
+  outstandingCashCollection?: number;
 }
 
 export interface CatalogResponse {

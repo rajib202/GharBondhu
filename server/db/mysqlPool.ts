@@ -1,13 +1,18 @@
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
-import mysql, { type Pool, type RowDataPacket, type ResultSetHeader } from 'mysql2/promise';
+import mysql, { type Pool, type PoolConnection, type RowDataPacket, type ResultSetHeader } from 'mysql2/promise';
 import type {
   AdminActivityLogRecord,
   AdminOverviewStats,
+  AdminReviewRecord,
+  BookingAssignmentEntry,
+  BookingCorrectionEntry,
+  BookingMediaEntry,
   BookingRecord,
   BookingStatus,
   CityAdminPermissions,
   CityAdminRecord,
+  CityManagerRateConfig,
   CityRecord,
   CityRevenueSummary,
   CityServicePricingRecord,
@@ -15,22 +20,35 @@ import type {
   CommissionScope,
   ComplaintRecord,
   ComplaintStatus,
+  FinanceDashboardOverview,
   InspectionCondition,
   InspectionReportRecord,
   InvoiceRecord,
+  ManagerCommissionLedgerRecord,
+  ManagerCommissionSettlementRecord,
+  ManagerFinancialSummary,
   NotificationRecord,
   PartnerApprovalStatus,
   PartnerCommissionRecord,
   PaymentMethod,
   PayoutMethod,
+  PayoutRequestStatus,
   PricingType,
   PropertyRecord,
+  ProviderApprovalHistoryEntry,
   ProviderAvailabilitySlot,
   ProviderAvailabilityStatus,
+  ProviderCashCollectionRecord,
+  ProviderCashLiabilityRecord,
   ProviderEarningRecord,
+  ProviderFinancialSummary,
+  ProviderFullProfileDetail,
   ProviderPayoutRecord,
+  ProviderPayoutRequestRecord,
   ProviderSuggestion,
   PublicProviderCard,
+  ReviewModerationHistoryEntry,
+  ReviewModerationStatus,
   SafeUser,
   ServiceAreaRecord,
   ServiceAreaRequestRecord,
@@ -44,6 +62,10 @@ import type {
 } from '../../src/shared/types.ts';
 import { ADMIN_ENV, BCRYPT_ROUNDS, MYSQL_CONFIG, formatDateOnly } from '../config.ts';
 import { resolveCommissionRule, slugify } from './marketplaceData.ts';
+
+function roundCurrency(value: number): number {
+  return Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
+}
 
 interface UserRow extends RowDataPacket {
   id: number;
@@ -62,11 +84,14 @@ interface UserRow extends RowDataPacket {
   cp_nri?: number | null;
   cp_emergency?: string | null;
   pp_skill?: string | null;
+  pp_business_name?: string | null;
   pp_exp?: number | null;
   pp_area?: string | null;
   pp_id_type?: string | null;
   pp_id_last4?: string | null;
+  pp_id_doc_url?: string | null;
   pp_status?: PartnerApprovalStatus | null;
+  pp_status_remarks?: string | null;
   pp_verified_at?: Date | null;
   pp_commission?: string | number | null;
   pp_bio?: string | null;
@@ -85,6 +110,8 @@ interface UserRow extends RowDataPacket {
   ca_approve?: number | null;
   ca_pricing?: number | null;
   ca_complaints?: number | null;
+  ca_commission_rate?: string | number | null;
+  cmcr_rate?: string | number | null;
 }
 
 export class MySQLDataStore {
@@ -153,6 +180,8 @@ export class MySQLDataStore {
       };
     }
     if (row.role === 'city_admin' && row.ca_city_id) {
+      const individualRate = row.ca_commission_rate !== null && row.ca_commission_rate !== undefined ? Number(row.ca_commission_rate) : null;
+      const cityDefaultRate = row.cmcr_rate !== null && row.cmcr_rate !== undefined ? Number(row.cmcr_rate) : 0;
       user.cityAdminProfile = {
         cityId: Number(row.ca_city_id),
         cityName: row.ca_city_name || '',
@@ -161,6 +190,8 @@ export class MySQLDataStore {
           canManagePricing: Boolean(row.ca_pricing),
           canManageComplaints: Boolean(row.ca_complaints),
         },
+        commissionRate: individualRate,
+        effectiveCommissionRate: individualRate !== null ? individualRate : cityDefaultRate,
       };
     }
     if (row.role === 'partner' && row.pp_skill) {
@@ -168,13 +199,16 @@ export class MySQLDataStore {
         cityId: row.pp_city_id ? Number(row.pp_city_id) : null,
         cityName: row.pp_city_name || null,
         primarySkill: row.pp_skill,
+        businessName: row.pp_business_name || '',
         experienceYears: Number(row.pp_exp || 0),
         serviceArea: row.pp_area || 'Local City',
         serviceAreas: [],
         servicesOffered: [],
         idProofType: row.pp_id_type || '',
         idProofLast4: row.pp_id_last4 || '',
+        idProofDocUrl: row.pp_id_doc_url || null,
         approvalStatus: row.pp_status || 'pending',
+        statusRemarks: row.pp_status_remarks || '',
         verifiedAt: row.pp_verified_at ? new Date(row.pp_verified_at).toISOString() : null,
         commissionRate: Number(row.pp_commission ?? 20),
         bio: row.pp_bio || '',
@@ -196,21 +230,24 @@ export class MySQLDataStore {
     SELECT u.id, u.full_name, u.email, u.phone, u.password_hash, u.role, u.is_active, u.created_at,
            cp.address_line AS cp_address_line, cp.city AS cp_city, cp.state AS cp_state, cp.pincode AS cp_pincode,
            cp.alternate_phone AS cp_alt_phone, cp.is_nri_or_outstation AS cp_nri, cp.emergency_contact AS cp_emergency,
-           pp.primary_skill AS pp_skill, pp.experience_years AS pp_exp, pp.service_area AS pp_area,
-           pp.id_proof_type AS pp_id_type, pp.id_proof_last4 AS pp_id_last4, pp.approval_status AS pp_status,
+           pp.primary_skill AS pp_skill, pp.business_name AS pp_business_name, pp.experience_years AS pp_exp, pp.service_area AS pp_area,
+           pp.id_proof_type AS pp_id_type, pp.id_proof_last4 AS pp_id_last4, pp.id_proof_doc_url AS pp_id_doc_url,
+           pp.approval_status AS pp_status, pp.status_remarks AS pp_status_remarks,
            pp.verified_at AS pp_verified_at, pp.commission_rate AS pp_commission, pp.bio AS pp_bio,
            pp.city_id AS pp_city_id, pc.name AS pp_city_name, pp.profile_photo_url AS pp_photo_url,
            pp.bank_account_name AS pp_bank_name, pp.bank_account_last4 AS pp_bank_last4,
            pp.ifsc_code AS pp_ifsc, pp.upi_id AS pp_upi, pp.working_hours AS pp_hours,
            pp.availability_status AS pp_avail, pp.needs_location_review AS pp_needs_review,
            ca.city_id AS ca_city_id, cac.name AS ca_city_name,
-           ca.can_approve_providers AS ca_approve, ca.can_manage_pricing AS ca_pricing, ca.can_manage_complaints AS ca_complaints
+           ca.can_approve_providers AS ca_approve, ca.can_manage_pricing AS ca_pricing, ca.can_manage_complaints AS ca_complaints,
+           ca.commission_rate AS ca_commission_rate, cmcr.commission_percent AS cmcr_rate
     FROM users u
     LEFT JOIN customer_profiles cp ON cp.user_id = u.id
     LEFT JOIN partner_profiles pp ON pp.user_id = u.id
     LEFT JOIN cities pc ON pc.id = pp.city_id
     LEFT JOIN city_admins ca ON ca.user_id = u.id AND ca.is_active = 1
     LEFT JOIN cities cac ON cac.id = ca.city_id
+    LEFT JOIN city_manager_commission_rates cmcr ON cmcr.city_id = ca.city_id
   `;
 
   async hasAdmin(): Promise<boolean> {
@@ -364,11 +401,19 @@ export class MySQLDataStore {
     phone: string;
     password: string;
     primarySkill: string;
+    businessName?: string;
     experienceYears: number;
     serviceArea: string;
+    cityId?: number | null;
     idProofType: string;
     idProofLast4: string;
+    idProofDocUrl?: string | null;
     bio: string;
+    bankAccountName?: string;
+    bankAccountLast4?: string;
+    ifscCode?: string;
+    upiId?: string;
+    workingHours?: string;
   }): Promise<SafeUser> {
     const conn = await this.pool.getConnection();
     try {
@@ -384,21 +429,30 @@ export class MySQLDataStore {
       );
       await conn.query(
         `INSERT INTO partner_profiles
-         (user_id, primary_skill, experience_years, service_area, id_proof_type, id_proof_last4, approval_status, commission_rate, bio)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending', 20.00, ?)`,
+         (user_id, city_id, primary_skill, business_name, experience_years, service_area, id_proof_type, id_proof_last4, id_proof_doc_url, approval_status, commission_rate, bio, bank_account_name, bank_account_last4, ifsc_code, upi_id, working_hours, needs_location_review)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 20.00, ?, ?, ?, ?, ?, ?, ?)`,
         [
           res.insertId,
+          input.cityId ?? null,
           input.primarySkill,
+          input.businessName || null,
           input.experienceYears,
           input.serviceArea,
           input.idProofType,
           input.idProofLast4,
+          input.idProofDocUrl || null,
           input.bio,
+          input.bankAccountName || input.fullName,
+          input.bankAccountLast4 || '',
+          (input.ifscCode || '').toUpperCase(),
+          input.upiId || '',
+          input.workingHours || '08:00 - 19:00',
+          input.cityId ? 0 : 1,
         ]
       );
       await conn.query(
-        'INSERT INTO notifications (user_id, title, message) VALUES (?, ?, ?)',
-        [res.insertId, 'Application Under Review', 'Your partner application is pending admin verification in Dibrugarh.']
+        'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
+        [res.insertId, input.cityId ?? null, 'Application Under Review', 'Your partner application is pending admin verification.']
       );
       await conn.commit();
       return (await this.getUserById(res.insertId))!;
@@ -443,15 +497,33 @@ export class MySQLDataStore {
       await this.pool.query(
         `UPDATE partner_profiles SET
            primary_skill = COALESCE(?, primary_skill),
+           business_name = COALESCE(?, business_name),
            experience_years = COALESCE(?, experience_years),
            service_area = COALESCE(?, service_area),
-           bio = COALESCE(?, bio)
+           bio = COALESCE(?, bio),
+           profile_photo_url = COALESCE(?, profile_photo_url),
+           id_proof_doc_url = COALESCE(?, id_proof_doc_url),
+           bank_account_name = COALESCE(?, bank_account_name),
+           bank_account_last4 = COALESCE(?, bank_account_last4),
+           ifsc_code = COALESCE(?, ifsc_code),
+           upi_id = COALESCE(?, upi_id),
+           working_hours = COALESCE(?, working_hours),
+           availability_status = COALESCE(?, availability_status)
          WHERE user_id = ?`,
         [
           patch.primarySkill ?? null,
+          patch.businessName ?? null,
           patch.experienceYears ?? null,
           patch.serviceArea ?? null,
           patch.bio ?? null,
+          patch.profilePhotoUrl ?? null,
+          patch.idProofDocUrl ?? null,
+          patch.bankAccountName ?? null,
+          patch.bankAccountLast4 ?? null,
+          typeof patch.ifscCode === 'string' ? patch.ifscCode.toUpperCase() : null,
+          patch.upiId ?? null,
+          patch.workingHours ?? null,
+          patch.availabilityStatus ?? null,
           user.id,
         ]
       );
@@ -489,13 +561,14 @@ export class MySQLDataStore {
     status: PartnerApprovalStatus,
     commissionRate?: number,
     approvedAreaIds?: number[],
-    assignCityId?: number | null
+    assignCityId?: number | null,
+    remarks?: string
   ): Promise<SafeUser | null> {
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
       const [pRows] = await conn.query<RowDataPacket[]>(
-        `SELECT u.id, u.full_name, pp.city_id, c.name AS city_name
+        `SELECT u.id, u.full_name, pp.city_id, pp.approval_status, c.name AS city_name
          FROM users u
          INNER JOIN partner_profiles pp ON pp.user_id = u.id
          LEFT JOIN cities c ON c.id = pp.city_id
@@ -509,6 +582,7 @@ export class MySQLDataStore {
         return null;
       }
       const partner = pRows[0];
+      const previousStatus = String(partner.approval_status || 'pending');
       let targetCityId: number | null = partner.city_id !== null && partner.city_id !== undefined ? Number(partner.city_id) : null;
       let targetCityName: string | null = partner.city_name || null;
 
@@ -555,12 +629,14 @@ export class MySQLDataStore {
         validAreaNames = areaRows.map((a) => String(a.name));
       }
 
+      const cleanRemarks = remarks !== undefined ? remarks.trim().slice(0, 360) : null;
       const effectiveCommissionRate = admin.role === 'admin' ? (commissionRate ?? null) : null;
       await conn.query(
         `UPDATE partner_profiles SET
            city_id = COALESCE(?, city_id),
            needs_location_review = IF(?, 0, needs_location_review),
            approval_status = ?,
+           status_remarks = COALESCE(?, status_remarks),
            verified_at = IF(? = 'approved', NOW(), verified_at),
            verified_by = IF(? = 'approved', ?, verified_by),
            commission_rate = COALESCE(?, commission_rate),
@@ -570,6 +646,7 @@ export class MySQLDataStore {
           cityReassigned ? targetCityId : null,
           cityReassigned ? 1 : 0,
           status,
+          cleanRemarks,
           status,
           status,
           admin.id,
@@ -577,6 +654,11 @@ export class MySQLDataStore {
           validAreaNames.length > 0 ? validAreaNames.join(', ').slice(0, 180) : null,
           partnerId,
         ]
+      );
+
+      await conn.query(
+        'INSERT INTO provider_approval_history (provider_id, previous_status, new_status, changed_by, remarks) VALUES (?, ?, ?, ?, ?)',
+        [partnerId, previousStatus, status, admin.id, cleanRemarks]
       );
 
       if (status === 'approved' && targetCityId) {
@@ -624,7 +706,7 @@ export class MySQLDataStore {
           `Account ${status.charAt(0).toUpperCase() + status.slice(1)}`.slice(0, 140),
           (status === 'approved'
             ? `Your GharBondhu provider profile is verified for ${targetCityName || 'your city'}. You can now accept assigned jobs.`
-            : `Your partner status was updated to ${status}.`
+            : `Your partner status was updated to ${status}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`
           ).slice(0, 360),
         ]
       );
@@ -633,7 +715,7 @@ export class MySQLDataStore {
         [
           admin.id,
           partnerId,
-          `${partner.full_name} → ${status}${targetCityName ? ` (${targetCityName})` : ''}${uniqueAreaIds?.length ? ` [${uniqueAreaIds.length} areas]` : ''}`.slice(0, 360),
+          `${partner.full_name} → ${status}${targetCityName ? ` (${targetCityName})` : ''}${cleanRemarks ? ` — ${cleanRemarks}` : ''}`.slice(0, 360),
         ]
       );
       await conn.commit();
@@ -984,16 +1066,37 @@ export class MySQLDataStore {
     );
     if (!rows.length) return [];
     const ids = rows.map((r) => Number(r.id));
-    const [histRows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT h.*, u.full_name AS changed_by_name, u.role AS changed_by_role
-       FROM booking_status_history h INNER JOIN users u ON u.id = h.changed_by
-       WHERE h.booking_id IN (?) ORDER BY h.changed_at ASC`,
-      [ids]
-    );
-    const [revRows] = await this.pool.query<RowDataPacket[]>(
-      'SELECT * FROM reviews WHERE booking_id IN (?)',
-      [ids]
-    );
+    const [histRows, revRows, assignRows, mediaRows, corrRows] = await Promise.all([
+      this.pool.query<RowDataPacket[]>(
+        `SELECT h.*, u.full_name AS changed_by_name, u.role AS changed_by_role
+         FROM booking_status_history h INNER JOIN users u ON u.id = h.changed_by
+         WHERE h.booking_id IN (?) ORDER BY h.changed_at ASC`,
+        [ids]
+      ).then(([r]) => r),
+      this.pool.query<RowDataPacket[]>('SELECT * FROM reviews WHERE booking_id IN (?)', [ids]).then(([r]) => r),
+      this.pool.query<RowDataPacket[]>(
+        `SELECT a.*, pu.full_name AS partner_name, au.full_name AS assigned_by_name
+         FROM booking_assignments a
+         INNER JOIN users pu ON pu.id = a.partner_id
+         INNER JOIN users au ON au.id = a.assigned_by
+         WHERE a.booking_id IN (?) ORDER BY a.assigned_at ASC`,
+        [ids]
+      ).then(([r]) => r),
+      this.pool.query<RowDataPacket[]>(
+        `SELECT m.*, u.full_name AS uploaded_by_name
+         FROM booking_media m
+         INNER JOIN users u ON u.id = m.uploaded_by
+         WHERE m.booking_id IN (?) ORDER BY m.uploaded_at ASC`,
+        [ids]
+      ).then(([r]) => r),
+      this.pool.query<RowDataPacket[]>(
+        `SELECT bc.*, u.full_name AS admin_name
+         FROM booking_corrections bc
+         INNER JOIN users u ON u.id = bc.admin_id
+         WHERE bc.booking_id IN (?) ORDER BY bc.created_at DESC`,
+        [ids]
+      ).then(([r]) => r),
+    ]);
     return rows.map((r) => {
       const id = Number(r.id);
       const rev = revRows.find((x) => Number(x.booking_id) === id);
@@ -1040,10 +1143,49 @@ export class MySQLDataStore {
             note: h.note || '',
             changedAt: new Date(h.changed_at).toISOString(),
           })),
+        assignments: assignRows
+          .filter((a) => Number(a.booking_id) === id)
+          .map((a): BookingAssignmentEntry => ({
+            id: Number(a.id),
+            bookingId: id,
+            partnerId: Number(a.partner_id),
+            partnerName: String(a.partner_name),
+            assignedByName: String(a.assigned_by_name),
+            assignmentStatus: a.assignment_status,
+            rejectionReason: a.rejection_reason || null,
+            assignedAt: new Date(a.assigned_at).toISOString(),
+            respondedAt: a.responded_at ? new Date(a.responded_at).toISOString() : null,
+          })),
+        media: mediaRows
+          .filter((m) => Number(m.booking_id) === id)
+          .map((m): BookingMediaEntry => ({
+            id: Number(m.id),
+            bookingId: id,
+            mediaType: m.media_type,
+            photoUrl: String(m.photo_url),
+            uploadedBy: Number(m.uploaded_by),
+            uploadedByName: String(m.uploaded_by_name),
+            notes: m.notes || '',
+            uploadedAt: new Date(m.uploaded_at).toISOString(),
+          })),
+        corrections: corrRows
+          .filter((c) => Number(c.booking_id) === id)
+          .map((c): BookingCorrectionEntry => ({
+            id: Number(c.id),
+            bookingId: id,
+            adminId: Number(c.admin_id),
+            adminName: String(c.admin_name),
+            correctionType: c.correction_type,
+            previousSnapshot: JSON.parse(String(c.previous_snapshot_json || '{}')),
+            newSnapshot: JSON.parse(String(c.new_snapshot_json || '{}')),
+            reason: String(c.reason || ''),
+            createdAt: new Date(c.created_at).toISOString(),
+          })),
         review: rev
           ? {
               rating: Number(rev.rating),
               comment: rev.comment || '',
+              moderationStatus: (rev.moderation_status || 'approved') as ReviewModerationStatus,
               createdAt: new Date(rev.created_at).toISOString(),
             }
           : null,
@@ -1157,9 +1299,12 @@ export class MySQLDataStore {
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
-      const [bRows] = await conn.query<RowDataPacket[]>('SELECT * FROM bookings WHERE id = ? LIMIT 1', [bookingId]);
+      const [bRows] = await conn.query<RowDataPacket[]>('SELECT * FROM bookings WHERE id = ? LIMIT 1 FOR UPDATE', [bookingId]);
       if (!bRows.length) throw new Error('Booking not found.');
       const booking = bRows[0];
+      if (booking.status === 'Completed' || booking.status === 'Cancelled') {
+        throw new Error(`Cannot assign provider to a ${booking.status} booking.`);
+      }
       if (admin.role === 'city_admin') {
         const assignedCityId = admin.cityAdminProfile?.cityId ?? -1;
         if (booking.city_id === null || booking.city_id === undefined || Number(booking.city_id) !== assignedCityId) {
@@ -1230,6 +1375,11 @@ export class MySQLDataStore {
       );
       if (!rows.length) throw new Error('Booking not found.');
       const b = rows[0];
+      const prevStatus = b.status as BookingStatus;
+
+      if (prevStatus === 'Completed') {
+        throw new Error('Completed bookings are locked. Only Super Admin may perform an exceptional audited correction.');
+      }
 
       if (actor.role === 'customer') {
         if (Number(b.customer_id) !== actor.id || nextStatus !== 'Cancelled' || b.status === 'Completed') {
@@ -1253,15 +1403,62 @@ export class MySQLDataStore {
         throw new Error('Forbidden');
       }
 
-      const prevStatus = b.status as BookingStatus;
+      const beforeUrl = extra?.beforePhotoUrl?.trim() || (b.before_photo_url ? String(b.before_photo_url) : null);
+      const afterUrl = extra?.afterPhotoUrl?.trim() || (b.after_photo_url ? String(b.after_photo_url) : null);
+
+      if (nextStatus === 'Completed') {
+        if (!beforeUrl || !afterUrl) {
+          throw new Error('Both Before and After photos are required before completing a job.');
+        }
+        const [reused] = await conn.query<RowDataPacket[]>(
+          `SELECT id FROM bookings WHERE id <> ? AND (before_photo_url IN (?, ?) OR after_photo_url IN (?, ?))
+           UNION
+           SELECT booking_id AS id FROM booking_media WHERE booking_id <> ? AND photo_url IN (?, ?)
+           LIMIT 1`,
+          [bookingId, beforeUrl, afterUrl, beforeUrl, afterUrl, bookingId, beforeUrl, afterUrl]
+        );
+        if (reused.length > 0) {
+          throw new Error('Before/After photos from another booking cannot be reused. Please upload fresh photos for this job.');
+        }
+        for (const photoUrl of [beforeUrl, afterUrl]) {
+          if (photoUrl.startsWith('/api/uploads/')) {
+            const [ufRows] = await conn.query<RowDataPacket[]>(
+              'SELECT uploaded_by FROM uploaded_files WHERE upload_url = ? LIMIT 1',
+              [photoUrl]
+            );
+            if (ufRows.length > 0 && Number(ufRows[0].uploaded_by) !== actor.id && actor.role !== 'admin') {
+              throw new Error('Forbidden: You can only attach job photos uploaded by your own account.');
+            }
+          }
+        }
+      }
+
       await conn.query(
         `UPDATE bookings SET status = ?,
            completion_notes = COALESCE(?, completion_notes),
            before_photo_url = COALESCE(?, before_photo_url),
            after_photo_url = COALESCE(?, after_photo_url)
          WHERE id = ?`,
-        [nextStatus, extra?.completionNotes ?? null, extra?.beforePhotoUrl ?? null, extra?.afterPhotoUrl ?? null, bookingId]
+        [nextStatus, extra?.completionNotes ?? null, beforeUrl, afterUrl, bookingId]
       );
+      if (extra?.beforePhotoUrl?.trim()) {
+        await conn.query(
+          `INSERT INTO booking_media (booking_id, media_type, photo_url, uploaded_by, notes)
+           SELECT ?, 'before', ?, ?, 'Before work photo'
+           FROM DUAL
+           WHERE NOT EXISTS (SELECT 1 FROM booking_media WHERE booking_id = ? AND media_type = 'before' AND photo_url = ?)`,
+          [bookingId, extra.beforePhotoUrl.trim(), actor.id, bookingId, extra.beforePhotoUrl.trim()]
+        );
+      }
+      if (extra?.afterPhotoUrl?.trim()) {
+        await conn.query(
+          `INSERT INTO booking_media (booking_id, media_type, photo_url, uploaded_by, notes)
+           SELECT ?, 'after', ?, ?, 'After work photo'
+           FROM DUAL
+           WHERE NOT EXISTS (SELECT 1 FROM booking_media WHERE booking_id = ? AND media_type = 'after' AND photo_url = ?)`,
+          [bookingId, extra.afterPhotoUrl.trim(), actor.id, bookingId, extra.afterPhotoUrl.trim()]
+        );
+      }
       await conn.query(
         'INSERT INTO booking_status_history (booking_id, from_status, to_status, changed_by, note) VALUES (?, ?, ?, ?, ?)',
         [bookingId, prevStatus, nextStatus, actor.id, (note || `Status changed to ${nextStatus}`).slice(0, 255)]
@@ -1279,8 +1476,6 @@ export class MySQLDataStore {
         );
       }
 
-      // Accrue marketplace provider_earnings inside the same transaction using configurable commission rules
-      // (default 20% platform / 80% provider). Legacy partner_commissions rows are preserved untouched.
       if (nextStatus === 'Completed' && b.assigned_partner_id) {
         const [existingEarning] = await conn.query<RowDataPacket[]>(
           'SELECT id FROM provider_earnings WHERE booking_id = ? LIMIT 1 FOR UPDATE',
@@ -1316,16 +1511,42 @@ export class MySQLDataStore {
             cityId: bookingCityId,
             category: b.service_category || null,
           });
-          const roundCurrency = (v: number) => Math.round(v * 100) / 100;
           const gross = roundCurrency(Number(b.quoted_amount));
           const platformPercent = roundCurrency(resolved.platformPercent);
           const platformCommission = roundCurrency((gross * platformPercent) / 100);
           const providerEarning = roundCurrency(gross - platformCommission);
 
-          await conn.query(
-            `INSERT IGNORE INTO provider_earnings
-             (booking_id, provider_id, city_id, gross_amount, platform_percent, platform_commission, provider_earning, commission_rule_desc, payment_status, commission_status, payout_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'Accrued', NULL)`,
+          const [paidInvRows] = await conn.query<RowDataPacket[]>(
+            `SELECT p.method, p.verified_at
+             FROM invoices i
+             INNER JOIN payments p ON p.invoice_id = i.id AND p.verification_status = 'Verified'
+             WHERE i.booking_id = ? AND i.status = 'Paid'
+             ORDER BY p.verified_at DESC LIMIT 1`,
+            [bookingId]
+          );
+          let customerPaymentMode: 'unsettled' | 'upi_platform' | 'cash_provider' = 'unsettled';
+          let platformFeeStatus: 'unsettled' | 'collected' = 'unsettled';
+          let platformFeeSettledAt: Date | null = null;
+          let earningPaymentStatus: 'Pending' | 'Paid' = 'Pending';
+          let settledAmount = 0;
+
+          if (paidInvRows.length > 0) {
+            if (paidInvRows[0].method === 'upi_manual') {
+              customerPaymentMode = 'upi_platform';
+              platformFeeStatus = 'collected';
+              platformFeeSettledAt = paidInvRows[0].verified_at ? new Date(paidInvRows[0].verified_at) : new Date();
+            } else if (paidInvRows[0].method === 'cash') {
+              customerPaymentMode = 'cash_provider';
+              platformFeeStatus = 'unsettled';
+              earningPaymentStatus = 'Paid';
+              settledAmount = providerEarning;
+            }
+          }
+
+          const [earnRes] = await conn.query<ResultSetHeader>(
+            `INSERT INTO provider_earnings
+             (booking_id, provider_id, city_id, gross_amount, platform_percent, platform_commission, provider_earning, commission_rule_desc, customer_payment_mode, platform_fee_status, platform_fee_settled_at, payment_status, commission_status, payout_id, settled_amount)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Accrued', NULL, ?)`,
             [
               bookingId,
               Number(b.assigned_partner_id),
@@ -1335,8 +1556,26 @@ export class MySQLDataStore {
               platformCommission,
               providerEarning,
               (resolved.description || 'Default 80/20 Marketplace Split').slice(0, 180),
+              customerPaymentMode,
+              platformFeeStatus,
+              platformFeeSettledAt,
+              earningPaymentStatus,
+              settledAmount,
             ]
           );
+
+          if (customerPaymentMode === 'cash_provider' && platformCommission > 0) {
+            await conn.query(
+              `INSERT IGNORE INTO provider_cash_liabilities
+               (booking_id, earning_id, provider_id, city_id, gross_cash_received, platform_commission_due, amount_collected, status)
+               VALUES (?, ?, ?, ?, ?, ?, 0.00, 'outstanding')`,
+              [bookingId, earnRes.insertId, Number(b.assigned_partner_id), bookingCityId, gross, platformCommission]
+            );
+          }
+
+          if (platformFeeStatus === 'collected') {
+            await this.accrueManagerCommissionIfEligibleTx(conn, earnRes.insertId);
+          }
         }
       }
 
@@ -1842,15 +2081,61 @@ export class MySQLDataStore {
       } else if (admin.role !== 'admin') {
         throw new Error('Forbidden');
       }
-      const [payRes] = await conn.query<ResultSetHeader>(
+      const [pRows] = await conn.query<RowDataPacket[]>(
+        'SELECT method FROM payments WHERE id = ? AND invoice_id = ? LIMIT 1 FOR UPDATE',
+        [paymentId, invoiceId]
+      );
+      if (!pRows.length) throw new Error('Payment record not found.');
+      const payMethod = String(pRows[0].method) as PaymentMethod;
+
+      await conn.query(
         'UPDATE payments SET verification_status = ?, verified_by = ?, verified_at = NOW(), notes = COALESCE(?, notes) WHERE id = ? AND invoice_id = ?',
         [approve ? 'Verified' : 'Rejected', admin.id, notes || null, paymentId, invoiceId]
       );
-      if (payRes.affectedRows === 0) throw new Error('Payment record not found.');
       if (approve) {
         await conn.query("UPDATE invoices SET status = 'Paid', paid_at = NOW() WHERE id = ?", [invoiceId]);
         if (inv.subscription_id) {
           await conn.query("UPDATE subscriptions SET status = 'Active' WHERE id = ?", [inv.subscription_id]);
+        }
+        if (inv.booking_id) {
+          const [earnRows] = await conn.query<RowDataPacket[]>(
+            'SELECT * FROM provider_earnings WHERE booking_id = ? LIMIT 1 FOR UPDATE',
+            [inv.booking_id]
+          );
+          if (earnRows.length > 0) {
+            const e = earnRows[0];
+            if (payMethod === 'upi_manual') {
+              await conn.query(
+                `UPDATE provider_earnings
+                 SET customer_payment_mode = 'upi_platform',
+                     platform_fee_status = 'collected',
+                     platform_fee_settled_at = NOW()
+                 WHERE id = ?`,
+                [e.id]
+              );
+              await this.accrueManagerCommissionIfEligibleTx(conn, Number(e.id));
+            } else if (payMethod === 'cash') {
+              const providerEarning = Number(e.provider_earning);
+              const platformComm = Number(e.platform_commission);
+              await conn.query(
+                `UPDATE provider_earnings
+                 SET customer_payment_mode = 'cash_provider',
+                     platform_fee_status = 'unsettled',
+                     payment_status = 'Paid',
+                     settled_amount = ?
+                 WHERE id = ?`,
+                [providerEarning, e.id]
+              );
+              if (platformComm > 0) {
+                await conn.query(
+                  `INSERT IGNORE INTO provider_cash_liabilities
+                   (booking_id, earning_id, provider_id, city_id, gross_cash_received, platform_commission_due, amount_collected, status)
+                   VALUES (?, ?, ?, ?, ?, ?, 0.00, 'outstanding')`,
+                  [Number(inv.booking_id), Number(e.id), Number(e.provider_id), e.city_id ?? null, Number(e.gross_amount), platformComm]
+                );
+              }
+            }
+          }
         }
         await conn.query(
           'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
@@ -2065,7 +2350,7 @@ export class MySQLDataStore {
     );
     if (!b.length) throw new Error('Only completed bookings can be reviewed.');
     await this.pool.query(
-      'INSERT INTO reviews (booking_id, customer_id, partner_id, rating, comment) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE rating = VALUES(rating), comment = VALUES(comment)',
+      "INSERT INTO reviews (booking_id, customer_id, partner_id, rating, comment, moderation_status) VALUES (?, ?, ?, ?, ?, 'pending') ON DUPLICATE KEY UPDATE rating = VALUES(rating), comment = VALUES(comment)",
       [bookingId, customer.id, b[0].assigned_partner_id || null, rating, comment]
     );
   }
@@ -2081,7 +2366,7 @@ export class MySQLDataStore {
     createdAt: string;
   }[]> {
     const params: unknown[] = [];
-    let where = "b.status = 'Completed' AND r.rating BETWEEN 1 AND 5";
+    let where = "b.status = 'Completed' AND r.moderation_status = 'approved' AND r.rating BETWEEN 1 AND 5";
     if (cityId !== null && cityId !== undefined) {
       where += ' AND b.city_id = ?';
       params.push(cityId);
@@ -2127,7 +2412,7 @@ export class MySQLDataStore {
        INNER JOIN bookings b ON b.id = r.booking_id AND b.status = 'Completed'
        INNER JOIN services s ON s.id = b.service_id
        INNER JOIN users cu ON cu.id = r.customer_id
-       WHERE r.partner_id = ? AND r.rating BETWEEN 1 AND 5
+       WHERE r.partner_id = ? AND r.moderation_status = 'approved' AND r.rating BETWEEN 1 AND 5
        ORDER BY r.created_at DESC`,
       [partnerId]
     );
@@ -2238,6 +2523,24 @@ export class MySQLDataStore {
         : "SELECT COUNT(*) AS c FROM service_area_requests WHERE status = 'Open'",
       isScoped ? [scopedCityId] : []
     );
+    const [[revPending]] = await this.pool.query<RowDataPacket[]>(
+      isScoped
+        ? `SELECT COUNT(*) AS c FROM reviews r INNER JOIN bookings b ON b.id = r.booking_id WHERE r.moderation_status = 'pending' AND b.city_id = ?`
+        : "SELECT COUNT(*) AS c FROM reviews WHERE moderation_status = 'pending'",
+      isScoped ? [scopedCityId] : []
+    );
+    const [[payoutReqPending]] = await this.pool.query<RowDataPacket[]>(
+      isScoped
+        ? "SELECT COUNT(*) AS c FROM provider_payout_requests WHERE status IN ('Pending','Approved','Processing') AND city_id = ?"
+        : "SELECT COUNT(*) AS c FROM provider_payout_requests WHERE status IN ('Pending','Approved','Processing')",
+      isScoped ? [scopedCityId] : []
+    );
+    const [[cashDue]] = await this.pool.query<RowDataPacket[]>(
+      isScoped
+        ? "SELECT COALESCE(SUM(platform_commission_due - amount_collected),0) AS s FROM provider_cash_liabilities WHERE status IN ('outstanding','partially_collected') AND city_id = ?"
+        : "SELECT COALESCE(SUM(platform_commission_due - amount_collected),0) AS s FROM provider_cash_liabilities WHERE status IN ('outstanding','partially_collected')",
+      isScoped ? [scopedCityId] : []
+    );
     let legacyReviewCount = 0;
     if (!isScoped) {
       const [[lp]] = await this.pool.query<RowDataPacket[]>('SELECT COUNT(*) AS c FROM properties WHERE needs_location_review = 1');
@@ -2260,6 +2563,9 @@ export class MySQLDataStore {
       totalProviders: Number(provCount.c),
       openAreaRequests: Number(areaReq.c),
       legacyReviewCount,
+      pendingReviews: Number(revPending.c),
+      pendingPayoutRequests: Number(payoutReqPending.c),
+      outstandingCashCollection: roundCurrency(Number(cashDue.s)),
     };
   }
 
@@ -2390,33 +2696,40 @@ export class MySQLDataStore {
 
   async listCityAdmins(): Promise<CityAdminRecord[]> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT ca.*, u.full_name, u.email, u.phone, c.name AS city_name
+      `SELECT ca.*, u.full_name, u.email, u.phone, c.name AS city_name, cmcr.commission_percent AS city_default_rate
        FROM city_admins ca
        JOIN users u ON u.id = ca.user_id
        JOIN cities c ON c.id = ca.city_id
+       LEFT JOIN city_manager_commission_rates cmcr ON cmcr.city_id = ca.city_id
        ORDER BY ca.created_at DESC`
     );
-    return rows.map((r) => ({
-      id: Number(r.id),
-      userId: Number(r.user_id),
-      fullName: r.full_name,
-      email: r.email,
-      phone: r.phone,
-      cityId: Number(r.city_id),
-      cityName: r.city_name,
-      permissions: {
-        canApproveProviders: Boolean(r.can_approve_providers),
-        canManagePricing: Boolean(r.can_manage_pricing),
-        canManageComplaints: Boolean(r.can_manage_complaints),
-      },
-      isActive: Boolean(r.is_active),
-      createdAt: new Date(r.created_at).toISOString(),
-    }));
+    return rows.map((r) => {
+      const individual = r.commission_rate !== null && r.commission_rate !== undefined ? Number(r.commission_rate) : null;
+      const cityDef = r.city_default_rate !== null && r.city_default_rate !== undefined ? Number(r.city_default_rate) : 0;
+      return {
+        id: Number(r.id),
+        userId: Number(r.user_id),
+        fullName: r.full_name,
+        email: r.email,
+        phone: r.phone,
+        cityId: Number(r.city_id),
+        cityName: r.city_name,
+        permissions: {
+          canApproveProviders: Boolean(r.can_approve_providers),
+          canManagePricing: Boolean(r.can_manage_pricing),
+          canManageComplaints: Boolean(r.can_manage_complaints),
+        },
+        commissionRate: individual,
+        effectiveCommissionRate: individual !== null ? individual : cityDef,
+        isActive: Boolean(r.is_active),
+        createdAt: new Date(r.created_at).toISOString(),
+      };
+    });
   }
 
   async createCityAdmin(
     superAdmin: SafeUser,
-    input: { fullName: string; email: string; phone: string; password: string; cityId: number; permissions: CityAdminPermissions }
+    input: { fullName: string; email: string; phone: string; password: string; cityId: number; permissions: CityAdminPermissions; commissionRate?: number | null }
   ): Promise<CityAdminRecord> {
     if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can create City Admins.');
     const passwordHash = await bcrypt.hash(input.password, BCRYPT_ROUNDS);
@@ -2427,14 +2740,16 @@ export class MySQLDataStore {
         "INSERT INTO users (full_name, email, phone, password_hash, role, is_active) VALUES (?, ?, ?, ?, 'city_admin', 1)",
         [input.fullName.trim(), input.email.trim().toLowerCase(), input.phone.trim(), passwordHash]
       );
+      const rateVal = input.commissionRate !== undefined && input.commissionRate !== null ? roundCurrency(input.commissionRate) : null;
       const [caRes] = await conn.query<ResultSetHeader>(
-        'INSERT INTO city_admins (user_id, city_id, can_approve_providers, can_manage_pricing, can_manage_complaints, is_active, created_by) VALUES (?, ?, ?, ?, ?, 1, ?)',
+        'INSERT INTO city_admins (user_id, city_id, can_approve_providers, can_manage_pricing, can_manage_complaints, commission_rate, is_active, created_by) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
         [
           uRes.insertId,
           input.cityId,
           input.permissions.canApproveProviders ? 1 : 0,
           input.permissions.canManagePricing ? 1 : 0,
           input.permissions.canManageComplaints ? 1 : 0,
+          rateVal,
           superAdmin.id,
         ]
       );
@@ -2453,7 +2768,7 @@ export class MySQLDataStore {
   async updateCityAdmin(
     superAdmin: SafeUser,
     id: number,
-    patch: { cityId?: number; permissions?: CityAdminPermissions; isActive?: boolean }
+    patch: { cityId?: number; permissions?: CityAdminPermissions; isActive?: boolean; commissionRate?: number | null }
   ): Promise<CityAdminRecord> {
     if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can update City Admins.');
     await this.pool.query(
@@ -2473,6 +2788,12 @@ export class MySQLDataStore {
         id,
       ]
     );
+    if (patch.commissionRate !== undefined) {
+      await this.pool.query('UPDATE city_admins SET commission_rate = ? WHERE id = ?', [
+        patch.commissionRate === null ? null : roundCurrency(patch.commissionRate),
+        id,
+      ]);
+    }
     const list = await this.listCityAdmins();
     const rec = list.find((a) => a.id === id);
     if (!rec) throw new Error('City Admin not found.');
@@ -2643,7 +2964,7 @@ export class MySQLDataStore {
                 COUNT(*) AS rating_count
          FROM reviews r
          INNER JOIN bookings rb ON rb.id = r.booking_id AND rb.status = 'Completed'
-         WHERE r.partner_id IS NOT NULL AND r.rating BETWEEN 1 AND 5
+         WHERE r.partner_id IS NOT NULL AND r.moderation_status = 'approved' AND r.rating BETWEEN 1 AND 5
          GROUP BY r.partner_id
        ) rev ON rev.partner_id = u.id
        WHERE ${where}
@@ -2798,6 +3119,11 @@ export class MySQLDataStore {
       paymentStatus: r.payment_status,
       commissionStatus: r.commission_status,
       payoutId: r.payout_id ? Number(r.payout_id) : null,
+      customerPaymentMode: (r.customer_payment_mode || 'unsettled') as ProviderEarningRecord['customerPaymentMode'],
+      platformFeeStatus: (r.platform_fee_status || 'unsettled') as ProviderEarningRecord['platformFeeStatus'],
+      platformFeeSettledAt: r.platform_fee_settled_at ? new Date(r.platform_fee_settled_at).toISOString() : null,
+      settledAmount: Number(r.settled_amount ?? 0),
+      cashCollectionId: r.cash_collection_id ? Number(r.cash_collection_id) : null,
       createdAt: new Date(r.created_at).toISOString(),
     }));
   }
@@ -2832,6 +3158,7 @@ export class MySQLDataStore {
       amount: Number(r.amount),
       paymentMethod: r.payment_method as PayoutMethod,
       paymentReference: r.payment_reference,
+      receiptUrl: r.receipt_url || null,
       confirmedByName: r.confirmed_by_name,
       notes: r.notes || '',
       paidAt: new Date(r.paid_at).toISOString(),
@@ -2840,7 +3167,7 @@ export class MySQLDataStore {
 
   async recordProviderPayout(
     superAdmin: SafeUser,
-    input: { providerId: number; earningIds: number[]; paymentMethod: PayoutMethod; paymentReference: string; notes: string }
+    input: { providerId: number; earningIds: number[]; paymentMethod: PayoutMethod; paymentReference: string; receiptUrl?: string | null; notes: string }
   ): Promise<ProviderPayoutRecord> {
     if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can record provider payouts.');
     const ref = input.paymentReference.trim();
@@ -2850,20 +3177,28 @@ export class MySQLDataStore {
     try {
       await conn.beginTransaction();
       const [rows] = await conn.query<RowDataPacket[]>(
-        "SELECT * FROM provider_earnings WHERE provider_id = ? AND id IN (?) AND payment_status = 'Pending' FOR UPDATE",
+        "SELECT * FROM provider_earnings WHERE provider_id = ? AND id IN (?) AND payment_status = 'Pending' AND customer_payment_mode = 'upi_platform' FOR UPDATE",
         [input.providerId, uniqueIds]
       );
       if (rows.length !== uniqueIds.length) {
-        throw new Error('One or more selected earnings are unavailable, already paid, or belong to another provider.');
+        throw new Error('Selected earnings must be pending, belong to this provider, and have verified UPI platform customer payment.');
       }
-      const amount = Math.round(rows.reduce((s, r) => s + Number(r.provider_earning), 0) * 100) / 100;
+      const amount = roundCurrency(
+        rows.reduce((s, r) => s + Math.max(0, Number(r.provider_earning) - Number(r.settled_amount ?? 0)), 0)
+      );
+      const fin = await this.computeProviderFinancialSummaryTx(conn, input.providerId);
+      if (amount > fin.availableBalance + 0.01) {
+        throw new Error(
+          `Payout ₹${amount} exceeds provider available balance ₹${fin.availableBalance} (after deducting outstanding cash liabilities and locked requests).`
+        );
+      }
       const cityId = rows[0].city_id ? Number(rows[0].city_id) : null;
       const [res] = await conn.query<ResultSetHeader>(
-        'INSERT INTO provider_payouts (provider_id, city_id, amount, payment_method, payment_reference, confirmed_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [input.providerId, cityId, amount, input.paymentMethod, ref, superAdmin.id, input.notes.trim()]
+        'INSERT INTO provider_payouts (provider_id, city_id, amount, payment_method, payment_reference, receipt_url, confirmed_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [input.providerId, cityId, amount, input.paymentMethod, ref, input.receiptUrl || null, superAdmin.id, input.notes.trim()]
       );
       await conn.query(
-        "UPDATE provider_earnings SET payment_status = 'Paid', commission_status = 'Settled', payout_id = ? WHERE id IN (?)",
+        "UPDATE provider_earnings SET payment_status = 'Paid', commission_status = 'Settled', settled_amount = provider_earning, payout_id = ? WHERE id IN (?)",
         [res.insertId, rows.map((r) => r.id)]
       );
       await conn.query(
@@ -3202,12 +3537,17 @@ export class MySQLDataStore {
       }
     }
 
-    // 3. Booking before/after photos
+    // 3. Booking before/after & media gallery photos
     const [bookingRows] = await this.pool.query<RowDataPacket[]>(
       `SELECT b.id, b.customer_id, b.assigned_partner_id, b.city_id
        FROM bookings b
-       WHERE b.before_photo_url = ? OR b.after_photo_url = ?`,
-      [uploadUrl, uploadUrl]
+       WHERE b.before_photo_url = ? OR b.after_photo_url = ?
+       UNION
+       SELECT b.id, b.customer_id, b.assigned_partner_id, b.city_id
+       FROM booking_media bm
+       INNER JOIN bookings b ON b.id = bm.booking_id
+       WHERE bm.photo_url = ?`,
+      [uploadUrl, uploadUrl, uploadUrl]
     );
     if (bookingRows.length > 0) {
       found = true;
@@ -3220,23 +3560,68 @@ export class MySQLDataStore {
       }
     }
 
-    // 4. Partner profile photos
+    // 4. Partner profile & ID proof photos
     const [partnerRows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT pp.user_id, pp.city_id, pp.approval_status
+      `SELECT pp.user_id, pp.city_id, pp.approval_status, pp.profile_photo_url, pp.id_proof_doc_url
        FROM partner_profiles pp
-       WHERE pp.profile_photo_url = ?`,
-      [uploadUrl]
+       WHERE pp.profile_photo_url = ? OR pp.id_proof_doc_url = ?`,
+      [uploadUrl, uploadUrl]
     );
     if (partnerRows.length > 0) {
       found = true;
       for (const r of partnerRows) {
         if (Number(r.user_id) === user.id) return 'allow';
-        if (String(r.approval_status) === 'approved') return 'allow';
+        if (r.profile_photo_url === uploadUrl && String(r.approval_status) === 'approved') return 'allow';
         if (isAllowedCity(r.city_id)) return 'allow';
       }
     }
 
-    // 5. Public catalog service images (for authenticated users)
+    // 5. Financial receipts (cash collections, payout requests, payouts, manager settlements)
+    const [cashRows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT provider_id, collected_by, city_id FROM provider_cash_collections WHERE receipt_url = ?',
+      [uploadUrl]
+    );
+    if (cashRows.length > 0) {
+      found = true;
+      for (const r of cashRows) {
+        if (Number(r.provider_id) === user.id || Number(r.collected_by) === user.id || isAllowedCity(r.city_id)) return 'allow';
+      }
+    }
+
+    const [reqRows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT provider_id, city_id FROM provider_payout_requests WHERE receipt_url = ?',
+      [uploadUrl]
+    );
+    if (reqRows.length > 0) {
+      found = true;
+      for (const r of reqRows) {
+        if (Number(r.provider_id) === user.id || isAllowedCity(r.city_id)) return 'allow';
+      }
+    }
+
+    const [payoutRows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT provider_id, city_id FROM provider_payouts WHERE receipt_url = ?',
+      [uploadUrl]
+    );
+    if (payoutRows.length > 0) {
+      found = true;
+      for (const r of payoutRows) {
+        if (Number(r.provider_id) === user.id || isAllowedCity(r.city_id)) return 'allow';
+      }
+    }
+
+    const [mgrSettleRows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT manager_user_id FROM manager_commission_settlements WHERE receipt_url = ?',
+      [uploadUrl]
+    );
+    if (mgrSettleRows.length > 0) {
+      found = true;
+      for (const r of mgrSettleRows) {
+        if (Number(r.manager_user_id) === user.id) return 'allow';
+      }
+    }
+
+    // 6. Public catalog service images (for authenticated users)
     const [serviceRows] = await this.pool.query<RowDataPacket[]>(
       `SELECT id FROM services WHERE image_url = ? LIMIT 1`,
       [uploadUrl]
@@ -3245,6 +3630,1309 @@ export class MySQLDataStore {
       return 'allow';
     }
 
+    // 7. Persistent uploaded_files ownership
+    const ownerId = await this.getUploadOwner(uploadUrl);
+    if (ownerId !== null) {
+      return ownerId === user.id ? 'allow' : 'deny';
+    }
+
     return found ? 'deny' : 'unlinked';
+  }
+
+  async registerUploadedFile(uploaderId: number, filename: string, uploadUrl: string, mimeType: string, fileSize: number): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO uploaded_files (filename, upload_url, uploaded_by, mime_type, file_size)
+       VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE uploaded_by = VALUES(uploaded_by)`,
+      [filename.slice(0, 180), uploadUrl.slice(0, 255), uploaderId, mimeType.slice(0, 80), fileSize]
+    );
+  }
+
+  async getUploadOwner(uploadUrl: string): Promise<number | null> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT uploaded_by FROM uploaded_files WHERE upload_url = ? LIMIT 1',
+      [uploadUrl]
+    );
+    return rows.length ? Number(rows[0].uploaded_by) : null;
+  }
+
+  // ---------- Phase 2: Booking Detail & Super Admin Corrections ----------
+  async getBookingDetail(actor: SafeUser, bookingId: number): Promise<BookingRecord> {
+    const list = await this.listBookings({ bookingId });
+    if (!list.length) throw new Error('Booking not found.');
+    const b = list[0];
+    if (actor.role === 'city_admin' && b.cityId !== actor.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Booking belongs to another city.');
+    }
+    if (actor.role === 'customer' && b.customerId !== actor.id) throw new Error('Forbidden');
+    if (actor.role === 'partner' && b.assignedPartnerId !== actor.id) throw new Error('Forbidden');
+    return b;
+  }
+
+  async correctCompletedBooking(
+    superAdmin: SafeUser,
+    bookingId: number,
+    input: {
+      correctionType: 'status_reopen' | 'amount_adjustment' | 'notes_correction' | 'metadata_correction';
+      reason: string;
+      newStatus?: BookingStatus;
+      quotedAmount?: number;
+      completionNotes?: string;
+      preferredDate?: string;
+      preferredSlot?: string;
+    }
+  ): Promise<BookingRecord> {
+    if (superAdmin.role !== 'admin') {
+      throw new Error('Forbidden: Only Super Admin can perform exceptional booking corrections.');
+    }
+    const reason = input.reason.trim();
+    if (reason.length < 5) {
+      throw new Error('A clear correction reason (minimum 5 characters) is mandatory.');
+    }
+
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [bRows] = await conn.query<RowDataPacket[]>('SELECT * FROM bookings WHERE id = ? LIMIT 1 FOR UPDATE', [bookingId]);
+      if (!bRows.length) throw new Error('Booking not found.');
+      const b = bRows[0];
+
+      const [earnRows] = await conn.query<RowDataPacket[]>('SELECT * FROM provider_earnings WHERE booking_id = ? LIMIT 1 FOR UPDATE', [bookingId]);
+      const earning = earnRows[0] || null;
+      const [liabRows] = await conn.query<RowDataPacket[]>('SELECT * FROM provider_cash_liabilities WHERE booking_id = ? LIMIT 1 FOR UPDATE', [bookingId]);
+      const [mgrRows] = await conn.query<RowDataPacket[]>('SELECT * FROM manager_commission_ledger WHERE booking_id = ? LIMIT 1 FOR UPDATE', [bookingId]);
+
+      const hasSettledFinancials =
+        (earning && (Number(earning.settled_amount || 0) > 0 || earning.payment_status === 'Paid' || earning.commission_status === 'Settled')) ||
+        liabRows.some((l) => Number(l.amount_collected || 0) > 0) ||
+        mgrRows.some((m) => Number(m.settled_amount || 0) > 0);
+
+      const prevSnapshot = {
+        status: b.status,
+        quotedAmount: Number(b.quoted_amount),
+        completionNotes: b.completion_notes || '',
+        preferredDate: typeof b.preferred_date === 'string' ? b.preferred_date.slice(0, 10) : formatDateOnly(new Date(b.preferred_date)),
+        preferredSlot: b.preferred_slot,
+      };
+
+      const nextSnapshot = { ...prevSnapshot };
+
+      if (input.correctionType === 'status_reopen') {
+        if (hasSettledFinancials) {
+          throw new Error('Cannot reopen a booking that already has settled payouts, collected cash liabilities, or settled manager commissions.');
+        }
+        const targetStatus: BookingStatus = input.newStatus && input.newStatus !== 'Completed' ? input.newStatus : 'In Progress';
+        await conn.query('UPDATE bookings SET status = ? WHERE id = ?', [targetStatus, bookingId]);
+        if (earning) {
+          await conn.query('DELETE FROM manager_commission_ledger WHERE booking_id = ?', [bookingId]);
+          await conn.query('DELETE FROM provider_cash_liabilities WHERE booking_id = ?', [bookingId]);
+          await conn.query('DELETE FROM provider_earnings WHERE id = ?', [earning.id]);
+        }
+        await conn.query(
+          'INSERT INTO booking_status_history (booking_id, from_status, to_status, changed_by, note) VALUES (?, ?, ?, ?, ?)',
+          [bookingId, b.status, targetStatus, superAdmin.id, `Super Admin Reopen: ${reason}`.slice(0, 255)]
+        );
+        nextSnapshot.status = targetStatus;
+      } else if (input.correctionType === 'amount_adjustment') {
+        if (typeof input.quotedAmount !== 'number' || input.quotedAmount < 0) {
+          throw new Error('Valid non-negative quoted amount is required.');
+        }
+        if (hasSettledFinancials) {
+          throw new Error('Cannot adjust booking amount after payouts or collections have been settled.');
+        }
+        const nextAmt = roundCurrency(input.quotedAmount);
+        await conn.query('UPDATE bookings SET quoted_amount = ? WHERE id = ?', [nextAmt, bookingId]);
+        await conn.query("UPDATE invoices SET subtotal = ?, total_amount = ? WHERE booking_id = ? AND status <> 'Paid'", [nextAmt, nextAmt, bookingId]);
+        if (earning) {
+          const pct = Number(earning.platform_percent);
+          const commAmt = roundCurrency((nextAmt * pct) / 100);
+          const provAmt = roundCurrency(nextAmt - commAmt);
+          await conn.query(
+            'UPDATE provider_earnings SET gross_amount = ?, platform_commission = ?, provider_earning = ? WHERE id = ?',
+            [nextAmt, commAmt, provAmt, earning.id]
+          );
+          await conn.query(
+            'UPDATE provider_cash_liabilities SET gross_cash_received = ?, platform_commission_due = ? WHERE booking_id = ?',
+            [nextAmt, commAmt, bookingId]
+          );
+        }
+        nextSnapshot.quotedAmount = nextAmt;
+      } else if (input.correctionType === 'notes_correction') {
+        if (input.completionNotes !== undefined) {
+          await conn.query('UPDATE bookings SET completion_notes = ? WHERE id = ?', [input.completionNotes, bookingId]);
+          nextSnapshot.completionNotes = input.completionNotes;
+        }
+      } else if (input.correctionType === 'metadata_correction') {
+        await conn.query(
+          'UPDATE bookings SET preferred_date = COALESCE(?, preferred_date), preferred_slot = COALESCE(?, preferred_slot), completion_notes = COALESCE(?, completion_notes) WHERE id = ?',
+          [input.preferredDate ?? null, input.preferredSlot ?? null, input.completionNotes ?? null, bookingId]
+        );
+        if (input.preferredDate) nextSnapshot.preferredDate = input.preferredDate;
+        if (input.preferredSlot) nextSnapshot.preferredSlot = input.preferredSlot;
+        if (input.completionNotes !== undefined) nextSnapshot.completionNotes = input.completionNotes;
+      }
+
+      await conn.query(
+        `INSERT INTO booking_corrections (booking_id, admin_id, correction_type, previous_snapshot_json, new_snapshot_json, reason)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [bookingId, superAdmin.id, input.correctionType, JSON.stringify(prevSnapshot), JSON.stringify(nextSnapshot), reason.slice(0, 500)]
+      );
+      await conn.query(
+        "INSERT INTO admin_activity_logs (admin_id, action, entity_type, entity_id, details) VALUES (?, 'BOOKING_CORRECTION_APPLIED', 'booking', ?, ?)",
+        [superAdmin.id, bookingId, `${b.booking_code} (${input.correctionType}): ${reason}`.slice(0, 360)]
+      );
+      await conn.commit();
+      return (await this.listBookings({ bookingId }))[0]!;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  // ---------- Phase 4: Provider Full Profile ----------
+  async getProviderProfileDetail(actor: SafeUser, partnerId: number): Promise<ProviderFullProfileDetail> {
+    const provider = await this.getUserById(partnerId);
+    if (!provider || provider.role !== 'partner' || !provider.partnerProfile) {
+      throw new Error('Service provider not found.');
+    }
+    if (actor.role === 'city_admin' && provider.partnerProfile.cityId !== actor.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Provider belongs to another city.');
+    }
+
+    const [rules, [offerRows], [histRows], jobs, reviews, earnings, cashLiabilities, cashCollections, payoutRequests, payouts, [logRows]] =
+      await Promise.all([
+        this.listCommissionRules(),
+        this.pool.query<RowDataPacket[]>(
+          `SELECT ps.*, s.name AS service_name, s.category
+           FROM provider_services ps
+           INNER JOIN services s ON s.id = ps.service_id
+           WHERE ps.provider_id = ?`,
+          [partnerId]
+        ),
+        this.pool.query<RowDataPacket[]>(
+          `SELECT h.*, u.full_name AS changed_by_name
+           FROM provider_approval_history h
+           INNER JOIN users u ON u.id = h.changed_by
+           WHERE h.provider_id = ? ORDER BY h.created_at DESC`,
+          [partnerId]
+        ),
+        this.listBookings({ partnerId }),
+        this.listReviewsForAdmin(undefined, partnerId),
+        this.listProviderEarnings({ providerId: partnerId }),
+        this.listCashLiabilities({ providerId: partnerId }),
+        this.listCashCollections({ providerId: partnerId }),
+        this.listPayoutRequests({ providerId: partnerId }),
+        this.listProviderPayouts({ providerId: partnerId }),
+        this.pool.query<RowDataPacket[]>(
+          `SELECT l.*, u.full_name AS admin_name
+           FROM admin_activity_logs l
+           INNER JOIN users u ON u.id = l.admin_id
+           WHERE (l.entity_type = 'partner' AND l.entity_id = ?)
+           ORDER BY l.created_at DESC LIMIT 50`,
+          [partnerId]
+        ),
+      ]);
+
+    provider.partnerProfile.servicesOffered = offerRows.map((o) => ({
+      serviceId: Number(o.service_id),
+      serviceName: String(o.service_name),
+      category: String(o.category),
+      customPrice: o.custom_price !== null ? Number(o.custom_price) : null,
+      pricingType: (o.pricing_type || 'fixed') as PricingType,
+      isActive: Boolean(o.is_active),
+    }));
+    provider.partnerProfile.effectiveCommission = resolveCommissionRule(rules.filter((r) => r.isActive), {
+      providerId: partnerId,
+      cityId: provider.partnerProfile.cityId,
+      category: null,
+    });
+
+    const jobIds = jobs.map((j) => j.id);
+    let complaints: ComplaintRecord[] = [];
+    if (jobIds.length > 0) {
+      const allComplaints = await this.listComplaints(undefined, actor.role === 'city_admin' ? provider.partnerProfile.cityId : null);
+      complaints = allComplaints.filter((c) => c.bookingId !== null && jobIds.includes(c.bookingId));
+    }
+
+    const conn = await this.pool.getConnection();
+    let financialSummary: ProviderFinancialSummary;
+    try {
+      financialSummary = await this.computeProviderFinancialSummaryTx(conn, partnerId);
+    } finally {
+      conn.release();
+    }
+
+    return {
+      provider,
+      financialSummary,
+      approvalHistory: histRows.map((h): ProviderApprovalHistoryEntry => ({
+        id: Number(h.id),
+        providerId: partnerId,
+        previousStatus: h.previous_status || null,
+        newStatus: String(h.new_status),
+        changedByName: String(h.changed_by_name),
+        remarks: h.remarks || '',
+        createdAt: new Date(h.created_at).toISOString(),
+      })),
+      jobs,
+      reviews,
+      complaints,
+      earnings,
+      cashLiabilities,
+      cashCollections,
+      payoutRequests,
+      payouts,
+      activityLogs: logRows.map((l) => ({
+        id: Number(l.id),
+        adminId: Number(l.admin_id),
+        adminName: String(l.admin_name),
+        action: String(l.action),
+        entityType: String(l.entity_type),
+        entityId: l.entity_id ? Number(l.entity_id) : null,
+        details: l.details || '',
+        createdAt: new Date(l.created_at).toISOString(),
+      })),
+    };
+  }
+
+  // ---------- Phase 5: Reviews Moderation ----------
+  async listReviewsForAdmin(scopedCityId?: number | null, partnerId?: number | null): Promise<AdminReviewRecord[]> {
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (scopedCityId !== null && scopedCityId !== undefined) {
+      conds.push('b.city_id = ?');
+      params.push(scopedCityId);
+    }
+    if (partnerId) {
+      conds.push('r.partner_id = ?');
+      params.push(partnerId);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT r.*, b.booking_code, b.service_id, s.name AS service_name, b.city_id, c.name AS city_name,
+              cu.full_name AS customer_name, pu.full_name AS provider_name, mu.full_name AS moderated_by_name
+       FROM reviews r
+       INNER JOIN bookings b ON b.id = r.booking_id
+       INNER JOIN services s ON s.id = b.service_id
+       INNER JOIN users cu ON cu.id = r.customer_id
+       LEFT JOIN users pu ON pu.id = r.partner_id
+       LEFT JOIN users mu ON mu.id = r.moderated_by
+       LEFT JOIN cities c ON c.id = b.city_id
+       ${where}
+       ORDER BY r.created_at DESC`,
+      params
+    );
+    if (!rows.length) return [];
+    const rIds = rows.map((r) => Number(r.id));
+    const [histRows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT rmh.*, u.full_name AS moderator_name
+       FROM review_moderation_history rmh
+       INNER JOIN users u ON u.id = rmh.moderator_id
+       WHERE rmh.review_id IN (?) ORDER BY rmh.created_at DESC`,
+      [rIds]
+    );
+    return rows.map((r) => {
+      const id = Number(r.id);
+      return {
+        id,
+        bookingId: Number(r.booking_id),
+        bookingCode: String(r.booking_code),
+        serviceId: Number(r.service_id),
+        serviceName: String(r.service_name),
+        cityId: r.city_id ? Number(r.city_id) : null,
+        cityName: r.city_name || null,
+        customerId: Number(r.customer_id),
+        customerName: String(r.customer_name),
+        partnerId: r.partner_id ? Number(r.partner_id) : null,
+        providerName: r.provider_name || 'Provider',
+        rating: Number(r.rating),
+        comment: r.comment || '',
+        moderationStatus: (r.moderation_status || 'approved') as ReviewModerationStatus,
+        adminRemarks: r.admin_remarks || '',
+        moderatedByName: r.moderated_by_name || null,
+        moderatedAt: r.moderated_at ? new Date(r.moderated_at).toISOString() : null,
+        createdAt: new Date(r.created_at).toISOString(),
+        history: histRows
+          .filter((h) => Number(h.review_id) === id)
+          .map((h): ReviewModerationHistoryEntry => ({
+            id: Number(h.id),
+            reviewId: id,
+            previousStatus: (h.previous_status || null) as ReviewModerationStatus | null,
+            action: h.action,
+            newStatus: h.new_status as ReviewModerationStatus,
+            moderatorId: Number(h.moderator_id),
+            moderatorName: String(h.moderator_name),
+            remarks: h.remarks || '',
+            createdAt: new Date(h.created_at).toISOString(),
+          })),
+      };
+    });
+  }
+
+  async moderateReview(
+    actor: SafeUser,
+    reviewId: number,
+    action: 'approve' | 'hide' | 'reject',
+    remarks: string
+  ): Promise<AdminReviewRecord> {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<RowDataPacket[]>(
+        `SELECT r.*, b.booking_code, b.city_id
+         FROM reviews r
+         INNER JOIN bookings b ON b.id = r.booking_id
+         WHERE r.id = ? LIMIT 1 FOR UPDATE`,
+        [reviewId]
+      );
+      if (!rows.length) throw new Error('Review not found.');
+      const rev = rows[0];
+      const revCityId = rev.city_id !== null && rev.city_id !== undefined ? Number(rev.city_id) : null;
+      if (actor.role === 'city_admin' && revCityId !== actor.cityAdminProfile?.cityId) {
+        throw new Error('Forbidden: Review belongs to another city.');
+      }
+      const nextStatus: ReviewModerationStatus =
+        action === 'approve' ? 'approved' : action === 'hide' ? 'hidden' : 'rejected';
+      await conn.query(
+        'UPDATE reviews SET moderation_status = ?, admin_remarks = ?, moderated_by = ?, moderated_at = NOW() WHERE id = ?',
+        [nextStatus, remarks.trim().slice(0, 360), actor.id, reviewId]
+      );
+      await conn.query(
+        'INSERT INTO review_moderation_history (review_id, previous_status, action, new_status, moderator_id, remarks) VALUES (?, ?, ?, ?, ?, ?)',
+        [reviewId, rev.moderation_status || 'pending', action, nextStatus, actor.id, remarks.trim().slice(0, 360)]
+      );
+      await conn.query(
+        "INSERT INTO admin_activity_logs (admin_id, action, entity_type, entity_id, details) VALUES (?, 'REVIEW_MODERATED', 'review', ?, ?)",
+        [actor.id, reviewId, `Review #${reviewId} (${rev.booking_code}): ${rev.moderation_status} → ${nextStatus}`.slice(0, 360)]
+      );
+      await conn.commit();
+      const list = await this.listReviewsForAdmin(actor.role === 'city_admin' ? revCityId : undefined);
+      return list.find((r) => r.id === reviewId)!;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  // ---------- Phase 6 & 7: Finance, Cash Collections, Payout Requests & Area Manager Commissions ----------
+  private async computeProviderFinancialSummaryTx(conn: PoolConnection, providerId: number): Promise<ProviderFinancialSummary> {
+    const [[provRow]] = await conn.query<RowDataPacket[]>(
+      `SELECT u.full_name, pp.city_id, c.name AS city_name
+       FROM users u
+       LEFT JOIN partner_profiles pp ON pp.user_id = u.id
+       LEFT JOIN cities c ON c.id = pp.city_id
+       WHERE u.id = ? LIMIT 1`,
+      [providerId]
+    );
+    const [earnRows] = await conn.query<RowDataPacket[]>(
+      'SELECT * FROM provider_earnings WHERE provider_id = ?',
+      [providerId]
+    );
+    const [[payoutAgg]] = await conn.query<RowDataPacket[]>(
+      'SELECT COALESCE(SUM(amount),0) AS s FROM provider_payouts WHERE provider_id = ?',
+      [providerId]
+    );
+    const [[reqAgg]] = await conn.query<RowDataPacket[]>(
+      "SELECT COALESCE(SUM(requested_amount),0) AS s FROM provider_payout_requests WHERE provider_id = ? AND status IN ('Pending','Approved','Processing')",
+      [providerId]
+    );
+    const [[liabAgg]] = await conn.query<RowDataPacket[]>(
+      "SELECT COALESCE(SUM(platform_commission_due - amount_collected),0) AS s FROM provider_cash_liabilities WHERE provider_id = ? AND status IN ('outstanding','partially_collected')",
+      [providerId]
+    );
+    const [[collAgg]] = await conn.query<RowDataPacket[]>(
+      "SELECT COALESCE(SUM(amount),0) AS s FROM provider_cash_collections WHERE provider_id = ? AND status = 'confirmed'",
+      [providerId]
+    );
+
+    const grossBookingValue = roundCurrency(earnRows.reduce((s, e) => s + Number(e.gross_amount), 0));
+    const totalPlatformCommission = roundCurrency(earnRows.reduce((s, e) => s + Number(e.platform_commission), 0));
+    const totalProviderShare = roundCurrency(earnRows.reduce((s, e) => s + Number(e.provider_earning), 0));
+
+    const upiRows = earnRows.filter((e) => e.customer_payment_mode === 'upi_platform');
+    const upiPlatformShare = roundCurrency(upiRows.reduce((s, e) => s + Number(e.provider_earning), 0));
+    const cashCollectedDirectShare = roundCurrency(
+      earnRows.filter((e) => e.customer_payment_mode === 'cash_provider').reduce((s, e) => s + Number(e.provider_earning), 0)
+    );
+    const pendingCustomerSettlementShare = roundCurrency(
+      earnRows.filter((e) => !e.customer_payment_mode || e.customer_payment_mode === 'unsettled').reduce((s, e) => s + Number(e.provider_earning), 0)
+    );
+    const upiRemainingUnpaid = roundCurrency(
+      upiRows.reduce((sum, e) => {
+        const earn = Number(e.provider_earning);
+        const settled = Number(e.settled_amount ?? (e.payment_status === 'Paid' ? earn : 0));
+        return sum + Math.max(0, earn - settled);
+      }, 0)
+    );
+
+    const paidOutTotal = roundCurrency(Number(payoutAgg?.s || 0));
+    const lockedInRequests = roundCurrency(Number(reqAgg?.s || 0));
+    const outstandingCashLiability = roundCurrency(Number(liabAgg?.s || 0));
+    const cashCollectedFromProvider = roundCurrency(Number(collAgg?.s || 0));
+    const availableBalance = Math.max(0, roundCurrency(upiRemainingUnpaid - outstandingCashLiability - lockedInRequests));
+
+    return {
+      providerId,
+      providerName: String(provRow?.full_name || 'Provider'),
+      cityId: provRow?.city_id ? Number(provRow.city_id) : null,
+      cityName: provRow?.city_name || null,
+      completedBookingsCount: earnRows.length,
+      grossBookingValue,
+      totalPlatformCommission,
+      totalProviderShare,
+      upiPlatformShare,
+      cashCollectedDirectShare,
+      pendingCustomerSettlementShare,
+      paidOutTotal,
+      lockedInRequests,
+      outstandingCashLiability,
+      cashCollectedFromProvider,
+      availableBalance,
+    };
+  }
+
+  private async accrueManagerCommissionIfEligibleTx(conn: PoolConnection, earningId: number): Promise<void> {
+    const [eRows] = await conn.query<RowDataPacket[]>(
+      `SELECT e.*, b.status AS booking_status, b.updated_at AS booking_updated_at
+       FROM provider_earnings e
+       INNER JOIN bookings b ON b.id = e.booking_id
+       WHERE e.id = ? LIMIT 1 FOR UPDATE`,
+      [earningId]
+    );
+    if (!eRows.length) return;
+    const e = eRows[0];
+    if (!e.city_id || e.booking_status !== 'Completed' || e.platform_fee_status !== 'collected') return;
+    const base = Number(e.platform_commission);
+    if (base <= 0) return;
+
+    const [existing] = await conn.query<RowDataPacket[]>(
+      'SELECT id FROM manager_commission_ledger WHERE booking_id = ? LIMIT 1',
+      [e.booking_id]
+    );
+    if (existing.length > 0) return;
+
+    const [caRows] = await conn.query<RowDataPacket[]>(
+      `SELECT ca.id, ca.user_id, ca.commission_rate, cmcr.commission_percent AS city_default_rate
+       FROM city_admins ca
+       LEFT JOIN city_manager_commission_rates cmcr ON cmcr.city_id = ca.city_id
+       WHERE ca.city_id = ? AND ca.is_active = 1
+       ORDER BY ca.id ASC LIMIT 1`,
+      [e.city_id]
+    );
+    if (!caRows.length) return;
+    const ca = caRows[0];
+    const rate = ca.commission_rate !== null && ca.commission_rate !== undefined
+      ? Number(ca.commission_rate)
+      : (ca.city_default_rate !== null && ca.city_default_rate !== undefined ? Number(ca.city_default_rate) : 0);
+    if (rate <= 0) return;
+
+    const mgrComm = roundCurrency((base * rate) / 100);
+    if (mgrComm <= 0) return;
+    const settledDate = e.platform_fee_settled_at || e.booking_updated_at || new Date();
+    const ledgerMonth = new Date(settledDate).toISOString().slice(0, 7);
+
+    await conn.query(
+      `INSERT IGNORE INTO manager_commission_ledger
+       (city_admin_id, manager_user_id, city_id, booking_id, earning_id, ledger_month, platform_commission_base, manager_percent, manager_commission, settled_amount, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, 'payable')`,
+      [Number(ca.id), Number(ca.user_id), Number(e.city_id), Number(e.booking_id), earningId, ledgerMonth, base, rate, mgrComm]
+    );
+  }
+
+  private async listCashLiabilities(filter?: { providerId?: number; cityId?: number | null }): Promise<ProviderCashLiabilityRecord[]> {
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.providerId) {
+      conds.push('l.provider_id = ?');
+      params.push(filter.providerId);
+    }
+    if (filter?.cityId !== null && filter?.cityId !== undefined) {
+      conds.push('l.city_id = ?');
+      params.push(filter.cityId);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT l.*, b.booking_code, s.name AS service_name, u.full_name AS provider_name, c.name AS city_name
+       FROM provider_cash_liabilities l
+       INNER JOIN bookings b ON b.id = l.booking_id
+       INNER JOIN services s ON s.id = b.service_id
+       INNER JOIN users u ON u.id = l.provider_id
+       LEFT JOIN cities c ON c.id = l.city_id
+       ${where}
+       ORDER BY l.created_at DESC`,
+      params
+    );
+    return rows.map((r) => {
+      const due = Number(r.platform_commission_due);
+      const col = Number(r.amount_collected);
+      return {
+        id: Number(r.id),
+        bookingId: Number(r.booking_id),
+        bookingCode: String(r.booking_code),
+        serviceName: String(r.service_name),
+        earningId: Number(r.earning_id),
+        providerId: Number(r.provider_id),
+        providerName: String(r.provider_name),
+        cityId: r.city_id ? Number(r.city_id) : null,
+        cityName: r.city_name || null,
+        grossCashReceived: Number(r.gross_cash_received),
+        platformCommissionDue: due,
+        amountCollected: col,
+        remainingDue: roundCurrency(Math.max(0, due - col)),
+        status: r.status,
+        lastCollectionId: r.last_collection_id ? Number(r.last_collection_id) : null,
+        createdAt: new Date(r.created_at).toISOString(),
+      };
+    });
+  }
+
+  private async listCashCollections(filter?: { providerId?: number; cityId?: number | null }): Promise<ProviderCashCollectionRecord[]> {
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.providerId) {
+      conds.push('cc.provider_id = ?');
+      params.push(filter.providerId);
+    }
+    if (filter?.cityId !== null && filter?.cityId !== undefined) {
+      conds.push('cc.city_id = ?');
+      params.push(filter.cityId);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT cc.*, pu.full_name AS provider_name, cu.full_name AS collected_by_name, c.name AS city_name
+       FROM provider_cash_collections cc
+       INNER JOIN users pu ON pu.id = cc.provider_id
+       INNER JOIN users cu ON cu.id = cc.collected_by
+       LEFT JOIN cities c ON c.id = cc.city_id
+       ${where}
+       ORDER BY cc.collected_at DESC`,
+      params
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      providerId: Number(r.provider_id),
+      providerName: String(r.provider_name),
+      cityId: r.city_id ? Number(r.city_id) : null,
+      cityName: r.city_name || null,
+      collectedById: Number(r.collected_by),
+      collectedByName: String(r.collected_by_name),
+      amount: Number(r.amount),
+      paymentMethod: r.payment_method,
+      receiptNumber: String(r.receipt_number),
+      receiptUrl: String(r.receipt_url),
+      status: r.status,
+      notes: r.notes || '',
+      collectedAt: new Date(r.collected_at).toISOString(),
+    }));
+  }
+
+  private async listPayoutRequests(filter?: { providerId?: number; cityId?: number | null }): Promise<ProviderPayoutRequestRecord[]> {
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.providerId) {
+      conds.push('ppr.provider_id = ?');
+      params.push(filter.providerId);
+    }
+    if (filter?.cityId !== null && filter?.cityId !== undefined) {
+      conds.push('ppr.city_id = ?');
+      params.push(filter.cityId);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT ppr.*, pu.full_name AS provider_name, pu.phone AS provider_phone, c.name AS city_name,
+              ru.full_name AS reviewed_by_name, payu.full_name AS paid_by_name
+       FROM provider_payout_requests ppr
+       INNER JOIN users pu ON pu.id = ppr.provider_id
+       LEFT JOIN cities c ON c.id = ppr.city_id
+       LEFT JOIN users ru ON ru.id = ppr.reviewed_by
+       LEFT JOIN users payu ON payu.id = ppr.paid_by
+       ${where}
+       ORDER BY ppr.created_at DESC`,
+      params
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      providerId: Number(r.provider_id),
+      providerName: String(r.provider_name),
+      providerPhone: r.provider_phone || undefined,
+      cityId: r.city_id ? Number(r.city_id) : null,
+      cityName: r.city_name || null,
+      requestedAmount: Number(r.requested_amount),
+      availableSnapshot: Number(r.available_snapshot),
+      paymentMethod: r.payment_method,
+      payoutDestination: String(r.payout_destination || ''),
+      status: r.status as PayoutRequestStatus,
+      providerNotes: r.provider_notes || '',
+      adminRemarks: r.admin_remarks || '',
+      paymentReference: r.payment_reference || '',
+      receiptUrl: r.receipt_url || null,
+      reviewedByName: r.reviewed_by_name || null,
+      reviewedAt: r.reviewed_at ? new Date(r.reviewed_at).toISOString() : null,
+      paidByName: r.paid_by_name || null,
+      paidAt: r.paid_at ? new Date(r.paid_at).toISOString() : null,
+      payoutId: r.payout_id ? Number(r.payout_id) : null,
+      createdAt: new Date(r.created_at).toISOString(),
+      updatedAt: new Date(r.updated_at).toISOString(),
+    }));
+  }
+
+  async recordCashCollection(
+    actor: SafeUser,
+    input: {
+      providerId: number;
+      amount: number;
+      paymentMethod: 'cash' | 'upi' | 'bank_transfer';
+      receiptNumber: string;
+      receiptUrl: string;
+      notes: string;
+      liabilityIds?: number[];
+    }
+  ): Promise<ProviderCashCollectionRecord> {
+    const cleanAmount = roundCurrency(input.amount);
+    if (cleanAmount <= 0) throw new Error('Collection amount must be greater than zero.');
+    if (input.receiptNumber.trim().length < 3) throw new Error('Receipt / reference number is required.');
+    if (!input.receiptUrl.trim()) throw new Error('Uploaded payment receipt proof is required.');
+
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [pRows] = await conn.query<RowDataPacket[]>(
+        "SELECT u.id, u.full_name, pp.city_id FROM users u INNER JOIN partner_profiles pp ON pp.user_id = u.id WHERE u.id = ? AND u.role = 'partner' LIMIT 1",
+        [input.providerId]
+      );
+      if (!pRows.length) throw new Error('Provider not found.');
+      const providerCityId = pRows[0].city_id ? Number(pRows[0].city_id) : null;
+      if (actor.role === 'city_admin' && providerCityId !== actor.cityAdminProfile?.cityId) {
+        throw new Error('Forbidden: Provider belongs to another city.');
+      }
+
+      const [liabs] = await conn.query<RowDataPacket[]>(
+        "SELECT * FROM provider_cash_liabilities WHERE provider_id = ? AND status IN ('outstanding','partially_collected') ORDER BY id ASC FOR UPDATE",
+        [input.providerId]
+      );
+      const selected = input.liabilityIds?.length ? liabs.filter((l) => input.liabilityIds!.includes(Number(l.id))) : liabs;
+      const totalDue = roundCurrency(selected.reduce((s, l) => s + Math.max(0, Number(l.platform_commission_due) - Number(l.amount_collected)), 0));
+      if (totalDue <= 0) throw new Error('No outstanding cash commission liabilities found for this provider.');
+      if (cleanAmount > totalDue + 0.01) {
+        throw new Error(`Collected amount ₹${cleanAmount} exceeds outstanding platform commission liability ₹${totalDue}.`);
+      }
+
+      const [colRes] = await conn.query<ResultSetHeader>(
+        `INSERT INTO provider_cash_collections (provider_id, city_id, collected_by, amount, payment_method, receipt_number, receipt_url, status, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmed', ?)`,
+        [input.providerId, providerCityId, actor.id, cleanAmount, input.paymentMethod, input.receiptNumber.trim(), input.receiptUrl.trim(), input.notes.trim()]
+      );
+
+      let rem = cleanAmount;
+      for (const l of selected) {
+        if (rem <= 0.009) break;
+        const due = Number(l.platform_commission_due);
+        const already = Number(l.amount_collected);
+        const remaining = roundCurrency(Math.max(0, due - already));
+        const alloc = roundCurrency(Math.min(remaining, rem));
+        const nextCollected = roundCurrency(already + alloc);
+        const nextStatus = due - nextCollected <= 0.01 ? 'settled' : 'partially_collected';
+        await conn.query(
+          'UPDATE provider_cash_liabilities SET amount_collected = ?, status = ?, last_collection_id = ? WHERE id = ?',
+          [nextCollected, nextStatus, colRes.insertId, l.id]
+        );
+        if (nextStatus === 'settled') {
+          await conn.query(
+            "UPDATE provider_earnings SET platform_fee_status = 'collected', platform_fee_settled_at = NOW(), cash_collection_id = ?, commission_status = 'Settled' WHERE id = ?",
+            [colRes.insertId, l.earning_id]
+          );
+          await this.accrueManagerCommissionIfEligibleTx(conn, Number(l.earning_id));
+        }
+        rem = roundCurrency(rem - alloc);
+      }
+
+      await conn.query(
+        'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
+        [
+          input.providerId,
+          providerCityId,
+          'Cash Commission Collection Recorded',
+          `₹${cleanAmount} platform commission collected (${input.paymentMethod.toUpperCase()}, Receipt: ${input.receiptNumber.trim()}).`.slice(0, 360),
+        ]
+      );
+      await conn.query(
+        "INSERT INTO admin_activity_logs (admin_id, action, entity_type, entity_id, details) VALUES (?, 'PROVIDER_CASH_COLLECTED', 'provider_cash_collection', ?, ?)",
+        [actor.id, colRes.insertId, `${pRows[0].full_name}: ₹${cleanAmount} (${input.receiptNumber.trim()})`.slice(0, 360)]
+      );
+      await conn.commit();
+      const all = await this.listCashCollections({ providerId: input.providerId });
+      return all.find((c) => c.id === colRes.insertId)!;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async setCityManagerCommissionRate(superAdmin: SafeUser, cityId: number, commissionPercent: number): Promise<CityManagerRateConfig> {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can configure Area Manager commission rates.');
+    const pct = roundCurrency(commissionPercent);
+    if (pct < 0 || pct > 50) throw new Error('Manager commission rate must be between 0% and 50%.');
+    const [cities] = await this.pool.query<RowDataPacket[]>('SELECT id, name FROM cities WHERE id = ? LIMIT 1', [cityId]);
+    if (!cities.length) throw new Error('City not found.');
+    await this.pool.query(
+      `INSERT INTO city_manager_commission_rates (city_id, commission_percent, updated_by)
+       VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE commission_percent = VALUES(commission_percent), updated_by = VALUES(updated_by)`,
+      [cityId, pct, superAdmin.id]
+    );
+    await this.addLog(superAdmin.id, superAdmin.fullName, 'CITY_MANAGER_RATE_UPDATED', 'city', cityId, `${cities[0].name} manager default rate: ${pct}%`);
+    return { cityId, cityName: String(cities[0].name), commissionPercent: pct, updatedAt: new Date().toISOString() };
+  }
+
+  async setManagerCommissionRate(superAdmin: SafeUser, cityAdminId: number, commissionPercent: number | null): Promise<CityAdminRecord> {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can configure Area Manager commission rates.');
+    if (commissionPercent !== null && (commissionPercent < 0 || commissionPercent > 50)) {
+      throw new Error('Manager commission rate must be between 0% and 50%.');
+    }
+    const updated = await this.updateCityAdmin(superAdmin, cityAdminId, { commissionRate: commissionPercent });
+    await this.addLog(
+      superAdmin.id,
+      superAdmin.fullName,
+      'MANAGER_RATE_UPDATED',
+      'city_admin',
+      cityAdminId,
+      `${updated.fullName} individual rate: ${commissionPercent === null ? 'City Default' : `${commissionPercent}%`}`
+    );
+    return updated;
+  }
+
+  async recordManagerCommissionSettlement(
+    superAdmin: SafeUser,
+    input: { cityAdminId: number; amount: number; paymentMethod: PayoutMethod; paymentReference: string; receiptUrl: string; notes: string }
+  ): Promise<ManagerCommissionSettlementRecord> {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can settle Area Manager commissions.');
+    const amount = roundCurrency(input.amount);
+    if (amount <= 0) throw new Error('Settlement amount must be greater than zero.');
+    if (input.paymentReference.trim().length < 4) throw new Error('Valid payment reference is required.');
+    if (!input.receiptUrl.trim()) throw new Error('Payment receipt upload is required to confirm manager settlement.');
+
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [caRows] = await conn.query<RowDataPacket[]>(
+        `SELECT ca.*, u.full_name, c.name AS city_name
+         FROM city_admins ca
+         INNER JOIN users u ON u.id = ca.user_id
+         INNER JOIN cities c ON c.id = ca.city_id
+         WHERE ca.id = ? LIMIT 1 FOR UPDATE`,
+        [input.cityAdminId]
+      );
+      if (!caRows.length) throw new Error('Area Manager not found.');
+      const ca = caRows[0];
+
+      const [openRows] = await conn.query<RowDataPacket[]>(
+        "SELECT * FROM manager_commission_ledger WHERE city_admin_id = ? AND status IN ('payable','partially_settled') ORDER BY id ASC FOR UPDATE",
+        [input.cityAdminId]
+      );
+      const totalPayable = roundCurrency(
+        openRows.reduce((s, r) => s + Math.max(0, Number(r.manager_commission) - Number(r.settled_amount)), 0)
+      );
+      if (totalPayable <= 0) throw new Error('No unsettled manager commission balance found.');
+      if (amount > totalPayable + 0.01) {
+        throw new Error(`Settlement amount ₹${amount} exceeds payable balance ₹${totalPayable}.`);
+      }
+
+      const [settleRes] = await conn.query<ResultSetHeader>(
+        `INSERT INTO manager_commission_settlements (city_admin_id, manager_user_id, city_id, amount, payment_method, payment_reference, receipt_url, confirmed_by, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [ca.id, ca.user_id, ca.city_id, amount, input.paymentMethod, input.paymentReference.trim(), input.receiptUrl.trim(), superAdmin.id, input.notes.trim()]
+      );
+
+      let rem = amount;
+      for (const row of openRows) {
+        if (rem <= 0.009) break;
+        const comm = Number(row.manager_commission);
+        const already = Number(row.settled_amount);
+        const alloc = roundCurrency(Math.min(Math.max(0, comm - already), rem));
+        const nextSettled = roundCurrency(already + alloc);
+        const nextStatus = comm - nextSettled <= 0.01 ? 'settled' : 'partially_settled';
+        await conn.query(
+          'UPDATE manager_commission_ledger SET settled_amount = ?, status = ?, settlement_id = ? WHERE id = ?',
+          [nextSettled, nextStatus, settleRes.insertId, row.id]
+        );
+        rem = roundCurrency(rem - alloc);
+      }
+
+      await conn.query(
+        'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
+        [
+          Number(ca.user_id),
+          Number(ca.city_id),
+          'Manager Commission Settled',
+          `₹${amount} Area Manager commission paid via ${input.paymentMethod.toUpperCase()} (Ref: ${input.paymentReference.trim()}).`.slice(0, 360),
+        ]
+      );
+      await conn.query(
+        "INSERT INTO admin_activity_logs (admin_id, action, entity_type, entity_id, details) VALUES (?, 'MANAGER_COMMISSION_SETTLED', 'manager_commission_settlement', ?, ?)",
+        [superAdmin.id, settleRes.insertId, `${ca.full_name}: ₹${amount} (${input.paymentReference.trim()})`.slice(0, 360)]
+      );
+      await conn.commit();
+      return {
+        id: settleRes.insertId,
+        cityAdminId: Number(ca.id),
+        managerUserId: Number(ca.user_id),
+        managerName: String(ca.full_name),
+        cityId: Number(ca.city_id),
+        cityName: String(ca.city_name),
+        amount,
+        paymentMethod: input.paymentMethod,
+        paymentReference: input.paymentReference.trim(),
+        receiptUrl: input.receiptUrl.trim(),
+        confirmedById: superAdmin.id,
+        confirmedByName: superAdmin.fullName,
+        notes: input.notes.trim(),
+        settledAt: new Date().toISOString(),
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async submitPayoutRequest(
+    partner: SafeUser,
+    input: { requestedAmount: number; paymentMethod: 'upi' | 'bank_transfer'; payoutDestination: string; providerNotes: string }
+  ): Promise<ProviderPayoutRequestRecord> {
+    if (partner.role !== 'partner' || partner.partnerProfile?.approvalStatus !== 'approved') {
+      throw new Error('Only approved providers can submit withdrawal requests.');
+    }
+    const requestedAmount = roundCurrency(input.requestedAmount);
+    if (requestedAmount <= 0) throw new Error('Requested payout amount must be greater than zero.');
+
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [partner.id]);
+      const summary = await this.computeProviderFinancialSummaryTx(conn, partner.id);
+      if (requestedAmount > summary.availableBalance + 0.01) {
+        throw new Error(`Requested amount ₹${requestedAmount} exceeds your available withdrawable balance of ₹${summary.availableBalance}.`);
+      }
+      const [res] = await conn.query<ResultSetHeader>(
+        `INSERT INTO provider_payout_requests (provider_id, city_id, requested_amount, available_snapshot, payment_method, payout_destination, status, provider_notes)
+         VALUES (?, ?, ?, ?, ?, ?, 'Pending', ?)`,
+        [partner.id, summary.cityId, requestedAmount, summary.availableBalance, input.paymentMethod, input.payoutDestination.trim(), input.providerNotes.trim()]
+      );
+      await conn.query(
+        "INSERT INTO admin_activity_logs (admin_id, action, entity_type, entity_id, details) VALUES (?, 'PAYOUT_REQUEST_SUBMITTED', 'provider_payout_request', ?, ?)",
+        [partner.id, res.insertId, `₹${requestedAmount} via ${input.paymentMethod.toUpperCase()}`.slice(0, 360)]
+      );
+      await conn.commit();
+      const list = await this.listPayoutRequests({ providerId: partner.id });
+      return list.find((r) => r.id === res.insertId)!;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async processPayoutRequest(
+    superAdmin: SafeUser,
+    requestId: number,
+    action: 'approve' | 'processing' | 'mark_paid' | 'reject' | 'fail',
+    input: { adminRemarks?: string; paymentReference?: string; receiptUrl?: string }
+  ): Promise<ProviderPayoutRequestRecord> {
+    if (superAdmin.role !== 'admin') {
+      throw new Error('Forbidden: Only Super Admin can approve, process, or mark provider payout requests as paid.');
+    }
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<RowDataPacket[]>('SELECT * FROM provider_payout_requests WHERE id = ? LIMIT 1 FOR UPDATE', [requestId]);
+      if (!rows.length) throw new Error('Payout request not found.');
+      const req = rows[0];
+      const currentStatus = req.status as PayoutRequestStatus;
+      const reqAmount = Number(req.requested_amount);
+      const remarks = (input.adminRemarks || '').trim().slice(0, 360);
+
+      if (action === 'approve') {
+        if (currentStatus !== 'Pending') throw new Error(`Cannot approve a request in ${currentStatus} state.`);
+        await conn.query(
+          "UPDATE provider_payout_requests SET status = 'Approved', reviewed_by = ?, reviewed_at = NOW(), admin_remarks = COALESCE(NULLIF(?, ''), admin_remarks) WHERE id = ?",
+          [superAdmin.id, remarks, requestId]
+        );
+      } else if (action === 'processing') {
+        if (currentStatus !== 'Pending' && currentStatus !== 'Approved') throw new Error(`Cannot mark processing from ${currentStatus} state.`);
+        await conn.query(
+          "UPDATE provider_payout_requests SET status = 'Processing', reviewed_by = COALESCE(reviewed_by, ?), reviewed_at = COALESCE(reviewed_at, NOW()), admin_remarks = COALESCE(NULLIF(?, ''), admin_remarks) WHERE id = ?",
+          [superAdmin.id, remarks, requestId]
+        );
+      } else if (action === 'reject') {
+        if (currentStatus !== 'Pending' && currentStatus !== 'Approved') throw new Error(`Cannot reject a request in ${currentStatus} state.`);
+        await conn.query(
+          "UPDATE provider_payout_requests SET status = 'Rejected', reviewed_by = ?, reviewed_at = NOW(), admin_remarks = ? WHERE id = ?",
+          [superAdmin.id, remarks, requestId]
+        );
+        await conn.query(
+          'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
+          [req.provider_id, req.city_id ?? null, 'Payout Request Rejected', `Your ₹${reqAmount} withdrawal request was rejected.${remarks ? ` Remarks: ${remarks}` : ''}`.slice(0, 360)]
+        );
+      } else if (action === 'fail') {
+        if (currentStatus !== 'Approved' && currentStatus !== 'Processing') throw new Error(`Cannot mark failed from ${currentStatus} state.`);
+        await conn.query("UPDATE provider_payout_requests SET status = 'Failed', admin_remarks = ? WHERE id = ?", [remarks, requestId]);
+        await conn.query(
+          'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
+          [req.provider_id, req.city_id ?? null, 'Payout Transfer Failed', `Your ₹${reqAmount} payout failed and funds were unlocked.${remarks ? ` Details: ${remarks}` : ''}`.slice(0, 360)]
+        );
+      } else if (action === 'mark_paid') {
+        if (currentStatus !== 'Pending' && currentStatus !== 'Approved' && currentStatus !== 'Processing') {
+          throw new Error(`Cannot mark paid from ${currentStatus} state.`);
+        }
+        const cleanRef = (input.paymentReference || '').trim();
+        const cleanReceipt = (input.receiptUrl || '').trim();
+        if (cleanRef.length < 4) throw new Error('A valid payment transaction reference is required to mark a payout Paid.');
+        if (!cleanReceipt) throw new Error('Uploaded payment proof / receipt is required to mark a payout Paid.');
+
+        const currentSummary = await this.computeProviderFinancialSummaryTx(conn, Number(req.provider_id));
+        const maxAllowed = roundCurrency(currentSummary.availableBalance + reqAmount);
+        if (reqAmount > maxAllowed + 0.01) {
+          throw new Error(`Cannot mark paid: ₹${reqAmount} exceeds eligible withdrawable balance ₹${maxAllowed}.`);
+        }
+
+        const [payRes] = await conn.query<ResultSetHeader>(
+          'INSERT INTO provider_payouts (provider_id, city_id, amount, payment_method, payment_reference, receipt_url, confirmed_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [req.provider_id, req.city_id ?? null, reqAmount, req.payment_method, cleanRef, cleanReceipt, superAdmin.id, (remarks || req.provider_notes || 'Payout request settled').slice(0, 255)]
+        );
+
+        const [eligibleEarnings] = await conn.query<RowDataPacket[]>(
+          "SELECT * FROM provider_earnings WHERE provider_id = ? AND customer_payment_mode = 'upi_platform' ORDER BY id ASC FOR UPDATE",
+          [req.provider_id]
+        );
+        let rem = reqAmount;
+        for (const earn of eligibleEarnings) {
+          if (rem <= 0.009) break;
+          const totalEarn = Number(earn.provider_earning);
+          const alreadySettled = Number(earn.settled_amount ?? (earn.payment_status === 'Paid' ? totalEarn : 0));
+          const unpaid = roundCurrency(Math.max(0, totalEarn - alreadySettled));
+          if (unpaid <= 0.009) continue;
+          const alloc = roundCurrency(Math.min(unpaid, rem));
+          const nextSettled = roundCurrency(alreadySettled + alloc);
+          const fullyPaid = nextSettled >= totalEarn - 0.01;
+          await conn.query(
+            "UPDATE provider_earnings SET settled_amount = ?, payout_id = ?, payment_status = IF(?, 'Paid', payment_status), commission_status = IF(?, 'Settled', commission_status) WHERE id = ?",
+            [nextSettled, payRes.insertId, fullyPaid ? 1 : 0, fullyPaid ? 1 : 0, earn.id]
+          );
+          rem = roundCurrency(rem - alloc);
+        }
+
+        await conn.query(
+          `UPDATE provider_payout_requests
+           SET status = 'Paid', payment_reference = ?, receipt_url = ?, admin_remarks = COALESCE(NULLIF(?, ''), admin_remarks),
+               reviewed_by = COALESCE(reviewed_by, ?), reviewed_at = COALESCE(reviewed_at, NOW()),
+               paid_by = ?, paid_at = NOW(), payout_id = ?
+           WHERE id = ?`,
+          [cleanRef, cleanReceipt, remarks, superAdmin.id, superAdmin.id, payRes.insertId, requestId]
+        );
+        await conn.query(
+          'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
+          [req.provider_id, req.city_id ?? null, 'Withdrawal Paid', `₹${reqAmount} payout transferred via ${String(req.payment_method).toUpperCase()} (Ref: ${cleanRef}).`.slice(0, 360)]
+        );
+      }
+
+      await conn.query(
+        'INSERT INTO admin_activity_logs (admin_id, action, entity_type, entity_id, details) VALUES (?, ?, ?, ?, ?)',
+        [superAdmin.id, `PAYOUT_REQUEST_${action.toUpperCase()}`, 'provider_payout_request', requestId, `Provider #${req.provider_id}: ₹${reqAmount}`.slice(0, 360)]
+      );
+      await conn.commit();
+      const list = await this.listPayoutRequests();
+      return list.find((r) => r.id === requestId)!;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async getPartnerFinanceSummary(partnerId: number) {
+    const conn = await this.pool.getConnection();
+    let summary: ProviderFinancialSummary;
+    try {
+      summary = await this.computeProviderFinancialSummaryTx(conn, partnerId);
+    } finally {
+      conn.release();
+    }
+    const [earnings, cashLiabilities, cashCollections, payoutRequests, payouts] = await Promise.all([
+      this.listProviderEarnings({ providerId: partnerId }),
+      this.listCashLiabilities({ providerId: partnerId }),
+      this.listCashCollections({ providerId: partnerId }),
+      this.listPayoutRequests({ providerId: partnerId }),
+      this.listProviderPayouts({ providerId: partnerId }),
+    ]);
+    return { summary, earnings, cashLiabilities, cashCollections, payoutRequests, payouts };
+  }
+
+  private async listManagerLedger(scopedCityAdminId?: number | null): Promise<ManagerCommissionLedgerRecord[]> {
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (scopedCityAdminId) {
+      conds.push('m.city_admin_id = ?');
+      params.push(scopedCityAdminId);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT m.*, u.full_name AS manager_name, c.name AS city_name, b.booking_code, s.name AS service_name
+       FROM manager_commission_ledger m
+       INNER JOIN users u ON u.id = m.manager_user_id
+       INNER JOIN cities c ON c.id = m.city_id
+       INNER JOIN bookings b ON b.id = m.booking_id
+       INNER JOIN services s ON s.id = b.service_id
+       ${where}
+       ORDER BY m.created_at DESC`,
+      params
+    );
+    return rows.map((r) => {
+      const comm = Number(r.manager_commission);
+      const settled = Number(r.settled_amount);
+      return {
+        id: Number(r.id),
+        cityAdminId: Number(r.city_admin_id),
+        managerUserId: Number(r.manager_user_id),
+        managerName: String(r.manager_name),
+        cityId: Number(r.city_id),
+        cityName: String(r.city_name),
+        bookingId: Number(r.booking_id),
+        bookingCode: String(r.booking_code),
+        serviceName: String(r.service_name),
+        earningId: Number(r.earning_id),
+        ledgerMonth: String(r.ledger_month),
+        platformCommissionBase: Number(r.platform_commission_base),
+        managerPercent: Number(r.manager_percent),
+        managerCommission: comm,
+        settledAmount: settled,
+        remainingPayable: roundCurrency(Math.max(0, comm - settled)),
+        status: r.status,
+        settlementId: r.settlement_id ? Number(r.settlement_id) : null,
+        createdAt: new Date(r.created_at).toISOString(),
+      };
+    });
+  }
+
+  private async listManagerSettlements(scopedCityAdminId?: number | null): Promise<ManagerCommissionSettlementRecord[]> {
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (scopedCityAdminId) {
+      conds.push('ms.city_admin_id = ?');
+      params.push(scopedCityAdminId);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT ms.*, mu.full_name AS manager_name, cu.full_name AS confirmed_by_name, c.name AS city_name
+       FROM manager_commission_settlements ms
+       INNER JOIN users mu ON mu.id = ms.manager_user_id
+       INNER JOIN users cu ON cu.id = ms.confirmed_by
+       INNER JOIN cities c ON c.id = ms.city_id
+       ${where}
+       ORDER BY ms.settled_at DESC`,
+      params
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      cityAdminId: Number(r.city_admin_id),
+      managerUserId: Number(r.manager_user_id),
+      managerName: String(r.manager_name),
+      cityId: Number(r.city_id),
+      cityName: String(r.city_name),
+      amount: Number(r.amount),
+      paymentMethod: r.payment_method as PayoutMethod,
+      paymentReference: String(r.payment_reference),
+      receiptUrl: String(r.receipt_url),
+      confirmedById: Number(r.confirmed_by),
+      confirmedByName: String(r.confirmed_by_name),
+      notes: r.notes || '',
+      settledAt: new Date(r.settled_at).toISOString(),
+    }));
+  }
+
+  private buildManagerSummaries(
+    cityAdmins: CityAdminRecord[],
+    cityRatesMap: Map<number, number>,
+    ledger: ManagerCommissionLedgerRecord[]
+  ): ManagerFinancialSummary[] {
+    return cityAdmins.map((ca) => {
+      const rows = ledger.filter((m) => m.cityAdminId === ca.id);
+      const totalEarned = roundCurrency(rows.reduce((s, r) => s + r.managerCommission, 0));
+      const totalSettled = roundCurrency(rows.reduce((s, r) => s + r.settledAmount, 0));
+      const remainingPayable = roundCurrency(rows.reduce((s, r) => s + r.remainingPayable, 0));
+      const monthMap = new Map<string, { month: string; bookingsCount: number; platformCommissionBase: number; earned: number; settled: number; remaining: number }>();
+      for (const r of rows) {
+        const cur = monthMap.get(r.ledgerMonth) || { month: r.ledgerMonth, bookingsCount: 0, platformCommissionBase: 0, earned: 0, settled: 0, remaining: 0 };
+        cur.bookingsCount += 1;
+        cur.platformCommissionBase = roundCurrency(cur.platformCommissionBase + r.platformCommissionBase);
+        cur.earned = roundCurrency(cur.earned + r.managerCommission);
+        cur.settled = roundCurrency(cur.settled + r.settledAmount);
+        cur.remaining = roundCurrency(cur.remaining + r.remainingPayable);
+        monthMap.set(r.ledgerMonth, cur);
+      }
+      return {
+        cityAdminId: ca.id,
+        managerUserId: ca.userId,
+        managerName: ca.fullName,
+        email: ca.email,
+        phone: ca.phone,
+        cityId: ca.cityId,
+        cityName: ca.cityName,
+        configuredRate: ca.commissionRate,
+        cityDefaultRate: cityRatesMap.get(ca.cityId) ?? 0,
+        effectiveRate: ca.effectiveCommissionRate ?? 0,
+        isActive: ca.isActive,
+        totalEarned,
+        totalSettled,
+        remainingPayable,
+        monthlyBreakdown: Array.from(monthMap.values()).sort((a, b) => b.month.localeCompare(a.month)),
+      };
+    });
+  }
+
+  async getManagerFinanceSelf(cityAdminUser: SafeUser) {
+    const allAdmins = await this.listCityAdmins();
+    const self = allAdmins.find((c) => c.userId === cityAdminUser.id);
+    if (!self) return { summary: null, ledger: [], settlements: [] };
+    const [ledger, settlements, [rateRows]] = await Promise.all([
+      this.listManagerLedger(self.id),
+      this.listManagerSettlements(self.id),
+      this.pool.query<RowDataPacket[]>('SELECT city_id, commission_percent FROM city_manager_commission_rates WHERE city_id = ?', [self.cityId]),
+    ]);
+    const rateMap = new Map(rateRows.map((r) => [Number(r.city_id), Number(r.commission_percent)]));
+    return {
+      summary: this.buildManagerSummaries([self], rateMap, ledger)[0] || null,
+      ledger,
+      settlements,
+    };
+  }
+
+  async getFinanceOverview(actor: SafeUser): Promise<FinanceDashboardOverview> {
+    const scopedCityId = actor.role === 'city_admin' ? (actor.cityAdminProfile?.cityId ?? -1) : null;
+    const allAdmins = await this.listCityAdmins();
+    const selfCa = actor.role === 'city_admin' ? allAdmins.find((a) => a.userId === actor.id) : null;
+    const mgrScopeId = actor.role === 'city_admin' ? (selfCa?.id ?? -1) : null;
+
+    const [earnings, payouts, cashLiabilities, cashCollections, rawPayoutRequests, managerLedger, managerSettlements, cities, [cityRateRows], partners] =
+      await Promise.all([
+        this.listProviderEarnings({ cityId: scopedCityId }),
+        this.listProviderPayouts({ cityId: scopedCityId }),
+        this.listCashLiabilities({ cityId: scopedCityId }),
+        this.listCashCollections({ cityId: scopedCityId }),
+        this.listPayoutRequests({ cityId: scopedCityId }),
+        this.listManagerLedger(mgrScopeId),
+        this.listManagerSettlements(mgrScopeId),
+        this.listCities(true),
+        this.pool.query<RowDataPacket[]>('SELECT * FROM city_manager_commission_rates'),
+        this.listUsersByRole('partner', scopedCityId),
+      ]);
+
+    const conn = await this.pool.getConnection();
+    const providerSummaries: ProviderFinancialSummary[] = [];
+    try {
+      for (const p of partners) {
+        providerSummaries.push(await this.computeProviderFinancialSummaryTx(conn, p.id));
+      }
+    } finally {
+      conn.release();
+    }
+    const summaryMap = new Map(providerSummaries.map((s) => [s.providerId, s.availableBalance]));
+    const payoutRequests = rawPayoutRequests.map((r) => ({
+      ...r,
+      currentAvailableBalance: summaryMap.get(r.providerId) ?? r.availableSnapshot,
+    }));
+
+    const rateRowsMap = new Map(cityRateRows.map((r) => [Number(r.city_id), { pct: Number(r.commission_percent), updatedAt: new Date(r.updated_at).toISOString() }]));
+    const ratePctMap = new Map(cityRateRows.map((r) => [Number(r.city_id), Number(r.commission_percent)]));
+
+    const visibleCities = scopedCityId ? cities.filter((c) => c.id === scopedCityId) : cities;
+    const cityManagerRates: CityManagerRateConfig[] = visibleCities.map((c) => ({
+      cityId: c.id,
+      cityName: c.name,
+      commissionPercent: rateRowsMap.get(c.id)?.pct ?? 0,
+      updatedAt: rateRowsMap.get(c.id)?.updatedAt ?? null,
+    }));
+
+    const targetAdmins = actor.role === 'city_admin' ? (selfCa ? [selfCa] : []) : allAdmins;
+    const managerSummaries = this.buildManagerSummaries(targetAdmins, ratePctMap, managerLedger);
+
+    const monthlyMap = new Map<string, { month: string; bookingsCount: number; bookingValue: number; platformCommission: number; providerEarnings: number; providerPayouts: number; cashCollected: number; managerCommission: number }>();
+    const yearlyMap = new Map<string, { year: string; bookingsCount: number; bookingValue: number; platformCommission: number; providerEarnings: number; providerPayouts: number; cashCollected: number; managerCommission: number }>();
+
+    const ensureMonth = (m: string) => {
+      if (!monthlyMap.has(m)) monthlyMap.set(m, { month: m, bookingsCount: 0, bookingValue: 0, platformCommission: 0, providerEarnings: 0, providerPayouts: 0, cashCollected: 0, managerCommission: 0 });
+      return monthlyMap.get(m)!;
+    };
+    const ensureYear = (y: string) => {
+      if (!yearlyMap.has(y)) yearlyMap.set(y, { year: y, bookingsCount: 0, bookingValue: 0, platformCommission: 0, providerEarnings: 0, providerPayouts: 0, cashCollected: 0, managerCommission: 0 });
+      return yearlyMap.get(y)!;
+    };
+
+    for (const e of earnings) {
+      const m = e.createdAt.slice(0, 7);
+      const y = e.createdAt.slice(0, 4);
+      const mr = ensureMonth(m);
+      const yr = ensureYear(y);
+      mr.bookingsCount += 1;
+      mr.bookingValue = roundCurrency(mr.bookingValue + e.grossAmount);
+      mr.platformCommission = roundCurrency(mr.platformCommission + e.platformCommission);
+      mr.providerEarnings = roundCurrency(mr.providerEarnings + e.providerEarning);
+      yr.bookingsCount += 1;
+      yr.bookingValue = roundCurrency(yr.bookingValue + e.grossAmount);
+      yr.platformCommission = roundCurrency(yr.platformCommission + e.platformCommission);
+      yr.providerEarnings = roundCurrency(yr.providerEarnings + e.providerEarning);
+    }
+    for (const p of payouts) {
+      const mr = ensureMonth(p.paidAt.slice(0, 7));
+      const yr = ensureYear(p.paidAt.slice(0, 4));
+      mr.providerPayouts = roundCurrency(mr.providerPayouts + p.amount);
+      yr.providerPayouts = roundCurrency(yr.providerPayouts + p.amount);
+    }
+    for (const c of cashCollections.filter((x) => x.status === 'confirmed')) {
+      const mr = ensureMonth(c.collectedAt.slice(0, 7));
+      const yr = ensureYear(c.collectedAt.slice(0, 4));
+      mr.cashCollected = roundCurrency(mr.cashCollected + c.amount);
+      yr.cashCollected = roundCurrency(yr.cashCollected + c.amount);
+    }
+    for (const ml of managerLedger) {
+      const mr = ensureMonth(ml.ledgerMonth);
+      const yr = ensureYear(ml.ledgerMonth.slice(0, 4));
+      mr.managerCommission = roundCurrency(mr.managerCommission + ml.managerCommission);
+      yr.managerCommission = roundCurrency(yr.managerCommission + ml.managerCommission);
+    }
+
+    return {
+      totalCompletedBookingValue: roundCurrency(earnings.reduce((s, e) => s + e.grossAmount, 0)),
+      totalPlatformCommission: roundCurrency(earnings.reduce((s, e) => s + e.platformCommission, 0)),
+      settledPlatformCommission: roundCurrency(earnings.filter((e) => e.platformFeeStatus === 'collected').reduce((s, e) => s + e.platformCommission, 0)),
+      unsettledPlatformCommission: roundCurrency(earnings.filter((e) => e.platformFeeStatus !== 'collected').reduce((s, e) => s + e.platformCommission, 0)),
+      totalProviderEarnings: roundCurrency(earnings.reduce((s, e) => s + e.providerEarning, 0)),
+      totalProviderPayouts: roundCurrency(payouts.reduce((s, p) => s + p.amount, 0)),
+      pendingPayoutLiabilities: roundCurrency(providerSummaries.reduce((s, p) => s + p.availableBalance, 0)),
+      lockedPayoutRequests: roundCurrency(payoutRequests.filter((r) => r.status === 'Pending' || r.status === 'Approved' || r.status === 'Processing').reduce((s, r) => s + r.requestedAmount, 0)),
+      totalCashCollected: roundCurrency(cashCollections.filter((c) => c.status === 'confirmed').reduce((s, c) => s + c.amount, 0)),
+      outstandingCashCollection: roundCurrency(cashLiabilities.filter((l) => l.status !== 'settled').reduce((s, l) => s + l.remainingDue, 0)),
+      totalManagerCommissionEarned: roundCurrency(managerLedger.reduce((s, m) => s + m.managerCommission, 0)),
+      totalManagerCommissionSettled: roundCurrency(managerLedger.reduce((s, m) => s + m.settledAmount, 0)),
+      remainingManagerCommissionPayable: roundCurrency(managerLedger.reduce((s, m) => s + m.remainingPayable, 0)),
+      monthlySummary: Array.from(monthlyMap.values()).sort((a, b) => b.month.localeCompare(a.month)),
+      yearlySummary: Array.from(yearlyMap.values()).sort((a, b) => b.year.localeCompare(a.year)),
+      providerSummaries,
+      cashLiabilities,
+      cashCollections,
+      payoutRequests,
+      cityManagerRates,
+      managerSummaries,
+      managerLedger,
+      managerSettlements,
+    };
   }
 }

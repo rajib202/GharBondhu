@@ -3,10 +3,15 @@ import crypto from 'crypto';
 import type {
   AdminActivityLogRecord,
   AdminOverviewStats,
+  AdminReviewRecord,
+  BookingAssignmentEntry,
+  BookingCorrectionEntry,
+  BookingMediaEntry,
   BookingRecord,
   BookingStatus,
   CityAdminPermissions,
   CityAdminRecord,
+  CityManagerRateConfig,
   CityRecord,
   CityRevenueSummary,
   CityServicePricingRecord,
@@ -14,24 +19,36 @@ import type {
   CommissionScope,
   ComplaintRecord,
   ComplaintStatus,
+  FinanceDashboardOverview,
   InspectionCondition,
   InspectionReportRecord,
   InvoiceRecord,
+  ManagerCommissionLedgerRecord,
+  ManagerCommissionSettlementRecord,
+  ManagerFinancialSummary,
   NotificationRecord,
   PartnerApprovalStatus,
   PartnerCommissionRecord,
   PaymentMethod,
   PayoutMethod,
+  PayoutRequestStatus,
   PricingType,
   PropertyRecord,
+  ProviderApprovalHistoryEntry,
   ProviderAvailabilitySlot,
   ProviderAvailabilityStatus,
+  ProviderCashCollectionRecord,
+  ProviderCashLiabilityRecord,
   ProviderEarningRecord,
+  ProviderFinancialSummary,
+  ProviderFullProfileDetail,
   ProviderPayoutRecord,
+  ProviderPayoutRequestRecord,
   ProviderServiceAreaRecord,
   ProviderServiceOffer,
   ProviderSuggestion,
   PublicProviderCard,
+  ReviewModerationStatus,
   SafeUser,
   ServiceAreaRecord,
   ServiceAreaRequestRecord,
@@ -121,6 +138,10 @@ function defaultWeeklySlots(hours = '08:00 - 19:00'): ProviderAvailabilitySlot[]
   }));
 }
 
+function roundCurrency(value: number): number {
+  return Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
+}
+
 export class DemoDataStore {
   readonly mode: 'demo' = 'demo';
   private nextId = {
@@ -132,6 +153,12 @@ export class DemoDataStore {
     service: 50,
     booking: 20,
     history: 60,
+    assignment: 20,
+    media: 20,
+    correction: 10,
+    review: 20,
+    reviewHistory: 20,
+    approvalHistory: 20,
     subscription: 20,
     inspection: 20,
     photo: 30,
@@ -141,6 +168,11 @@ export class DemoDataStore {
     commissionRule: 20,
     earning: 20,
     payout: 20,
+    payoutRequest: 20,
+    cashLiability: 20,
+    cashCollection: 20,
+    managerLedger: 20,
+    managerSettlement: 20,
     areaRequest: 20,
     cityAdmin: 20,
     notification: 40,
@@ -156,7 +188,16 @@ export class DemoDataStore {
   commissionRules: CommissionRuleRecord[] = [];
   providerEarnings: ProviderEarningRecord[] = [];
   providerPayouts: ProviderPayoutRecord[] = [];
+  providerPayoutRequests: ProviderPayoutRequestRecord[] = [];
+  cashLiabilities: ProviderCashLiabilityRecord[] = [];
+  cashCollections: ProviderCashCollectionRecord[] = [];
+  cityManagerRates = new Map<number, { commissionPercent: number; updatedAt: string }>();
+  managerLedger: ManagerCommissionLedgerRecord[] = [];
+  managerSettlements: ManagerCommissionSettlementRecord[] = [];
   serviceAreaRequests: ServiceAreaRequestRecord[] = [];
+  uploadedFiles = new Map<string, { uploaderId: number; mimeType: string; createdAt: string }>();
+  providerApprovalHistory: ProviderApprovalHistoryEntry[] = [];
+  adminReviews: AdminReviewRecord[] = [];
 
   users: InternalUser[] = [];
   sessions = new Map<string, InternalSession>();
@@ -473,6 +514,8 @@ export class DemoDataStore {
             canManagePricing: false,
             canManageComplaints: true,
           },
+          commissionRate: null,
+          effectiveCommissionRate: 0,
         },
       }
     );
@@ -490,6 +533,8 @@ export class DemoDataStore {
         canManagePricing: false,
         canManageComplaints: true,
       },
+      commissionRate: null,
+      effectiveCommissionRate: 0,
       isActive: true,
       createdAt: '2026-11-10T09:00:00.000Z',
     });
@@ -633,9 +678,46 @@ export class DemoDataStore {
             changedAt: '2026-12-10T11:45:00.000Z',
           },
         ],
+        assignments: [
+          {
+            id: 1,
+            bookingId: 1,
+            partnerId: 4,
+            partnerName: 'Bikash Chetia',
+            assignedByName: 'GharBondhu Operations',
+            assignmentStatus: 'completed',
+            rejectionReason: null,
+            assignedAt: '2026-12-07T09:15:00.000Z',
+            respondedAt: '2026-12-07T10:05:00.000Z',
+          },
+        ],
+        media: [
+          {
+            id: 1,
+            bookingId: 1,
+            mediaType: 'before',
+            photoUrl: IMAGE_INSPECTION,
+            uploadedBy: 4,
+            uploadedByName: 'Bikash Chetia',
+            notes: 'Pre-inspection site arrival photo',
+            uploadedAt: '2026-12-10T10:12:00.000Z',
+          },
+          {
+            id: 2,
+            bookingId: 1,
+            mediaType: 'after',
+            photoUrl: IMAGE_HERO,
+            uploadedBy: 4,
+            uploadedByName: 'Bikash Chetia',
+            notes: 'Post-inspection facade & check completed',
+            uploadedAt: '2026-12-10T11:44:00.000Z',
+          },
+        ],
+        corrections: [],
         review: {
           rating: 5,
           comment: 'Very detailed photo report. Gives our family in Bengaluru real peace of mind.',
+          moderationStatus: 'approved',
           createdAt: '2026-12-11T09:00:00.000Z',
         },
       },
@@ -868,6 +950,28 @@ export class DemoDataStore {
       }
     );
 
+    this.adminReviews.push({
+      id: 1,
+      bookingId: 1,
+      bookingCode: 'GB-2026-101',
+      serviceId: 1,
+      serviceName: 'Property Inspection',
+      cityId: 1,
+      cityName: 'Dibrugarh',
+      customerId: 2,
+      customerName: 'Ananya Baruah',
+      partnerId: 4,
+      providerName: 'Bikash Chetia',
+      rating: 5,
+      comment: 'Very detailed photo report. Gives our family in Bengaluru real peace of mind.',
+      moderationStatus: 'approved',
+      adminRemarks: 'Historical verified review',
+      moderatedByName: 'System Seed',
+      moderatedAt: '2026-12-11T09:00:00.000Z',
+      createdAt: '2026-12-11T09:00:00.000Z',
+      history: [],
+    });
+
     this.providerPayouts.push({
       id: 1,
       providerId: 4,
@@ -877,6 +981,7 @@ export class DemoDataStore {
       amount: 719,
       paymentMethod: 'upi',
       paymentReference: 'UPI634601992831',
+      receiptUrl: null,
       confirmedByName: 'GharBondhu Operations',
       notes: 'Settled GB-2026-101 payout (80/20 split)',
       paidAt: '2026-12-12T10:00:00.000Z',
@@ -899,6 +1004,11 @@ export class DemoDataStore {
       paymentStatus: 'Paid',
       commissionStatus: 'Settled',
       payoutId: 1,
+      customerPaymentMode: 'upi_platform',
+      platformFeeStatus: 'collected',
+      platformFeeSettledAt: '2026-12-10T16:00:00.000Z',
+      settledAmount: 719,
+      cashCollectionId: null,
       createdAt: '2026-12-10T11:45:00.000Z',
     });
 
@@ -1101,6 +1211,7 @@ export class DemoDataStore {
     phone: string;
     password: string;
     primarySkill: string;
+    businessName?: string;
     experienceYears: number;
     serviceArea: string;
     cityId?: number | null;
@@ -1108,6 +1219,7 @@ export class DemoDataStore {
     serviceIds?: number[];
     idProofType: string;
     idProofLast4: string;
+    idProofDocUrl?: string | null;
     bio: string;
     profilePhotoUrl?: string | null;
     bankAccountName?: string;
@@ -1165,13 +1277,16 @@ export class DemoDataStore {
         cityId: city?.id ?? null,
         cityName: city?.name ?? null,
         primarySkill: input.primarySkill,
+        businessName: input.businessName || '',
         experienceYears: input.experienceYears,
         serviceArea: areaRecords.length ? areaRecords.map((a) => a.serviceAreaName).join(', ') : input.serviceArea,
         serviceAreas: areaRecords,
         servicesOffered: offeredServices,
         idProofType: input.idProofType,
         idProofLast4: input.idProofLast4,
+        idProofDocUrl: input.idProofDocUrl || null,
         approvalStatus: 'pending',
+        statusRemarks: '',
         verifiedAt: null,
         commissionRate: DEFAULT_PLATFORM_COMMISSION_PERCENT,
         bio: input.bio,
@@ -1210,10 +1325,12 @@ export class DemoDataStore {
       isNriOrOutstation?: boolean;
       emergencyContact?: string;
       primarySkill?: string;
+      businessName?: string;
       experienceYears?: number;
       serviceArea?: string;
       bio?: string;
       profilePhotoUrl?: string | null;
+      idProofDocUrl?: string | null;
       bankAccountName?: string;
       bankAccountLast4?: string;
       ifscCode?: string;
@@ -1236,10 +1353,12 @@ export class DemoDataStore {
     }
     if (u.role === 'partner' && u.partnerProfile) {
       if (patch.primarySkill !== undefined) u.partnerProfile.primarySkill = patch.primarySkill;
+      if (patch.businessName !== undefined) u.partnerProfile.businessName = patch.businessName;
       if (patch.experienceYears !== undefined) u.partnerProfile.experienceYears = patch.experienceYears;
       if (patch.serviceArea !== undefined) u.partnerProfile.serviceArea = patch.serviceArea;
       if (patch.bio !== undefined) u.partnerProfile.bio = patch.bio;
       if (patch.profilePhotoUrl !== undefined) u.partnerProfile.profilePhotoUrl = patch.profilePhotoUrl;
+      if (patch.idProofDocUrl !== undefined) u.partnerProfile.idProofDocUrl = patch.idProofDocUrl;
       if (patch.bankAccountName !== undefined) u.partnerProfile.bankAccountName = patch.bankAccountName;
       if (patch.bankAccountLast4 !== undefined) u.partnerProfile.bankAccountLast4 = patch.bankAccountLast4;
       if (patch.ifscCode !== undefined) u.partnerProfile.ifscCode = patch.ifscCode.toUpperCase();
@@ -1401,13 +1520,24 @@ export class DemoDataStore {
   }
 
   // ---------- City Admins (Super Admin Managed) ----------
+  private getEffectiveManagerRate(cityAdmin: { cityId: number; commissionRate: number | null }): number {
+    if (cityAdmin.commissionRate !== null && cityAdmin.commissionRate !== undefined) {
+      return roundCurrency(cityAdmin.commissionRate);
+    }
+    const cityRate = this.cityManagerRates.get(cityAdmin.cityId);
+    return cityRate ? roundCurrency(cityRate.commissionPercent) : 0;
+  }
+
   listCityAdmins(): CityAdminRecord[] {
-    return this.cityAdmins;
+    return this.cityAdmins.map((ca) => ({
+      ...ca,
+      effectiveCommissionRate: this.getEffectiveManagerRate(ca),
+    }));
   }
 
   async createCityAdmin(
     superAdmin: SafeUser,
-    input: { fullName: string; email: string; phone: string; password: string; cityId: number; permissions: CityAdminPermissions }
+    input: { fullName: string; email: string; phone: string; password: string; cityId: number; permissions: CityAdminPermissions; commissionRate?: number | null }
   ): Promise<CityAdminRecord> {
     if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can create City Admins.');
     const existing = await this.findUserByEmail(input.email);
@@ -1416,6 +1546,8 @@ export class DemoDataStore {
     if (!city) throw new Error('Selected city not found.');
     const userId = this.nextId.user++;
     const now = formatDateISO();
+    const rate = input.commissionRate !== undefined && input.commissionRate !== null ? roundCurrency(input.commissionRate) : null;
+    const effective = this.getEffectiveManagerRate({ cityId: city.id, commissionRate: rate });
     const user: InternalUser = {
       id: userId,
       fullName: input.fullName.trim(),
@@ -1429,6 +1561,8 @@ export class DemoDataStore {
         cityId: city.id,
         cityName: city.name,
         permissions: { ...input.permissions },
+        commissionRate: rate,
+        effectiveCommissionRate: effective,
       },
     };
     this.users.push(user);
@@ -1441,6 +1575,8 @@ export class DemoDataStore {
       cityId: city.id,
       cityName: city.name,
       permissions: { ...input.permissions },
+      commissionRate: rate,
+      effectiveCommissionRate: effective,
       isActive: true,
       createdAt: now,
     };
@@ -1452,7 +1588,7 @@ export class DemoDataStore {
   updateCityAdmin(
     superAdmin: SafeUser,
     id: number,
-    patch: { cityId?: number; permissions?: CityAdminPermissions; isActive?: boolean }
+    patch: { cityId?: number; permissions?: CityAdminPermissions; isActive?: boolean; commissionRate?: number | null }
   ): CityAdminRecord {
     if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can manage City Admins.');
     const rec = this.cityAdmins.find((a) => a.id === id);
@@ -1472,6 +1608,12 @@ export class DemoDataStore {
       rec.permissions = { ...patch.permissions };
       if (user?.cityAdminProfile) user.cityAdminProfile.permissions = { ...patch.permissions };
     }
+    if (patch.commissionRate !== undefined) {
+      rec.commissionRate = patch.commissionRate === null ? null : roundCurrency(patch.commissionRate);
+      if (user?.cityAdminProfile) user.cityAdminProfile.commissionRate = rec.commissionRate;
+    }
+    rec.effectiveCommissionRate = this.getEffectiveManagerRate(rec);
+    if (user?.cityAdminProfile) user.cityAdminProfile.effectiveCommissionRate = rec.effectiveCommissionRate;
     if (patch.isActive !== undefined) {
       rec.isActive = patch.isActive;
       if (user) user.isActive = patch.isActive;
@@ -1655,18 +1797,18 @@ export class DemoDataStore {
   }
 
   getRecentPublicReviews() {
-    return this.bookings
-      .filter((b) => b.review)
+    return this.adminReviews
+      .filter((r) => r.moderationStatus === 'approved')
       .slice(0, 6)
-      .map((b) => ({
-        id: b.id,
-        customerName: b.customerName.split(' ')[0],
-        cityName: b.cityName || 'Assam',
-        serviceName: b.serviceName,
-        providerName: b.assignedPartnerName || 'Verified Provider',
-        rating: b.review!.rating,
-        comment: b.review!.comment,
-        createdAt: b.review!.createdAt,
+      .map((r) => ({
+        id: r.id,
+        customerName: r.customerName.split(' ')[0],
+        cityName: r.cityName || 'Assam',
+        serviceName: r.serviceName,
+        providerName: r.providerName || 'Verified Provider',
+        rating: r.rating,
+        comment: r.comment,
+        createdAt: r.createdAt,
       }));
   }
 
@@ -1749,6 +1891,7 @@ export class DemoDataStore {
       earningIds: number[];
       paymentMethod: PayoutMethod;
       paymentReference: string;
+      receiptUrl?: string | null;
       notes: string;
     }
   ): ProviderPayoutRecord {
@@ -1761,11 +1904,26 @@ export class DemoDataStore {
     if (!provider) throw new Error('Provider not found.');
 
     const earningsToSettle = this.providerEarnings.filter(
-      (e) => e.providerId === input.providerId && input.earningIds.includes(e.id) && e.paymentStatus === 'Pending'
+      (e) =>
+        e.providerId === input.providerId &&
+        input.earningIds.includes(e.id) &&
+        e.paymentStatus === 'Pending' &&
+        e.customerPaymentMode === 'upi_platform'
     );
-    if (earningsToSettle.length === 0) throw new Error('No pending earnings selected for this provider.');
+    if (earningsToSettle.length === 0) {
+      throw new Error('No verified UPI platform earnings selected for payout. Cash-collected or unsettled customer bookings cannot be paid out here.');
+    }
 
-    const amount = earningsToSettle.reduce((sum, e) => sum + e.providerEarning, 0);
+    const amount = roundCurrency(
+      earningsToSettle.reduce((sum, e) => sum + Math.max(0, e.providerEarning - (e.settledAmount ?? 0)), 0)
+    );
+    const fin = this.computeProviderFinancialSummary(provider.id);
+    if (amount > fin.availableBalance + 0.01) {
+      throw new Error(
+        `Payout ₹${amount} exceeds provider available withdrawable balance ₹${fin.availableBalance} (after deducting outstanding cash liabilities & locked payout requests).`
+      );
+    }
+
     const now = formatDateISO();
     const payout: ProviderPayoutRecord = {
       id: this.nextId.payout++,
@@ -1776,6 +1934,7 @@ export class DemoDataStore {
       amount,
       paymentMethod: input.paymentMethod,
       paymentReference: cleanRef,
+      receiptUrl: input.receiptUrl || null,
       confirmedByName: superAdmin.fullName,
       notes: input.notes.trim(),
       paidAt: now,
@@ -1783,6 +1942,7 @@ export class DemoDataStore {
     this.providerPayouts.unshift(payout);
 
     for (const earn of earningsToSettle) {
+      earn.settledAmount = earn.providerEarning;
       earn.paymentStatus = 'Paid';
       earn.commissionStatus = 'Settled';
       earn.payoutId = payout.id;
@@ -1869,7 +2029,8 @@ export class DemoDataStore {
     status: PartnerApprovalStatus,
     commissionRate?: number,
     approvedAreaIds?: number[],
-    assignCityId?: number | null
+    assignCityId?: number | null,
+    remarks?: string
   ): SafeUser | null {
     const u = this.users.find((x) => x.id === partnerId && x.role === 'partner');
     if (!u || !u.partnerProfile) return null;
@@ -1881,6 +2042,7 @@ export class DemoDataStore {
         throw new Error('Forbidden: You can only manage providers assigned to your city.');
       }
     }
+    const previousStatus = u.partnerProfile.approvalStatus;
     if (assignCityId && actor.role === 'admin') {
       const city = this.cities.find((c) => c.id === assignCityId);
       if (city) {
@@ -1890,6 +2052,9 @@ export class DemoDataStore {
       }
     }
     u.partnerProfile.approvalStatus = status;
+    if (remarks !== undefined) {
+      u.partnerProfile.statusRemarks = remarks.trim();
+    }
     if (status === 'approved') {
       u.partnerProfile.verifiedAt = formatDateISO();
       // Approve specified areas (or all requested areas in their city)
@@ -1914,12 +2079,21 @@ export class DemoDataStore {
     if (typeof commissionRate === 'number' && commissionRate >= 0 && commissionRate <= 50 && actor.role === 'admin') {
       u.partnerProfile.commissionRate = commissionRate;
     }
+    this.providerApprovalHistory.unshift({
+      id: this.nextId.approvalHistory++,
+      providerId: partnerId,
+      previousStatus,
+      newStatus: status,
+      changedByName: actor.fullName,
+      remarks: (remarks || '').trim(),
+      createdAt: formatDateISO(),
+    });
     this.pushNotification(
       partnerId,
       `Account ${status.charAt(0).toUpperCase() + status.slice(1)}`,
       status === 'approved'
         ? `Your GharBondhu provider profile is verified for ${u.partnerProfile.cityName || 'your city'}. You can now receive and accept bookings.`
-        : `Your provider verification status was updated to ${status}.`,
+        : `Your provider verification status was updated to ${status}.${remarks ? ` Remarks: ${remarks}` : ''}`,
       u.partnerProfile.cityId
     );
     this.addLog(
@@ -1928,7 +2102,7 @@ export class DemoDataStore {
       'PARTNER_STATUS_UPDATED',
       'partner',
       partnerId,
-      `${u.fullName} set to ${status}${u.partnerProfile.cityName ? ` (${u.partnerProfile.cityName})` : ''}`
+      `${u.fullName} set to ${status}${u.partnerProfile.cityName ? ` (${u.partnerProfile.cityName})` : ''}${remarks ? ` — ${remarks}` : ''}`
     );
     return this.toSafeUser(u);
   }
@@ -2197,6 +2371,9 @@ export class DemoDataStore {
   assignPartner(actor: SafeUser, bookingId: number, partnerId: number, note?: string): BookingRecord {
     const booking = this.bookings.find((b) => b.id === bookingId);
     if (!booking) throw new Error('Booking not found.');
+    if (booking.status === 'Completed' || booking.status === 'Cancelled') {
+      throw new Error(`Cannot assign provider to a ${booking.status} booking.`);
+    }
     if (actor.role === 'city_admin' && booking.cityId !== actor.cityAdminProfile?.cityId) {
       throw new Error('Forbidden: Booking belongs to another city.');
     }
@@ -2238,6 +2415,18 @@ export class DemoDataStore {
       note: note || `Assigned to ${partner.fullName}`,
       changedAt: booking.updatedAt,
     });
+    booking.assignments = booking.assignments || [];
+    booking.assignments.push({
+      id: this.nextId.assignment++,
+      bookingId: booking.id,
+      partnerId: partner.id,
+      partnerName: partner.fullName,
+      assignedByName: actor.fullName,
+      assignmentStatus: 'assigned',
+      rejectionReason: null,
+      assignedAt: booking.updatedAt,
+      respondedAt: null,
+    });
 
     this.pushNotification(
       partner.id,
@@ -2265,9 +2454,13 @@ export class DemoDataStore {
     const booking = this.bookings.find((b) => b.id === bookingId);
     if (!booking) throw new Error('Booking not found.');
 
+    if (booking.status === 'Completed') {
+      throw new Error('Completed bookings are locked. Only Super Admin may perform an exceptional audited correction.');
+    }
+
     if (actor.role === 'customer') {
       if (booking.customerId !== actor.id) throw new Error('Forbidden');
-      if (nextStatus !== 'Cancelled' || booking.status === 'Completed') {
+      if (nextStatus !== 'Cancelled') {
         throw new Error('Customers may only cancel open bookings.');
       }
     }
@@ -2281,12 +2474,81 @@ export class DemoDataStore {
       throw new Error('Forbidden: Booking belongs to another city.');
     }
 
+    const beforeUrl = extra?.beforePhotoUrl?.trim() || booking.beforePhotoUrl || null;
+    const afterUrl = extra?.afterPhotoUrl?.trim() || booking.afterPhotoUrl || null;
+
+    if (nextStatus === 'Completed') {
+      if (!beforeUrl || !afterUrl) {
+        throw new Error('Both Before and After photos are required before completing a job.');
+      }
+      // Prevent cross-booking reuse of uploaded photos
+      const isPhotoReusedElsewhere = (url: string) =>
+        this.bookings.some(
+          (other) =>
+            other.id !== bookingId &&
+            (other.beforePhotoUrl === url ||
+              other.afterPhotoUrl === url ||
+              (other.media || []).some((m) => m.photoUrl === url))
+        );
+      if (isPhotoReusedElsewhere(beforeUrl) || isPhotoReusedElsewhere(afterUrl)) {
+        throw new Error('Before/After photos from another booking cannot be reused. Please upload fresh photos for this job.');
+      }
+      // Verify uploaded photo ownership when recorded in uploadedFiles
+      for (const photoUrl of [beforeUrl, afterUrl]) {
+        if (photoUrl.startsWith('/api/uploads/')) {
+          const owner = this.getUploadOwner(photoUrl);
+          if (owner !== null && owner !== actor.id && actor.role !== 'admin') {
+            throw new Error('Forbidden: You can only attach job photos uploaded by your own account.');
+          }
+        }
+      }
+    }
+
     const prev = booking.status;
     booking.status = nextStatus;
     booking.updatedAt = formatDateISO();
     if (extra?.completionNotes !== undefined) booking.completionNotes = extra.completionNotes;
-    if (extra?.beforePhotoUrl) booking.beforePhotoUrl = extra.beforePhotoUrl;
-    if (extra?.afterPhotoUrl) booking.afterPhotoUrl = extra.afterPhotoUrl;
+    if (beforeUrl) booking.beforePhotoUrl = beforeUrl;
+    if (afterUrl) booking.afterPhotoUrl = afterUrl;
+
+    booking.media = booking.media || [];
+    if (extra?.beforePhotoUrl?.trim() && !booking.media.some((m) => m.mediaType === 'before' && m.photoUrl === extra.beforePhotoUrl!.trim())) {
+      booking.media.push({
+        id: this.nextId.media++,
+        bookingId: booking.id,
+        mediaType: 'before',
+        photoUrl: extra.beforePhotoUrl.trim(),
+        uploadedBy: actor.id,
+        uploadedByName: actor.fullName,
+        notes: 'Before work photo',
+        uploadedAt: booking.updatedAt,
+      });
+    }
+    if (extra?.afterPhotoUrl?.trim() && !booking.media.some((m) => m.mediaType === 'after' && m.photoUrl === extra.afterPhotoUrl!.trim())) {
+      booking.media.push({
+        id: this.nextId.media++,
+        bookingId: booking.id,
+        mediaType: 'after',
+        photoUrl: extra.afterPhotoUrl.trim(),
+        uploadedBy: actor.id,
+        uploadedByName: actor.fullName,
+        notes: 'After work photo',
+        uploadedAt: booking.updatedAt,
+      });
+    }
+
+    if (booking.assignments?.length) {
+      const latest = booking.assignments[booking.assignments.length - 1];
+      if (latest && latest.partnerId === booking.assignedPartnerId) {
+        if (nextStatus === 'Accepted' && latest.assignmentStatus === 'assigned') {
+          latest.assignmentStatus = 'accepted';
+          latest.respondedAt = booking.updatedAt;
+        } else if (nextStatus === 'Completed') {
+          latest.assignmentStatus = 'completed';
+          if (!latest.respondedAt) latest.respondedAt = booking.updatedAt;
+        }
+      }
+    }
 
     booking.history.push({
       id: this.nextId.history++,
@@ -2308,10 +2570,30 @@ export class DemoDataStore {
           cityId: booking.cityId,
           category: booking.serviceCategory,
         });
-        const platformCommission = Math.round((booking.quotedAmount * resolved.platformPercent) / 100);
-        const providerEarning = booking.quotedAmount - platformCommission;
+        const platformCommission = roundCurrency((booking.quotedAmount * resolved.platformPercent) / 100);
+        const providerEarning = roundCurrency(booking.quotedAmount - platformCommission);
 
-        this.providerEarnings.unshift({
+        // Check if invoice already has a verified payment
+        const inv = this.invoices.find((i) => i.bookingId === booking.id);
+        const verifiedPay = inv?.status === 'Paid' ? inv.payments.find((p) => p.verificationStatus === 'Verified') : undefined;
+        let customerPaymentMode: 'unsettled' | 'upi_platform' | 'cash_provider' = 'unsettled';
+        let platformFeeStatus: 'unsettled' | 'collected' = 'unsettled';
+        let platformFeeSettledAt: string | null = null;
+        let paymentStatus: 'Pending' | 'Paid' = 'Pending';
+        let settledAmount = 0;
+
+        if (verifiedPay?.method === 'upi_manual') {
+          customerPaymentMode = 'upi_platform';
+          platformFeeStatus = 'collected';
+          platformFeeSettledAt = verifiedPay.verifiedAt || booking.updatedAt;
+        } else if (verifiedPay?.method === 'cash') {
+          customerPaymentMode = 'cash_provider';
+          platformFeeStatus = 'unsettled';
+          paymentStatus = 'Paid';
+          settledAmount = providerEarning;
+        }
+
+        const earning: ProviderEarningRecord = {
           id: this.nextId.earning++,
           bookingId: booking.id,
           bookingCode: booking.bookingCode,
@@ -2325,11 +2607,42 @@ export class DemoDataStore {
           platformCommission,
           providerEarning,
           commissionRuleDesc: resolved.description,
-          paymentStatus: 'Pending',
+          paymentStatus,
           commissionStatus: 'Accrued',
           payoutId: null,
+          customerPaymentMode,
+          platformFeeStatus,
+          platformFeeSettledAt,
+          settledAmount,
+          cashCollectionId: null,
           createdAt: booking.updatedAt,
-        });
+        };
+        this.providerEarnings.unshift(earning);
+
+        if (customerPaymentMode === 'cash_provider' && platformCommission > 0) {
+          this.cashLiabilities.unshift({
+            id: this.nextId.cashLiability++,
+            bookingId: booking.id,
+            bookingCode: booking.bookingCode,
+            serviceName: booking.serviceName,
+            earningId: earning.id,
+            providerId: booking.assignedPartnerId,
+            providerName: booking.assignedPartnerName || 'Provider',
+            cityId: booking.cityId,
+            cityName: booking.cityName,
+            grossCashReceived: booking.quotedAmount,
+            platformCommissionDue: platformCommission,
+            amountCollected: 0,
+            remainingDue: platformCommission,
+            status: 'outstanding',
+            lastCollectionId: null,
+            createdAt: booking.updatedAt,
+          });
+        }
+
+        if (platformFeeStatus === 'collected') {
+          this.accrueManagerCommissionIfEligible(earning.id);
+        }
 
         this.commissions.unshift({
           id: this.nextId.commission++,
@@ -2345,8 +2658,8 @@ export class DemoDataStore {
           platformFee: platformCommission,
           partnerPayout: providerEarning,
           commissionRuleDesc: resolved.description,
-          payoutStatus: 'Pending',
-          paidAt: null,
+          payoutStatus: paymentStatus,
+          paidAt: paymentStatus === 'Paid' ? booking.updatedAt : null,
           createdAt: booking.updatedAt,
         });
       }
@@ -2367,11 +2680,22 @@ export class DemoDataStore {
   rejectPartnerJob(partner: SafeUser, bookingId: number, reason: string): BookingRecord {
     const booking = this.bookings.find((b) => b.id === bookingId && b.assignedPartnerId === partner.id);
     if (!booking) throw new Error('Assigned booking not found.');
+    if (booking.status === 'Completed' || booking.status === 'Cancelled') {
+      throw new Error(`Cannot reject a ${booking.status} booking.`);
+    }
     const prev = booking.status;
     booking.assignedPartnerId = null;
     booking.assignedPartnerName = null;
     booking.status = 'Rejected';
     booking.updatedAt = formatDateISO();
+    if (booking.assignments?.length) {
+      const latest = booking.assignments[booking.assignments.length - 1];
+      if (latest && latest.partnerId === partner.id) {
+        latest.assignmentStatus = 'rejected';
+        latest.rejectionReason = reason || 'Unavailable';
+        latest.respondedAt = booking.updatedAt;
+      }
+    }
     booking.history.push({
       id: this.nextId.history++,
       bookingId: booking.id,
@@ -2520,6 +2844,48 @@ export class DemoDataStore {
       if (inv.subscriptionId) {
         const sub = this.subscriptions.find((s) => s.id === inv.subscriptionId);
         if (sub) sub.status = 'Active';
+      }
+      if (inv.bookingId) {
+        const earning = this.providerEarnings.find((e) => e.bookingId === inv.bookingId);
+        if (earning) {
+          if (pay.method === 'upi_manual') {
+            earning.customerPaymentMode = 'upi_platform';
+            earning.platformFeeStatus = 'collected';
+            earning.platformFeeSettledAt = pay.verifiedAt;
+            this.accrueManagerCommissionIfEligible(earning.id);
+          } else if (pay.method === 'cash') {
+            earning.customerPaymentMode = 'cash_provider';
+            earning.platformFeeStatus = 'unsettled';
+            earning.paymentStatus = 'Paid';
+            earning.settledAmount = earning.providerEarning;
+            const legacyComm = this.commissions.find((c) => c.bookingId === earning.bookingId);
+            if (legacyComm) {
+              legacyComm.payoutStatus = 'Paid';
+              legacyComm.paidAt = pay.verifiedAt;
+            }
+            const hasLiability = this.cashLiabilities.some((l) => l.earningId === earning.id);
+            if (!hasLiability && earning.platformCommission > 0) {
+              this.cashLiabilities.unshift({
+                id: this.nextId.cashLiability++,
+                bookingId: earning.bookingId,
+                bookingCode: earning.bookingCode,
+                serviceName: earning.serviceName,
+                earningId: earning.id,
+                providerId: earning.providerId,
+                providerName: earning.providerName,
+                cityId: earning.cityId,
+                cityName: earning.cityName,
+                grossCashReceived: earning.grossAmount,
+                platformCommissionDue: earning.platformCommission,
+                amountCollected: 0,
+                remainingDue: earning.platformCommission,
+                status: 'outstanding',
+                lastCollectionId: null,
+                createdAt: pay.verifiedAt,
+              });
+            }
+          }
+        }
       }
       this.pushNotification(
         inv.customerId,
@@ -2786,6 +3152,9 @@ export class DemoDataStore {
     const complaints = scopedCityId ? this.complaints.filter((c) => c.cityId === scopedCityId) : this.complaints;
     const earnings = scopedCityId ? this.providerEarnings.filter((e) => e.cityId === scopedCityId) : this.providerEarnings;
     const areaRequests = scopedCityId ? this.serviceAreaRequests.filter((r) => r.cityId === scopedCityId) : this.serviceAreaRequests;
+    const reviews = scopedCityId ? this.adminReviews.filter((r) => r.cityId === scopedCityId) : this.adminReviews;
+    const payoutReqs = scopedCityId ? this.providerPayoutRequests.filter((r) => r.cityId === scopedCityId) : this.providerPayoutRequests;
+    const cashLiabs = scopedCityId ? this.cashLiabilities.filter((l) => l.cityId === scopedCityId) : this.cashLiabilities;
 
     return {
       totalCustomers: scopedCityId
@@ -2798,7 +3167,7 @@ export class DemoDataStore {
       monthlyRevenue: invoices
         .filter((i) => i.status === 'Paid' && (i.paidAt || i.createdAt).startsWith(currentMonth))
         .reduce((acc, i) => acc + i.totalAmount, 0),
-      totalPlatformCommission: earnings.reduce((acc, e) => acc + e.platformCommission, 0),
+      totalPlatformCommission: roundCurrency(earnings.reduce((acc, e) => acc + e.platformCommission, 0)),
       pendingPartnerApprovals: partners.filter((u) => u.partnerProfile?.approvalStatus === 'pending').length,
       openComplaints: complaints.filter((c) => c.status === 'Open' || c.status === 'In Review').length,
       pendingPayments: invoices.filter((i) => i.status === 'Verification Pending').length,
@@ -2809,7 +3178,1021 @@ export class DemoDataStore {
         this.properties.filter((p) => p.needsLocationReview).length +
         this.bookings.filter((b) => b.needsLocationReview).length +
         this.users.filter((u) => u.role === 'partner' && u.partnerProfile?.needsLocationReview).length,
+      pendingReviews: reviews.filter((r) => r.moderationStatus === 'pending').length,
+      pendingPayoutRequests: payoutReqs.filter((r) => r.status === 'Pending' || r.status === 'Approved' || r.status === 'Processing').length,
+      outstandingCashCollection: roundCurrency(cashLiabs.filter((l) => l.status !== 'settled').reduce((s, l) => s + l.remainingDue, 0)),
     };
+  }
+
+  // ---------- Phase 2: Booking Detail & Super Admin Corrections ----------
+  getBookingDetail(actor: SafeUser, bookingId: number): BookingRecord {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new Error('Booking not found.');
+    if (actor.role === 'city_admin' && booking.cityId !== actor.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Booking belongs to another city.');
+    }
+    if (actor.role === 'customer' && booking.customerId !== actor.id) {
+      throw new Error('Forbidden');
+    }
+    if (actor.role === 'partner' && booking.assignedPartnerId !== actor.id) {
+      throw new Error('Forbidden');
+    }
+    return {
+      ...booking,
+      assignments: booking.assignments || [],
+      media: booking.media || [],
+      corrections: booking.corrections || [],
+    };
+  }
+
+  correctCompletedBooking(
+    superAdmin: SafeUser,
+    bookingId: number,
+    input: {
+      correctionType: 'status_reopen' | 'amount_adjustment' | 'notes_correction' | 'metadata_correction';
+      reason: string;
+      newStatus?: BookingStatus;
+      quotedAmount?: number;
+      completionNotes?: string;
+      preferredDate?: string;
+      preferredSlot?: string;
+    }
+  ): BookingRecord {
+    if (superAdmin.role !== 'admin') {
+      throw new Error('Forbidden: Only Super Admin can perform exceptional booking corrections.');
+    }
+    const reason = input.reason.trim();
+    if (reason.length < 5) {
+      throw new Error('A clear correction reason (minimum 5 characters) is mandatory.');
+    }
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new Error('Booking not found.');
+
+    const earning = this.providerEarnings.find((e) => e.bookingId === booking.id);
+    const hasSettledFinancials =
+      (earning && ((earning.settledAmount ?? 0) > 0 || earning.paymentStatus === 'Paid' || earning.commissionStatus === 'Settled')) ||
+      this.cashLiabilities.some((l) => l.bookingId === booking.id && l.amountCollected > 0) ||
+      this.managerLedger.some((m) => m.bookingId === booking.id && m.settledAmount > 0);
+
+    const prevSnapshot: Record<string, unknown> = {
+      status: booking.status,
+      quotedAmount: booking.quotedAmount,
+      completionNotes: booking.completionNotes,
+      preferredDate: booking.preferredDate,
+      preferredSlot: booking.preferredSlot,
+    };
+
+    const now = formatDateISO();
+
+    if (input.correctionType === 'status_reopen') {
+      if (hasSettledFinancials) {
+        throw new Error('Cannot reopen a booking that already has settled payouts, collected cash liabilities, or settled manager commissions.');
+      }
+      const targetStatus: BookingStatus = input.newStatus && input.newStatus !== 'Completed' ? input.newStatus : 'In Progress';
+      const prevStatus = booking.status;
+      booking.status = targetStatus;
+      booking.updatedAt = now;
+      if (earning) {
+        this.providerEarnings = this.providerEarnings.filter((e) => e.id !== earning.id);
+        this.commissions = this.commissions.filter((c) => c.bookingId !== booking.id);
+        this.cashLiabilities = this.cashLiabilities.filter((l) => l.bookingId !== booking.id);
+        this.managerLedger = this.managerLedger.filter((m) => m.bookingId !== booking.id);
+      }
+      booking.history.push({
+        id: this.nextId.history++,
+        bookingId: booking.id,
+        fromStatus: prevStatus,
+        toStatus: targetStatus,
+        changedByName: superAdmin.fullName,
+        changedByRole: 'admin',
+        note: `Super Admin Reopen: ${reason}`,
+        changedAt: now,
+      });
+    } else if (input.correctionType === 'amount_adjustment') {
+      if (typeof input.quotedAmount !== 'number' || input.quotedAmount < 0) {
+        throw new Error('Valid non-negative quoted amount is required.');
+      }
+      if (hasSettledFinancials) {
+        throw new Error('Cannot adjust booking amount after payouts or collections have been settled.');
+      }
+      const nextAmt = roundCurrency(input.quotedAmount);
+      booking.quotedAmount = nextAmt;
+      booking.updatedAt = now;
+      const inv = this.invoices.find((i) => i.bookingId === booking.id && i.status !== 'Paid');
+      if (inv) {
+        inv.subtotal = nextAmt;
+        inv.totalAmount = nextAmt;
+      }
+      if (earning) {
+        earning.grossAmount = nextAmt;
+        earning.platformCommission = roundCurrency((nextAmt * earning.platformPercent) / 100);
+        earning.providerEarning = roundCurrency(nextAmt - earning.platformCommission);
+        const comm = this.commissions.find((c) => c.bookingId === booking.id);
+        if (comm) {
+          comm.grossAmount = nextAmt;
+          comm.platformFee = earning.platformCommission;
+          comm.partnerPayout = earning.providerEarning;
+        }
+        const liab = this.cashLiabilities.find((l) => l.bookingId === booking.id);
+        if (liab) {
+          liab.grossCashReceived = nextAmt;
+          liab.platformCommissionDue = earning.platformCommission;
+          liab.remainingDue = roundCurrency(Math.max(0, earning.platformCommission - liab.amountCollected));
+        }
+      }
+    } else if (input.correctionType === 'notes_correction') {
+      if (input.completionNotes !== undefined) booking.completionNotes = input.completionNotes;
+      booking.updatedAt = now;
+    } else if (input.correctionType === 'metadata_correction') {
+      if (input.preferredDate) booking.preferredDate = input.preferredDate;
+      if (input.preferredSlot) booking.preferredSlot = input.preferredSlot;
+      if (input.completionNotes !== undefined) booking.completionNotes = input.completionNotes;
+      booking.updatedAt = now;
+    }
+
+    const newSnapshot: Record<string, unknown> = {
+      status: booking.status,
+      quotedAmount: booking.quotedAmount,
+      completionNotes: booking.completionNotes,
+      preferredDate: booking.preferredDate,
+      preferredSlot: booking.preferredSlot,
+    };
+
+    booking.corrections = booking.corrections || [];
+    const corr: BookingCorrectionEntry = {
+      id: this.nextId.correction++,
+      bookingId: booking.id,
+      adminId: superAdmin.id,
+      adminName: superAdmin.fullName,
+      correctionType: input.correctionType,
+      previousSnapshot: prevSnapshot,
+      newSnapshot,
+      reason,
+      createdAt: now,
+    };
+    booking.corrections.unshift(corr);
+
+    this.addLog(
+      superAdmin.id,
+      superAdmin.fullName,
+      'BOOKING_CORRECTION_APPLIED',
+      'booking',
+      booking.id,
+      `${booking.bookingCode} (${input.correctionType}): ${reason}`
+    );
+    return booking;
+  }
+
+  // ---------- Phase 4: Provider Full Profile ----------
+  getProviderProfileDetail(actor: SafeUser, partnerId: number): ProviderFullProfileDetail {
+    const u = this.users.find((x) => x.id === partnerId && x.role === 'partner');
+    if (!u || !u.partnerProfile) throw new Error('Service provider not found.');
+    if (actor.role === 'city_admin' && u.partnerProfile.cityId !== actor.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Provider belongs to another city.');
+    }
+
+    const safeProvider = this.toSafeUser(u);
+    const resolved = resolveCommissionRule(this.commissionRules, {
+      providerId: u.id,
+      cityId: u.partnerProfile.cityId,
+      category: null,
+    });
+    if (safeProvider.partnerProfile) {
+      safeProvider.partnerProfile.effectiveCommission = resolved;
+    }
+
+    const jobs = this.bookings.filter((b) => b.assignedPartnerId === partnerId);
+    const jobIds = new Set(jobs.map((b) => b.id));
+    const reviews = this.adminReviews.filter((r) => r.partnerId === partnerId);
+    const complaints = this.complaints.filter((c) => c.bookingId !== null && jobIds.has(c.bookingId));
+    const earnings = this.providerEarnings.filter((e) => e.providerId === partnerId);
+    const cashLiabilities = this.cashLiabilities.filter((l) => l.providerId === partnerId);
+    const cashCollections = this.cashCollections.filter((c) => c.providerId === partnerId);
+    const payoutRequests = this.providerPayoutRequests.filter((r) => r.providerId === partnerId);
+    const payouts = this.providerPayouts.filter((p) => p.providerId === partnerId);
+    const approvalHistory = this.providerApprovalHistory.filter((h) => h.providerId === partnerId);
+    const activityLogs = this.logs.filter((l) => (l.entityType === 'partner' && l.entityId === partnerId) || (l.entityType === 'provider_payout' && payouts.some((p) => p.id === l.entityId)));
+
+    return {
+      provider: safeProvider,
+      financialSummary: this.computeProviderFinancialSummary(partnerId),
+      approvalHistory,
+      jobs,
+      reviews,
+      complaints,
+      earnings,
+      cashLiabilities,
+      cashCollections,
+      payoutRequests,
+      payouts,
+      activityLogs,
+    };
+  }
+
+  // ---------- Phase 5: Reviews Moderation ----------
+  private recalculateProviderRating(partnerId: number | null) {
+    if (!partnerId) return;
+    const partner = this.users.find((u) => u.id === partnerId && u.role === 'partner');
+    if (!partner?.partnerProfile) return;
+    const approved = this.adminReviews.filter((r) => r.partnerId === partnerId && r.moderationStatus === 'approved');
+    if (approved.length === 0) {
+      partner.partnerProfile.ratingAvg = 0;
+      partner.partnerProfile.ratingCount = 0;
+      return;
+    }
+    const avg = approved.reduce((sum, r) => sum + r.rating, 0) / approved.length;
+    partner.partnerProfile.ratingAvg = Math.round(avg * 10) / 10;
+    partner.partnerProfile.ratingCount = approved.length;
+  }
+
+  addReview(customer: SafeUser, bookingId: number, rating: number, comment: string): AdminReviewRecord {
+    const booking = this.bookings.find((b) => b.id === bookingId && b.customerId === customer.id);
+    if (!booking) throw new Error('Booking not found.');
+    if (booking.status !== 'Completed') throw new Error('You can review a service only after it is completed.');
+    if (booking.review || this.adminReviews.some((r) => r.bookingId === bookingId)) {
+      throw new Error('Review already submitted for this booking.');
+    }
+    const now = formatDateISO();
+    const rec: AdminReviewRecord = {
+      id: this.nextId.review++,
+      bookingId: booking.id,
+      bookingCode: booking.bookingCode,
+      serviceId: booking.serviceId,
+      serviceName: booking.serviceName,
+      cityId: booking.cityId,
+      cityName: booking.cityName,
+      customerId: customer.id,
+      customerName: customer.fullName,
+      partnerId: booking.assignedPartnerId,
+      providerName: booking.assignedPartnerName || 'Provider',
+      rating,
+      comment: comment.trim(),
+      moderationStatus: 'pending',
+      adminRemarks: '',
+      moderatedByName: null,
+      moderatedAt: null,
+      createdAt: now,
+      history: [],
+    };
+    this.adminReviews.unshift(rec);
+    booking.review = {
+      rating,
+      comment: comment.trim(),
+      moderationStatus: 'pending',
+      createdAt: now,
+    };
+    return rec;
+  }
+
+  listPartnerReviews(partnerId: number) {
+    return this.adminReviews
+      .filter((r) => r.partnerId === partnerId && r.moderationStatus === 'approved')
+      .map((r) => ({
+        bookingCode: r.bookingCode,
+        serviceName: r.serviceName,
+        customerName: r.customerName,
+        rating: r.rating,
+        comment: r.comment,
+        createdAt: r.createdAt,
+      }));
+  }
+
+  listReviewsForAdmin(scopedCityId?: number | null): AdminReviewRecord[] {
+    return this.adminReviews.filter((r) => (!scopedCityId ? true : r.cityId === scopedCityId));
+  }
+
+  moderateReview(
+    actor: SafeUser,
+    reviewId: number,
+    action: 'approve' | 'hide' | 'reject',
+    remarks: string
+  ): AdminReviewRecord {
+    const rev = this.adminReviews.find((r) => r.id === reviewId);
+    if (!rev) throw new Error('Review not found.');
+    if (actor.role === 'city_admin' && rev.cityId !== actor.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Review belongs to another city.');
+    }
+    const prev = rev.moderationStatus;
+    const nextStatus: ReviewModerationStatus =
+      action === 'approve' ? 'approved' : action === 'hide' ? 'hidden' : 'rejected';
+    const now = formatDateISO();
+    rev.moderationStatus = nextStatus;
+    rev.adminRemarks = remarks.trim();
+    rev.moderatedByName = actor.fullName;
+    rev.moderatedAt = now;
+    rev.history.unshift({
+      id: this.nextId.reviewHistory++,
+      reviewId: rev.id,
+      previousStatus: prev,
+      action,
+      newStatus: nextStatus,
+      moderatorId: actor.id,
+      moderatorName: actor.fullName,
+      remarks: remarks.trim(),
+      createdAt: now,
+    });
+    const booking = this.bookings.find((b) => b.id === rev.bookingId);
+    if (booking?.review) {
+      booking.review.moderationStatus = nextStatus;
+    }
+    this.recalculateProviderRating(rev.partnerId);
+    this.addLog(
+      actor.id,
+      actor.fullName,
+      'REVIEW_MODERATED',
+      'review',
+      rev.id,
+      `Review #${rev.id} (${rev.bookingCode}) ${prev} → ${nextStatus}${remarks ? `: ${remarks}` : ''}`
+    );
+    return rev;
+  }
+
+  // ---------- Phase 6 & 7: Finance, Cash Collections, Payout Requests & Area Manager Commissions ----------
+  computeProviderFinancialSummary(providerId: number): ProviderFinancialSummary {
+    const provider = this.users.find((u) => u.id === providerId && u.role === 'partner');
+    const earnings = this.providerEarnings.filter((e) => e.providerId === providerId);
+    const grossBookingValue = roundCurrency(earnings.reduce((s, e) => s + e.grossAmount, 0));
+    const totalPlatformCommission = roundCurrency(earnings.reduce((s, e) => s + e.platformCommission, 0));
+    const totalProviderShare = roundCurrency(earnings.reduce((s, e) => s + e.providerEarning, 0));
+
+    const upiEarnings = earnings.filter((e) => e.customerPaymentMode === 'upi_platform');
+    const upiPlatformShare = roundCurrency(upiEarnings.reduce((s, e) => s + e.providerEarning, 0));
+    const cashCollectedDirectShare = roundCurrency(
+      earnings.filter((e) => e.customerPaymentMode === 'cash_provider').reduce((s, e) => s + e.providerEarning, 0)
+    );
+    const pendingCustomerSettlementShare = roundCurrency(
+      earnings.filter((e) => !e.customerPaymentMode || e.customerPaymentMode === 'unsettled').reduce((s, e) => s + e.providerEarning, 0)
+    );
+
+    const upiRemainingUnpaid = roundCurrency(
+      upiEarnings.reduce((sum, e) => {
+        const settled = e.settledAmount ?? (e.paymentStatus === 'Paid' ? e.providerEarning : 0);
+        return sum + Math.max(0, e.providerEarning - settled);
+      }, 0)
+    );
+
+    const paidOutTotal = roundCurrency(
+      this.providerPayouts.filter((p) => p.providerId === providerId).reduce((s, p) => s + p.amount, 0)
+    );
+    const lockedInRequests = roundCurrency(
+      this.providerPayoutRequests
+        .filter((r) => r.providerId === providerId && (r.status === 'Pending' || r.status === 'Approved' || r.status === 'Processing'))
+        .reduce((s, r) => s + r.requestedAmount, 0)
+    );
+    const outstandingCashLiability = roundCurrency(
+      this.cashLiabilities
+        .filter((l) => l.providerId === providerId && (l.status === 'outstanding' || l.status === 'partially_collected'))
+        .reduce((s, l) => s + l.remainingDue, 0)
+    );
+    const cashCollectedFromProvider = roundCurrency(
+      this.cashCollections.filter((c) => c.providerId === providerId && c.status === 'confirmed').reduce((s, c) => s + c.amount, 0)
+    );
+
+    const availableBalance = Math.max(
+      0,
+      roundCurrency(upiRemainingUnpaid - outstandingCashLiability - lockedInRequests)
+    );
+
+    return {
+      providerId,
+      providerName: provider?.fullName || 'Provider',
+      cityId: provider?.partnerProfile?.cityId ?? null,
+      cityName: provider?.partnerProfile?.cityName ?? null,
+      completedBookingsCount: earnings.length,
+      grossBookingValue,
+      totalPlatformCommission,
+      totalProviderShare,
+      upiPlatformShare,
+      cashCollectedDirectShare,
+      pendingCustomerSettlementShare,
+      paidOutTotal,
+      lockedInRequests,
+      outstandingCashLiability,
+      cashCollectedFromProvider,
+      availableBalance,
+    };
+  }
+
+  private accrueManagerCommissionIfEligible(earningId: number): ManagerCommissionLedgerRecord | null {
+    const earning = this.providerEarnings.find((e) => e.id === earningId);
+    if (!earning || !earning.cityId) return null;
+    if (earning.platformFeeStatus !== 'collected' || earning.platformCommission <= 0) return null;
+    const booking = this.bookings.find((b) => b.id === earning.bookingId);
+    if (!booking || booking.status !== 'Completed') return null;
+
+    // Prevent duplicate accrual for the same booking
+    if (this.managerLedger.some((m) => m.bookingId === earning.bookingId)) return null;
+
+    const cityAdmin = this.cityAdmins.find((ca) => ca.cityId === earning.cityId && ca.isActive);
+    if (!cityAdmin) return null;
+
+    const rate = this.getEffectiveManagerRate(cityAdmin);
+    if (rate <= 0) return null;
+
+    const managerCommission = roundCurrency((earning.platformCommission * rate) / 100);
+    if (managerCommission <= 0) return null;
+
+    const now = formatDateISO();
+    const rec: ManagerCommissionLedgerRecord = {
+      id: this.nextId.managerLedger++,
+      cityAdminId: cityAdmin.id,
+      managerUserId: cityAdmin.userId,
+      managerName: cityAdmin.fullName,
+      cityId: earning.cityId,
+      cityName: earning.cityName || cityAdmin.cityName,
+      bookingId: earning.bookingId,
+      bookingCode: earning.bookingCode,
+      serviceName: earning.serviceName,
+      earningId: earning.id,
+      ledgerMonth: (earning.platformFeeSettledAt || booking.updatedAt || now).slice(0, 7),
+      platformCommissionBase: earning.platformCommission,
+      managerPercent: rate,
+      managerCommission,
+      settledAmount: 0,
+      remainingPayable: managerCommission,
+      status: 'payable',
+      settlementId: null,
+      createdAt: now,
+    };
+    this.managerLedger.unshift(rec);
+    return rec;
+  }
+
+  recordCashCollection(
+    actor: SafeUser,
+    input: {
+      providerId: number;
+      amount: number;
+      paymentMethod: 'cash' | 'upi' | 'bank_transfer';
+      receiptNumber: string;
+      receiptUrl: string;
+      notes: string;
+      liabilityIds?: number[];
+    }
+  ): ProviderCashCollectionRecord {
+    const provider = this.users.find((u) => u.id === input.providerId && u.role === 'partner');
+    if (!provider || !provider.partnerProfile) throw new Error('Provider not found.');
+    if (actor.role === 'city_admin' && provider.partnerProfile.cityId !== actor.cityAdminProfile?.cityId) {
+      throw new Error('Forbidden: Provider belongs to another city.');
+    }
+    const cleanAmount = roundCurrency(input.amount);
+    if (cleanAmount <= 0) throw new Error('Collection amount must be greater than zero.');
+    if (input.receiptNumber.trim().length < 3) throw new Error('Receipt / reference number is required.');
+    if (!input.receiptUrl.trim()) throw new Error('Uploaded payment receipt proof is required.');
+
+    let openLiabs = this.cashLiabilities
+      .filter((l) => l.providerId === input.providerId && l.remainingDue > 0)
+      .sort((a, b) => a.id - b.id);
+    if (input.liabilityIds && input.liabilityIds.length > 0) {
+      openLiabs = openLiabs.filter((l) => input.liabilityIds!.includes(l.id));
+    }
+    const totalDue = roundCurrency(openLiabs.reduce((s, l) => s + l.remainingDue, 0));
+    if (totalDue <= 0) throw new Error('No outstanding cash commission liabilities found for this provider.');
+    if (cleanAmount > totalDue + 0.01) {
+      throw new Error(`Collected amount ₹${cleanAmount} exceeds outstanding platform commission liability ₹${totalDue}.`);
+    }
+
+    const now = formatDateISO();
+    const affectedBookingCodes: string[] = [];
+    const collection: ProviderCashCollectionRecord = {
+      id: this.nextId.cashCollection++,
+      providerId: provider.id,
+      providerName: provider.fullName,
+      cityId: provider.partnerProfile.cityId,
+      cityName: provider.partnerProfile.cityName,
+      collectedById: actor.id,
+      collectedByName: actor.fullName,
+      amount: cleanAmount,
+      paymentMethod: input.paymentMethod,
+      receiptNumber: input.receiptNumber.trim(),
+      receiptUrl: input.receiptUrl.trim(),
+      status: 'confirmed',
+      notes: input.notes.trim(),
+      bookingCodes: affectedBookingCodes,
+      collectedAt: now,
+    };
+
+    let remainingToAllocate = cleanAmount;
+    for (const liab of openLiabs) {
+      if (remainingToAllocate <= 0.009) break;
+      const alloc = roundCurrency(Math.min(liab.remainingDue, remainingToAllocate));
+      liab.amountCollected = roundCurrency(liab.amountCollected + alloc);
+      liab.remainingDue = roundCurrency(Math.max(0, liab.platformCommissionDue - liab.amountCollected));
+      liab.status = liab.remainingDue <= 0.01 ? 'settled' : 'partially_collected';
+      liab.lastCollectionId = collection.id;
+      affectedBookingCodes.push(liab.bookingCode);
+      remainingToAllocate = roundCurrency(remainingToAllocate - alloc);
+
+      if (liab.status === 'settled') {
+        const earning = this.providerEarnings.find((e) => e.id === liab.earningId);
+        if (earning) {
+          earning.platformFeeStatus = 'collected';
+          earning.platformFeeSettledAt = now;
+          earning.cashCollectionId = collection.id;
+          earning.commissionStatus = 'Settled';
+          this.accrueManagerCommissionIfEligible(earning.id);
+        }
+      }
+    }
+
+    this.cashCollections.unshift(collection);
+    this.pushNotification(
+      provider.id,
+      'Cash Commission Collection Recorded',
+      `₹${cleanAmount} platform commission collected (${input.paymentMethod.toUpperCase()}, Receipt: ${collection.receiptNumber}).`,
+      provider.partnerProfile.cityId
+    );
+    this.addLog(
+      actor.id,
+      actor.fullName,
+      'PROVIDER_CASH_COLLECTED',
+      'provider_cash_collection',
+      collection.id,
+      `${provider.fullName}: ₹${cleanAmount} (${collection.receiptNumber})`
+    );
+    return collection;
+  }
+
+  setCityManagerCommissionRate(superAdmin: SafeUser, cityId: number, commissionPercent: number): CityManagerRateConfig {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can configure Area Manager commission rates.');
+    const city = this.cities.find((c) => c.id === cityId);
+    if (!city) throw new Error('City not found.');
+    const pct = roundCurrency(commissionPercent);
+    if (pct < 0 || pct > 50) throw new Error('Manager commission rate must be between 0% and 50%.');
+    const now = formatDateISO();
+    this.cityManagerRates.set(cityId, { commissionPercent: pct, updatedAt: now });
+    for (const ca of this.cityAdmins) {
+      if (ca.cityId === cityId) {
+        ca.effectiveCommissionRate = this.getEffectiveManagerRate(ca);
+        const u = this.users.find((x) => x.id === ca.userId);
+        if (u?.cityAdminProfile) u.cityAdminProfile.effectiveCommissionRate = ca.effectiveCommissionRate;
+      }
+    }
+    this.addLog(superAdmin.id, superAdmin.fullName, 'CITY_MANAGER_RATE_UPDATED', 'city', cityId, `${city.name} manager default commission set to ${pct}%`);
+    return { cityId: city.id, cityName: city.name, commissionPercent: pct, updatedAt: now };
+  }
+
+  setManagerCommissionRate(superAdmin: SafeUser, cityAdminId: number, commissionPercent: number | null): CityAdminRecord {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can configure Area Manager commission rates.');
+    if (commissionPercent !== null && (commissionPercent < 0 || commissionPercent > 50)) {
+      throw new Error('Manager commission rate must be between 0% and 50%.');
+    }
+    return this.updateCityAdmin(superAdmin, cityAdminId, { commissionRate: commissionPercent });
+  }
+
+  recordManagerCommissionSettlement(
+    superAdmin: SafeUser,
+    input: {
+      cityAdminId: number;
+      amount: number;
+      paymentMethod: PayoutMethod;
+      paymentReference: string;
+      receiptUrl: string;
+      notes: string;
+    }
+  ): ManagerCommissionSettlementRecord {
+    if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can settle Area Manager commissions.');
+    const ca = this.cityAdmins.find((c) => c.id === input.cityAdminId);
+    if (!ca) throw new Error('Area Manager not found.');
+    const amount = roundCurrency(input.amount);
+    if (amount <= 0) throw new Error('Settlement amount must be greater than zero.');
+    if (input.paymentReference.trim().length < 4) throw new Error('Valid payment reference is required.');
+    if (!input.receiptUrl.trim()) throw new Error('Payment receipt upload is required to confirm manager settlement.');
+
+    const openRows = this.managerLedger
+      .filter((m) => m.cityAdminId === ca.id && m.remainingPayable > 0)
+      .sort((a, b) => a.id - b.id);
+    const totalPayable = roundCurrency(openRows.reduce((s, r) => s + r.remainingPayable, 0));
+    if (totalPayable <= 0) throw new Error('No unsettled manager commission balance found.');
+    if (amount > totalPayable + 0.01) {
+      throw new Error(`Settlement amount ₹${amount} exceeds payable balance ₹${totalPayable}.`);
+    }
+
+    const now = formatDateISO();
+    const settlement: ManagerCommissionSettlementRecord = {
+      id: this.nextId.managerSettlement++,
+      cityAdminId: ca.id,
+      managerUserId: ca.userId,
+      managerName: ca.fullName,
+      cityId: ca.cityId,
+      cityName: ca.cityName,
+      amount,
+      paymentMethod: input.paymentMethod,
+      paymentReference: input.paymentReference.trim(),
+      receiptUrl: input.receiptUrl.trim(),
+      confirmedById: superAdmin.id,
+      confirmedByName: superAdmin.fullName,
+      notes: input.notes.trim(),
+      settledAt: now,
+    };
+
+    let rem = amount;
+    for (const row of openRows) {
+      if (rem <= 0.009) break;
+      const alloc = roundCurrency(Math.min(row.remainingPayable, rem));
+      row.settledAmount = roundCurrency(row.settledAmount + alloc);
+      row.remainingPayable = roundCurrency(Math.max(0, row.managerCommission - row.settledAmount));
+      row.status = row.remainingPayable <= 0.01 ? 'settled' : 'partially_settled';
+      row.settlementId = settlement.id;
+      rem = roundCurrency(rem - alloc);
+    }
+
+    this.managerSettlements.unshift(settlement);
+    this.pushNotification(
+      ca.userId,
+      'Manager Commission Settled',
+      `₹${amount} Area Manager commission paid via ${input.paymentMethod.toUpperCase()} (Ref: ${settlement.paymentReference}).`,
+      ca.cityId
+    );
+    this.addLog(
+      superAdmin.id,
+      superAdmin.fullName,
+      'MANAGER_COMMISSION_SETTLED',
+      'manager_commission_settlement',
+      settlement.id,
+      `${ca.fullName}: ₹${amount} (${settlement.paymentReference})`
+    );
+    return settlement;
+  }
+
+  submitPayoutRequest(
+    partner: SafeUser,
+    input: {
+      requestedAmount: number;
+      paymentMethod: 'upi' | 'bank_transfer';
+      payoutDestination: string;
+      providerNotes: string;
+    }
+  ): ProviderPayoutRequestRecord {
+    if (partner.role !== 'partner' || partner.partnerProfile?.approvalStatus !== 'approved') {
+      throw new Error('Only approved providers can submit withdrawal requests.');
+    }
+    const requestedAmount = roundCurrency(input.requestedAmount);
+    if (requestedAmount <= 0) throw new Error('Requested payout amount must be greater than zero.');
+    const summary = this.computeProviderFinancialSummary(partner.id);
+    if (requestedAmount > summary.availableBalance + 0.01) {
+      throw new Error(
+        `Requested amount ₹${requestedAmount} exceeds your available withdrawable balance of ₹${summary.availableBalance}.`
+      );
+    }
+    const now = formatDateISO();
+    const rec: ProviderPayoutRequestRecord = {
+      id: this.nextId.payoutRequest++,
+      providerId: partner.id,
+      providerName: partner.fullName,
+      providerPhone: partner.phone,
+      cityId: partner.partnerProfile.cityId,
+      cityName: partner.partnerProfile.cityName,
+      requestedAmount,
+      availableSnapshot: summary.availableBalance,
+      currentAvailableBalance: roundCurrency(Math.max(0, summary.availableBalance - requestedAmount)),
+      paymentMethod: input.paymentMethod,
+      payoutDestination: input.payoutDestination.trim(),
+      status: 'Pending',
+      providerNotes: input.providerNotes.trim(),
+      adminRemarks: '',
+      paymentReference: '',
+      receiptUrl: null,
+      reviewedByName: null,
+      reviewedAt: null,
+      paidByName: null,
+      paidAt: null,
+      payoutId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.providerPayoutRequests.unshift(rec);
+    this.addLog(
+      partner.id,
+      partner.fullName,
+      'PAYOUT_REQUEST_SUBMITTED',
+      'provider_payout_request',
+      rec.id,
+      `₹${requestedAmount} via ${input.paymentMethod.toUpperCase()}`
+    );
+    return rec;
+  }
+
+  processPayoutRequest(
+    superAdmin: SafeUser,
+    requestId: number,
+    action: 'approve' | 'processing' | 'mark_paid' | 'reject' | 'fail',
+    input: { adminRemarks?: string; paymentReference?: string; receiptUrl?: string }
+  ): ProviderPayoutRequestRecord {
+    if (superAdmin.role !== 'admin') {
+      throw new Error('Forbidden: Only Super Admin can approve, process, or mark provider payout requests as paid.');
+    }
+    const req = this.providerPayoutRequests.find((r) => r.id === requestId);
+    if (!req) throw new Error('Payout request not found.');
+    const now = formatDateISO();
+
+    if (action === 'approve') {
+      if (req.status !== 'Pending') throw new Error(`Cannot approve a request in ${req.status} state.`);
+      req.status = 'Approved';
+      req.reviewedByName = superAdmin.fullName;
+      req.reviewedAt = now;
+      if (input.adminRemarks) req.adminRemarks = input.adminRemarks.trim();
+    } else if (action === 'processing') {
+      if (req.status !== 'Pending' && req.status !== 'Approved') {
+        throw new Error(`Cannot mark processing from ${req.status} state.`);
+      }
+      req.status = 'Processing';
+      req.reviewedByName = req.reviewedByName || superAdmin.fullName;
+      req.reviewedAt = req.reviewedAt || now;
+      if (input.adminRemarks) req.adminRemarks = input.adminRemarks.trim();
+    } else if (action === 'reject') {
+      if (req.status !== 'Pending' && req.status !== 'Approved') {
+        throw new Error(`Cannot reject a request in ${req.status} state.`);
+      }
+      req.status = 'Rejected';
+      req.reviewedByName = superAdmin.fullName;
+      req.reviewedAt = now;
+      req.adminRemarks = (input.adminRemarks || '').trim();
+      this.pushNotification(
+        req.providerId,
+        'Payout Request Rejected',
+        `Your ₹${req.requestedAmount} withdrawal request was rejected.${req.adminRemarks ? ` Remarks: ${req.adminRemarks}` : ''}`,
+        req.cityId
+      );
+    } else if (action === 'fail') {
+      if (req.status !== 'Approved' && req.status !== 'Processing') {
+        throw new Error(`Cannot mark failed from ${req.status} state.`);
+      }
+      req.status = 'Failed';
+      req.adminRemarks = (input.adminRemarks || '').trim();
+      this.pushNotification(
+        req.providerId,
+        'Payout Transfer Failed',
+        `Your ₹${req.requestedAmount} payout attempt failed and funds were unlocked.${req.adminRemarks ? ` Details: ${req.adminRemarks}` : ''}`,
+        req.cityId
+      );
+    } else if (action === 'mark_paid') {
+      if (req.status !== 'Pending' && req.status !== 'Approved' && req.status !== 'Processing') {
+        throw new Error(`Cannot mark paid from ${req.status} state.`);
+      }
+      const cleanRef = (input.paymentReference || '').trim();
+      const cleanReceipt = (input.receiptUrl || '').trim();
+      if (cleanRef.length < 4) {
+        throw new Error('A valid payment transaction reference (UTR / NEFT / UPI Ref) is required to mark a payout Paid.');
+      }
+      if (!cleanReceipt) {
+        throw new Error('Uploaded payment proof / receipt is required to mark a payout Paid.');
+      }
+
+      // Verify remaining available balance (excluding this locked request itself!)
+      const currentSummary = this.computeProviderFinancialSummary(req.providerId);
+      const maxAllowed = roundCurrency(currentSummary.availableBalance + req.requestedAmount);
+      if (req.requestedAmount > maxAllowed + 0.01) {
+        throw new Error(
+          `Cannot mark paid: ₹${req.requestedAmount} exceeds provider's eligible withdrawable balance ₹${maxAllowed} (due to cash commission liability).`
+        );
+      }
+
+      const payout: ProviderPayoutRecord = {
+        id: this.nextId.payout++,
+        providerId: req.providerId,
+        providerName: req.providerName,
+        cityId: req.cityId,
+        cityName: req.cityName,
+        amount: req.requestedAmount,
+        paymentMethod: req.paymentMethod,
+        paymentReference: cleanRef,
+        receiptUrl: cleanReceipt,
+        confirmedByName: superAdmin.fullName,
+        notes: (input.adminRemarks || req.providerNotes || 'Payout request settled').trim(),
+        paidAt: now,
+      };
+      this.providerPayouts.unshift(payout);
+
+      // Settle eligible UPI platform earnings FIFO up to req.requestedAmount
+      const eligibleEarnings = this.providerEarnings
+        .filter((e) => e.providerId === req.providerId && e.customerPaymentMode === 'upi_platform')
+        .sort((a, b) => a.id - b.id);
+      let rem = req.requestedAmount;
+      for (const earn of eligibleEarnings) {
+        if (rem <= 0.009) break;
+        const alreadySettled = earn.settledAmount ?? (earn.paymentStatus === 'Paid' ? earn.providerEarning : 0);
+        const unpaid = roundCurrency(Math.max(0, earn.providerEarning - alreadySettled));
+        if (unpaid <= 0.009) continue;
+        const alloc = roundCurrency(Math.min(unpaid, rem));
+        earn.settledAmount = roundCurrency(alreadySettled + alloc);
+        earn.payoutId = payout.id;
+        if (earn.settledAmount >= earn.providerEarning - 0.01) {
+          earn.paymentStatus = 'Paid';
+          earn.commissionStatus = 'Settled';
+          const legacyComm = this.commissions.find((c) => c.bookingId === earn.bookingId);
+          if (legacyComm) {
+            legacyComm.payoutStatus = 'Paid';
+            legacyComm.paidAt = now;
+          }
+        }
+        rem = roundCurrency(rem - alloc);
+      }
+
+      req.status = 'Paid';
+      req.paymentReference = cleanRef;
+      req.receiptUrl = cleanReceipt;
+      req.adminRemarks = (input.adminRemarks || req.adminRemarks || '').trim();
+      req.reviewedByName = req.reviewedByName || superAdmin.fullName;
+      req.reviewedAt = req.reviewedAt || now;
+      req.paidByName = superAdmin.fullName;
+      req.paidAt = now;
+      req.payoutId = payout.id;
+
+      this.pushNotification(
+        req.providerId,
+        'Withdrawal Paid',
+        `₹${req.requestedAmount} payout transferred via ${req.paymentMethod.toUpperCase()} (Ref: ${cleanRef}).`,
+        req.cityId
+      );
+    }
+
+    req.updatedAt = now;
+    this.addLog(
+      superAdmin.id,
+      superAdmin.fullName,
+      `PAYOUT_REQUEST_${action.toUpperCase()}`,
+      'provider_payout_request',
+      req.id,
+      `${req.providerName}: ₹${req.requestedAmount} → ${req.status}`
+    );
+    return req;
+  }
+
+  getPartnerFinanceSummary(partnerId: number) {
+    return {
+      summary: this.computeProviderFinancialSummary(partnerId),
+      earnings: this.providerEarnings.filter((e) => e.providerId === partnerId),
+      cashLiabilities: this.cashLiabilities.filter((l) => l.providerId === partnerId),
+      cashCollections: this.cashCollections.filter((c) => c.providerId === partnerId),
+      payoutRequests: this.providerPayoutRequests.filter((r) => r.providerId === partnerId),
+      payouts: this.providerPayouts.filter((p) => p.providerId === partnerId),
+    };
+  }
+
+  private buildManagerFinancialSummaries(scopedCityAdminId?: number | null): ManagerFinancialSummary[] {
+    const admins = scopedCityAdminId ? this.cityAdmins.filter((c) => c.id === scopedCityAdminId) : this.cityAdmins;
+    return admins.map((ca) => {
+      const ledger = this.managerLedger.filter((m) => m.cityAdminId === ca.id);
+      const totalEarned = roundCurrency(ledger.reduce((s, r) => s + r.managerCommission, 0));
+      const totalSettled = roundCurrency(ledger.reduce((s, r) => s + r.settledAmount, 0));
+      const remainingPayable = roundCurrency(ledger.reduce((s, r) => s + r.remainingPayable, 0));
+      const monthMap = new Map<string, { month: string; bookingsCount: number; platformCommissionBase: number; earned: number; settled: number; remaining: number }>();
+      for (const row of ledger) {
+        const cur = monthMap.get(row.ledgerMonth) || { month: row.ledgerMonth, bookingsCount: 0, platformCommissionBase: 0, earned: 0, settled: 0, remaining: 0 };
+        cur.bookingsCount += 1;
+        cur.platformCommissionBase = roundCurrency(cur.platformCommissionBase + row.platformCommissionBase);
+        cur.earned = roundCurrency(cur.earned + row.managerCommission);
+        cur.settled = roundCurrency(cur.settled + row.settledAmount);
+        cur.remaining = roundCurrency(cur.remaining + row.remainingPayable);
+        monthMap.set(row.ledgerMonth, cur);
+      }
+      return {
+        cityAdminId: ca.id,
+        managerUserId: ca.userId,
+        managerName: ca.fullName,
+        email: ca.email,
+        phone: ca.phone,
+        cityId: ca.cityId,
+        cityName: ca.cityName,
+        configuredRate: ca.commissionRate,
+        cityDefaultRate: this.cityManagerRates.get(ca.cityId)?.commissionPercent ?? 0,
+        effectiveRate: this.getEffectiveManagerRate(ca),
+        isActive: ca.isActive,
+        totalEarned,
+        totalSettled,
+        remainingPayable,
+        monthlyBreakdown: Array.from(monthMap.values()).sort((a, b) => b.month.localeCompare(a.month)),
+      };
+    });
+  }
+
+  getManagerFinanceSelf(cityAdminUser: SafeUser) {
+    const ca = this.cityAdmins.find((c) => c.userId === cityAdminUser.id);
+    if (!ca) return { summary: null, ledger: [], settlements: [] };
+    return {
+      summary: this.buildManagerFinancialSummaries(ca.id)[0] || null,
+      ledger: this.managerLedger.filter((m) => m.cityAdminId === ca.id),
+      settlements: this.managerSettlements.filter((s) => s.cityAdminId === ca.id),
+    };
+  }
+
+  getFinanceOverview(actor: SafeUser): FinanceDashboardOverview {
+    const scopedCityId = actor.role === 'city_admin' ? (actor.cityAdminProfile?.cityId ?? -1) : null;
+    const earnings = scopedCityId ? this.providerEarnings.filter((e) => e.cityId === scopedCityId) : this.providerEarnings;
+    const payouts = scopedCityId ? this.providerPayouts.filter((p) => p.cityId === scopedCityId) : this.providerPayouts;
+    const cashLiabilities = scopedCityId ? this.cashLiabilities.filter((l) => l.cityId === scopedCityId) : this.cashLiabilities;
+    const cashCollections = scopedCityId ? this.cashCollections.filter((c) => c.cityId === scopedCityId) : this.cashCollections;
+    const payoutRequests = (scopedCityId ? this.providerPayoutRequests.filter((r) => r.cityId === scopedCityId) : this.providerPayoutRequests).map((r) => ({
+      ...r,
+      currentAvailableBalance: this.computeProviderFinancialSummary(r.providerId).availableBalance,
+    }));
+
+    const partnerIds = this.users
+      .filter((u) => u.role === 'partner' && (!scopedCityId || u.partnerProfile?.cityId === scopedCityId))
+      .map((u) => u.id);
+    const providerSummaries = partnerIds.map((pid) => this.computeProviderFinancialSummary(pid));
+
+    const selfCa = actor.role === 'city_admin' ? this.cityAdmins.find((c) => c.userId === actor.id) : null;
+    const managerLedger = actor.role === 'city_admin'
+      ? this.managerLedger.filter((m) => m.cityAdminId === selfCa?.id)
+      : this.managerLedger;
+    const managerSettlements = actor.role === 'city_admin'
+      ? this.managerSettlements.filter((s) => s.cityAdminId === selfCa?.id)
+      : this.managerSettlements;
+    const managerSummaries = actor.role === 'city_admin'
+      ? (selfCa ? this.buildManagerFinancialSummaries(selfCa.id) : [])
+      : this.buildManagerFinancialSummaries(null);
+
+    const cityManagerRates: CityManagerRateConfig[] = (scopedCityId ? this.cities.filter((c) => c.id === scopedCityId) : this.cities).map((c) => {
+      const cfg = this.cityManagerRates.get(c.id);
+      return {
+        cityId: c.id,
+        cityName: c.name,
+        commissionPercent: cfg?.commissionPercent ?? 0,
+        updatedAt: cfg?.updatedAt ?? null,
+      };
+    });
+
+    const monthlyMap = new Map<string, { month: string; bookingsCount: number; bookingValue: number; platformCommission: number; providerEarnings: number; providerPayouts: number; cashCollected: number; managerCommission: number }>();
+    const yearlyMap = new Map<string, { year: string; bookingsCount: number; bookingValue: number; platformCommission: number; providerEarnings: number; providerPayouts: number; cashCollected: number; managerCommission: number }>();
+
+    const ensureMonth = (m: string) => {
+      if (!monthlyMap.has(m)) monthlyMap.set(m, { month: m, bookingsCount: 0, bookingValue: 0, platformCommission: 0, providerEarnings: 0, providerPayouts: 0, cashCollected: 0, managerCommission: 0 });
+      return monthlyMap.get(m)!;
+    };
+    const ensureYear = (y: string) => {
+      if (!yearlyMap.has(y)) yearlyMap.set(y, { year: y, bookingsCount: 0, bookingValue: 0, platformCommission: 0, providerEarnings: 0, providerPayouts: 0, cashCollected: 0, managerCommission: 0 });
+      return yearlyMap.get(y)!;
+    };
+
+    for (const e of earnings) {
+      const m = e.createdAt.slice(0, 7);
+      const y = e.createdAt.slice(0, 4);
+      const mr = ensureMonth(m);
+      const yr = ensureYear(y);
+      mr.bookingsCount += 1;
+      mr.bookingValue = roundCurrency(mr.bookingValue + e.grossAmount);
+      mr.platformCommission = roundCurrency(mr.platformCommission + e.platformCommission);
+      mr.providerEarnings = roundCurrency(mr.providerEarnings + e.providerEarning);
+      yr.bookingsCount += 1;
+      yr.bookingValue = roundCurrency(yr.bookingValue + e.grossAmount);
+      yr.platformCommission = roundCurrency(yr.platformCommission + e.platformCommission);
+      yr.providerEarnings = roundCurrency(yr.providerEarnings + e.providerEarning);
+    }
+    for (const p of payouts) {
+      const mr = ensureMonth(p.paidAt.slice(0, 7));
+      const yr = ensureYear(p.paidAt.slice(0, 4));
+      mr.providerPayouts = roundCurrency(mr.providerPayouts + p.amount);
+      yr.providerPayouts = roundCurrency(yr.providerPayouts + p.amount);
+    }
+    for (const c of cashCollections.filter((x) => x.status === 'confirmed')) {
+      const mr = ensureMonth(c.collectedAt.slice(0, 7));
+      const yr = ensureYear(c.collectedAt.slice(0, 4));
+      mr.cashCollected = roundCurrency(mr.cashCollected + c.amount);
+      yr.cashCollected = roundCurrency(yr.cashCollected + c.amount);
+    }
+    for (const ml of managerLedger) {
+      const mr = ensureMonth(ml.ledgerMonth);
+      const yr = ensureYear(ml.ledgerMonth.slice(0, 4));
+      mr.managerCommission = roundCurrency(mr.managerCommission + ml.managerCommission);
+      yr.managerCommission = roundCurrency(yr.managerCommission + ml.managerCommission);
+    }
+
+    return {
+      totalCompletedBookingValue: roundCurrency(earnings.reduce((s, e) => s + e.grossAmount, 0)),
+      totalPlatformCommission: roundCurrency(earnings.reduce((s, e) => s + e.platformCommission, 0)),
+      settledPlatformCommission: roundCurrency(earnings.filter((e) => e.platformFeeStatus === 'collected').reduce((s, e) => s + e.platformCommission, 0)),
+      unsettledPlatformCommission: roundCurrency(earnings.filter((e) => e.platformFeeStatus !== 'collected').reduce((s, e) => s + e.platformCommission, 0)),
+      totalProviderEarnings: roundCurrency(earnings.reduce((s, e) => s + e.providerEarning, 0)),
+      totalProviderPayouts: roundCurrency(payouts.reduce((s, p) => s + p.amount, 0)),
+      pendingPayoutLiabilities: roundCurrency(providerSummaries.reduce((s, p) => s + p.availableBalance, 0)),
+      lockedPayoutRequests: roundCurrency(payoutRequests.filter((r) => r.status === 'Pending' || r.status === 'Approved' || r.status === 'Processing').reduce((s, r) => s + r.requestedAmount, 0)),
+      totalCashCollected: roundCurrency(cashCollections.filter((c) => c.status === 'confirmed').reduce((s, c) => s + c.amount, 0)),
+      outstandingCashCollection: roundCurrency(cashLiabilities.filter((l) => l.status !== 'settled').reduce((s, l) => s + l.remainingDue, 0)),
+      totalManagerCommissionEarned: roundCurrency(managerLedger.reduce((s, m) => s + m.managerCommission, 0)),
+      totalManagerCommissionSettled: roundCurrency(managerLedger.reduce((s, m) => s + m.settledAmount, 0)),
+      remainingManagerCommissionPayable: roundCurrency(managerLedger.reduce((s, m) => s + m.remainingPayable, 0)),
+      monthlySummary: Array.from(monthlyMap.values()).sort((a, b) => b.month.localeCompare(a.month)),
+      yearlySummary: Array.from(yearlyMap.values()).sort((a, b) => b.year.localeCompare(a.year)),
+      providerSummaries,
+      cashLiabilities,
+      cashCollections,
+      payoutRequests,
+      cityManagerRates,
+      managerSummaries,
+      managerLedger,
+      managerSettlements,
+    };
+  }
+
+  // ---------- Upload Ownership & Secure File Access ----------
+  registerUploadedFile(uploaderId: number, uploadUrl: string, mimeType: string) {
+    this.uploadedFiles.set(uploadUrl, { uploaderId, mimeType, createdAt: formatDateISO() });
+  }
+
+  getUploadOwner(uploadUrl: string): number | null {
+    return this.uploadedFiles.get(uploadUrl)?.uploaderId ?? null;
   }
 
   checkUploadAccess(user: SafeUser, uploadUrl: string): 'allow' | 'deny' | 'unlinked' {
@@ -2866,9 +4249,9 @@ export class DemoDataStore {
       }
     }
 
-    // 3. Booking before/after photos
+    // 3. Booking before/after & media gallery photos
     const matchedBookings = this.bookings.filter(
-      (b) => b.beforePhotoUrl === uploadUrl || b.afterPhotoUrl === uploadUrl
+      (b) => b.beforePhotoUrl === uploadUrl || b.afterPhotoUrl === uploadUrl || (b.media || []).some((m) => m.photoUrl === uploadUrl)
     );
     if (matchedBookings.length > 0) {
       found = true;
@@ -2879,22 +4262,58 @@ export class DemoDataStore {
       }
     }
 
-    // 4. Partner profile photos
+    // 4. Partner profile & ID proof photos
     const matchedPartners = this.users.filter(
-      (u) => u.role === 'partner' && u.partnerProfile?.profilePhotoUrl === uploadUrl
+      (u) => u.role === 'partner' && (u.partnerProfile?.profilePhotoUrl === uploadUrl || u.partnerProfile?.idProofDocUrl === uploadUrl)
     );
     if (matchedPartners.length > 0) {
       found = true;
       for (const p of matchedPartners) {
         if (p.id === user.id) return 'allow';
-        if (p.partnerProfile?.approvalStatus === 'approved') return 'allow';
+        if (p.partnerProfile?.profilePhotoUrl === uploadUrl && p.partnerProfile?.approvalStatus === 'approved') return 'allow';
         if (isAllowedCity(p.partnerProfile?.cityId)) return 'allow';
       }
     }
 
-    // 5. Public catalog service images
+    // 5. Financial receipts (cash collections, payout requests, payouts, manager settlements)
+    const matchedCash = this.cashCollections.filter((c) => c.receiptUrl === uploadUrl);
+    if (matchedCash.length > 0) {
+      found = true;
+      for (const c of matchedCash) {
+        if (c.providerId === user.id || c.collectedById === user.id || isAllowedCity(c.cityId)) return 'allow';
+      }
+    }
+    const matchedPayoutReqs = this.providerPayoutRequests.filter((r) => r.receiptUrl === uploadUrl);
+    if (matchedPayoutReqs.length > 0) {
+      found = true;
+      for (const r of matchedPayoutReqs) {
+        if (r.providerId === user.id || isAllowedCity(r.cityId)) return 'allow';
+      }
+    }
+    const matchedPayouts = this.providerPayouts.filter((p) => p.receiptUrl === uploadUrl);
+    if (matchedPayouts.length > 0) {
+      found = true;
+      for (const p of matchedPayouts) {
+        if (p.providerId === user.id || isAllowedCity(p.cityId)) return 'allow';
+      }
+    }
+    const matchedMgrSettle = this.managerSettlements.filter((s) => s.receiptUrl === uploadUrl);
+    if (matchedMgrSettle.length > 0) {
+      found = true;
+      for (const s of matchedMgrSettle) {
+        if (s.managerUserId === user.id) return 'allow';
+      }
+    }
+
+    // 6. Public catalog service images
     if (this.services.some((s) => s.imageUrl === uploadUrl)) {
       return 'allow';
+    }
+
+    // 7. Persistent upload ownership
+    const ownerId = this.getUploadOwner(uploadUrl);
+    if (ownerId !== null) {
+      return ownerId === user.id ? 'allow' : 'deny';
     }
 
     return found ? 'deny' : 'unlinked';

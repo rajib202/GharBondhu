@@ -56,16 +56,16 @@ export const StatusLabel: React.FC<{ status: string }> = ({ status }) => {
   let tone = 'text-slate-700';
   let Icon = Clock;
 
-  if (['completed', 'paid', 'active', 'approved', 'verified', 'excellent', 'resolved', 'closed', 'launched', 'settled', 'available'].includes(s)) {
+  if (['completed', 'paid', 'active', 'approved', 'verified', 'excellent', 'resolved', 'closed', 'launched', 'settled', 'available', 'confirmed'].includes(s)) {
     tone = 'text-emerald-700';
     Icon = CheckCircle2;
-  } else if (['cancelled', 'rejected', 'suspended', 'urgent repair', 'unpaid', 'void', 'offline'].includes(s)) {
+  } else if (['cancelled', 'rejected', 'suspended', 'urgent repair', 'unpaid', 'void', 'offline', 'failed', 'hidden', 'outstanding'].includes(s)) {
     tone = 'text-rose-700';
     Icon = XCircle;
-  } else if (['pending', 'pending payment', 'verification pending', 'pending verification', 'needs attention', 'open', 'in review', 'busy', 'accrued'].includes(s)) {
+  } else if (['pending', 'pending payment', 'verification pending', 'pending verification', 'needs attention', 'open', 'in review', 'busy', 'accrued', 'partially_collected', 'partially_settled', 'unsettled'].includes(s)) {
     tone = 'text-amber-700';
     Icon = AlertCircle;
-  } else if (['confirmed', 'partner assigned', 'provider assigned', 'accepted', 'in progress', 'good', 'reviewed'].includes(s)) {
+  } else if (['confirmed', 'partner assigned', 'provider assigned', 'accepted', 'in progress', 'good', 'reviewed', 'processing', 'payable'].includes(s)) {
     tone = 'text-[#0F2342]';
     Icon = Clock;
   }

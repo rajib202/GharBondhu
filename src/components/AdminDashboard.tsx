@@ -16,13 +16,13 @@ import {
   Receipt,
   Repeat,
   ShieldCheck,
+  Star,
   Trash2,
   UserCog,
   Users,
   Wrench,
 } from 'lucide-react';
 import {
-  BOOKING_STATUS_FLOW,
   MARKETPLACE_CATEGORIES,
   type AdminActivityLogRecord,
   type AdminOverviewStats,
@@ -41,7 +41,6 @@ import {
   type InvoiceRecord,
   type PartnerApprovalStatus,
   type PartnerCommissionRecord,
-  type PayoutMethod,
   type PricingType,
   type PropertyRecord,
   type ProviderEarningRecord,
@@ -58,6 +57,10 @@ import {
 import { apiFetch, formatDateShort, formatDateTimeShort, formatINR } from '../lib/api.ts';
 import { PWAInstallButton } from '../lib/pwa.tsx';
 import { CreateInspectionForm, InspectionReportCard } from './InspectionReportView.tsx';
+import { AdminBookingsTab } from './admin/AdminBookingsTab.tsx';
+import { AdminFinanceTab } from './admin/AdminFinanceTab.tsx';
+import { AdminProvidersTab } from './admin/AdminProvidersTab.tsx';
+import { AdminReviewsTab } from './admin/AdminReviewsTab.tsx';
 import { BrandMark, DemoModeNotice, EmptyState, Modal, StatusLabel } from './ui/Primitives.tsx';
 
 type AdminTab =
@@ -72,9 +75,10 @@ type AdminTab =
   | 'city_pricing'
   | 'subscriptions'
   | 'inspections'
+  | 'reviews'
   | 'invoices'
   | 'commissions'
-  | 'payouts'
+  | 'finance'
   | 'area_requests'
   | 'complaints'
   | 'logs';
@@ -119,8 +123,7 @@ export const AdminDashboard: React.FC<{
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
 
-  // Booking filter & assignment
-  const [statusFilter, setStatusFilter] = useState<string>('All');
+  // Booking assignment
   const [assigningBooking, setAssigningBooking] = useState<BookingRecord | null>(null);
   const [selectedPartnerId, setSelectedPartnerId] = useState('');
   const [suggestions, setSuggestions] = useState<ProviderSuggestion[]>([]);
@@ -167,13 +170,6 @@ export const AdminDashboard: React.FC<{
   const [rulePercent, setRulePercent] = useState('20');
   const [ruleLabel, setRuleLabel] = useState('');
 
-  // Confirmed manual payout form
-  const [payoutProviderId, setPayoutProviderId] = useState('');
-  const [selectedEarningIds, setSelectedEarningIds] = useState<number[]>([]);
-  const [payoutMethod, setPayoutMethod] = useState<PayoutMethod>('upi');
-  const [payoutReference, setPayoutReference] = useState('');
-  const [payoutNotes, setPayoutNotes] = useState('');
-
   // Legacy location fix state
   const [legacyDrafts, setLegacyDrafts] = useState<Record<string, { cityId: string; areaId: string }>>({});
 
@@ -182,10 +178,14 @@ export const AdminDashboard: React.FC<{
   const canManagePricing =
     isSuperAdmin || Boolean(user.cityAdminProfile?.permissions.canManagePricing);
 
-  const showNotice = (msg: string) => {
+  const showNotice = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(''), 3500);
-  };
+  }, []);
+
+  const handleErrorMsg = useCallback((msg: string) => {
+    setError(msg);
+  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -286,22 +286,23 @@ export const AdminDashboard: React.FC<{
     }
   };
 
-  const handlePartnerApproval = async (
+  const handlePartnerApproval = useCallback(async (
     partnerId: number,
     status: PartnerApprovalStatus,
-    commissionRate?: number
+    commissionRate?: number,
+    remarks?: string
   ) => {
     try {
       await apiFetch(`/api/admin/partners/${partnerId}/approval`, {
         method: 'POST',
-        body: JSON.stringify({ status, commissionRate }),
+        body: JSON.stringify({ status, commissionRate, remarks }),
       });
       showNotice(`Provider updated to ${status}.`);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not update provider.');
     }
-  };
+  }, [loadData, showNotice]);
 
   const handleSaveService = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -501,32 +502,6 @@ export const AdminDashboard: React.FC<{
     }
   };
 
-  const handleRecordPayout = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!payoutProviderId || selectedEarningIds.length === 0) {
-      setError('Select a provider and at least one pending earning.');
-      return;
-    }
-    try {
-      await apiFetch('/api/admin/payouts', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerId: Number(payoutProviderId),
-          earningIds: selectedEarningIds,
-          paymentMethod: payoutMethod,
-          paymentReference: payoutReference.trim(),
-          notes: payoutNotes.trim(),
-        }),
-      });
-      setSelectedEarningIds([]);
-      setPayoutReference('');
-      setPayoutNotes('');
-      showNotice('Confirmed payout recorded and earnings marked Settled.');
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not record payout.');
-    }
-  };
 
   const handleAreaRequestStatus = async (id: number, status: ServiceAreaRequestStatus) => {
     try {
@@ -641,25 +616,16 @@ export const AdminDashboard: React.FC<{
       ...(canManagePricing ? [{ id: 'city_pricing' as const, label: 'City Pricing', icon: MapPin }] : []),
       { id: 'subscriptions', label: 'Subscriptions', icon: Repeat },
       { id: 'inspections', label: 'Inspections', icon: ClipboardCheck },
+      { id: 'reviews', label: 'Reviews', icon: Star },
       { id: 'invoices', label: 'Invoices & Payments', icon: Receipt },
       ...(isSuperAdmin ? [{ id: 'commissions' as const, label: 'Commission Rules', icon: Percent }] : []),
-      { id: 'payouts', label: 'Earnings & Payouts', icon: IndianRupee },
+      { id: 'finance', label: 'Finance & Payouts', icon: IndianRupee },
       { id: 'area_requests', label: 'Area Requests', icon: MapPin },
       { id: 'complaints', label: 'Complaints', icon: HelpCircle },
       { id: 'logs', label: 'Activity Logs', icon: Activity },
     ];
     return items;
   }, [isSuperAdmin, canManagePricing]);
-
-  const filteredBookings = (data?.bookings || []).filter(
-    (b) => statusFilter === 'All' || b.status === statusFilter
-  );
-
-  const pendingEarningsForSelectedProvider = useMemo(() => {
-    const pId = Number(payoutProviderId);
-    if (!pId) return [];
-    return (data?.providerEarnings || []).filter((e) => e.providerId === pId && e.paymentStatus === 'Pending');
-  }, [data?.providerEarnings, payoutProviderId]);
 
   const legacyProperties = (data?.properties || []).filter((p) => p.needsLocationReview || !p.cityId);
   const legacyBookings = (data?.bookings || []).filter((b) => b.needsLocationReview || !b.cityId);
@@ -796,6 +762,18 @@ export const AdminDashboard: React.FC<{
                       <button type="button" onClick={() => setTab('invoices')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
                         <p className="text-xs text-slate-500">Payments to Verify</p>
                         <p className="mt-1 font-display text-xl font-bold text-[#0F2342] tabular-nums">{data.stats.pendingPayments}</p>
+                      </button>
+                      <button type="button" onClick={() => setTab('reviews')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
+                        <p className="text-xs text-slate-500">Reviews Pending</p>
+                        <p className="mt-1 font-display text-xl font-bold text-[#EA580C] tabular-nums">{data.stats.pendingReviews ?? 0}</p>
+                      </button>
+                      <button type="button" onClick={() => setTab('finance')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
+                        <p className="text-xs text-slate-500">Payout Requests</p>
+                        <p className="mt-1 font-display text-xl font-bold text-[#0F2342] tabular-nums">{data.stats.pendingPayoutRequests ?? 0}</p>
+                      </button>
+                      <button type="button" onClick={() => setTab('finance')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
+                        <p className="text-xs text-slate-500">Cash Commission Due</p>
+                        <p className="mt-1 font-mono text-lg font-bold text-amber-700 tabular-nums">{formatINR(data.stats.outstandingCashCollection ?? 0)}</p>
                       </button>
                       <button type="button" onClick={() => setTab('area_requests')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
                         <p className="text-xs text-slate-500">Open Area Requests</p>
@@ -962,6 +940,7 @@ export const AdminDashboard: React.FC<{
                             <th className="px-5 py-3 font-semibold">Admin</th>
                             <th className="px-5 py-3 font-semibold">City Scope</th>
                             <th className="px-5 py-3 font-semibold">Permissions</th>
+                            <th className="px-5 py-3 font-semibold">Mgr Comm.</th>
                             <th className="px-5 py-3 font-semibold">Status</th>
                             <th className="px-5 py-3 font-semibold text-right">Actions</th>
                           </tr>
@@ -980,6 +959,9 @@ export const AdminDashboard: React.FC<{
                                   ca.permissions.canManagePricing && 'Pricing',
                                   ca.permissions.canManageComplaints && 'Complaints',
                                 ].filter(Boolean).join(', ') || 'View/Assign'}
+                              </td>
+                              <td className="px-5 py-3 font-mono text-xs text-[#0F2342]">
+                                {ca.effectiveCommissionRate ?? ca.commissionRate ?? 0}%
                               </td>
                               <td className="px-5 py-3"><StatusLabel status={ca.isActive ? 'Active' : 'Void'} /></td>
                               <td className="px-5 py-3 text-right space-x-2 whitespace-nowrap">
@@ -1008,140 +990,31 @@ export const AdminDashboard: React.FC<{
                 )}
 
                 {tab === 'bookings' && (
-                  <div className="space-y-4">
-                    <div className="flex flex-wrap gap-1.5 rounded-lg bg-slate-200/70 p-1 w-fit">
-                      {['All', ...BOOKING_STATUS_FLOW].map((st) => (
-                        <button
-                          key={st}
-                          type="button"
-                          onClick={() => setStatusFilter(st)}
-                          className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                            statusFilter === st ? 'bg-white text-[#0F2342] shadow-sm' : 'text-slate-600 hover:text-[#0F2342]'
-                          }`}
-                        >
-                          {st}
-                        </button>
-                      ))}
-                    </div>
-
-                    {filteredBookings.length === 0 ? (
-                      <EmptyState title="No bookings match this filter" description="Switch status tabs to inspect other requests." />
-                    ) : (
-                      <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                        <table className="w-full text-left text-sm">
-                          <thead className="bg-slate-50 text-xs text-slate-500">
-                            <tr>
-                              <th className="px-4 py-3 font-semibold">Code</th>
-                              <th className="px-4 py-3 font-semibold">Customer &amp; City</th>
-                              <th className="px-4 py-3 font-semibold">Service</th>
-                              <th className="px-4 py-3 font-semibold">Provider</th>
-                              <th className="px-4 py-3 font-semibold">Status</th>
-                              <th className="px-4 py-3 font-semibold text-right">Manage</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {filteredBookings.map((b) => (
-                              <tr key={b.id} className="hover:bg-slate-50/70">
-                                <td className="px-4 py-3 font-mono text-xs font-semibold text-[#0F2342]">
-                                  {b.bookingCode}
-                                  <div className="text-[11px] font-normal text-slate-400">{formatDateShort(b.preferredDate)}</div>
-                                </td>
-                                <td className="px-4 py-3">
-                                  <div className="font-semibold text-[#0F2342]">{b.customerName}</div>
-                                  <div className="text-xs text-slate-500">
-                                    {b.propertyLabel} · {b.serviceAreaName || b.propertyLocality}
-                                    {b.cityName ? `, ${b.cityName}` : ''}
-                                  </div>
-                                </td>
-                                <td className="px-4 py-3">
-                                  <div>{b.serviceName}</div>
-                                  <div className="font-mono text-xs text-slate-500">
-                                    {b.pricingType === 'quotation' && b.quotedAmount === 0 ? 'On quote' : formatINR(b.quotedAmount)}
-                                  </div>
-                                </td>
-                                <td className="px-4 py-3 text-xs text-slate-700">{b.assignedPartnerName || 'Unassigned'}</td>
-                                <td className="px-4 py-3"><StatusLabel status={b.status} /></td>
-                                <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => openAssignModal(b)}
-                                    className="rounded-md bg-[#0F2342] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#17325C]"
-                                  >
-                                    Assign
-                                  </button>
-                                  <select
-                                    value={b.status}
-                                    onChange={(e) => handleBookingStatus(b.id, e.target.value as BookingStatus)}
-                                    className="rounded-md border border-slate-300 px-2 py-1 text-xs"
-                                    aria-label="Update booking status"
-                                  >
-                                    {BOOKING_STATUS_FLOW.map((s) => (
-                                      <option key={s} value={s}>{s}</option>
-                                    ))}
-                                  </select>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
+                  <AdminBookingsTab
+                    bookings={data.bookings}
+                    cities={data.cities}
+                    services={data.services}
+                    partners={data.partners}
+                    earnings={data.providerEarnings}
+                    isSuperAdmin={isSuperAdmin}
+                    onOpenAssign={openAssignModal}
+                    onChangeStatus={handleBookingStatus}
+                    onRefresh={loadData}
+                    onNotify={showNotice}
+                    onError={handleErrorMsg}
+                  />
                 )}
 
                 {tab === 'partners' && (
-                  <div className="space-y-4">
-                    {data.partners.map((p) => (
-                      <div key={p.id} className="rounded-xl border border-slate-200 bg-white p-5 flex flex-wrap items-start justify-between gap-4">
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2.5">
-                            <h3 className="font-display text-base font-bold text-[#0F2342]">{p.fullName}</h3>
-                            <StatusLabel status={p.partnerProfile?.approvalStatus || 'pending'} />
-                            <StatusLabel status={p.partnerProfile?.availabilityStatus || 'available'} />
-                            {p.partnerProfile?.needsLocationReview && (
-                              <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">Needs Location Review</span>
-                            )}
-                          </div>
-                          <p className="text-xs text-slate-600">
-                            <strong>{p.partnerProfile?.cityName || 'Unassigned city'}</strong> · {p.partnerProfile?.primarySkill} · {p.partnerProfile?.experienceYears} yrs
-                            {p.partnerProfile?.ratingAvg ? ` · ★ ${p.partnerProfile.ratingAvg.toFixed(1)}` : ''}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            Areas: {p.partnerProfile?.serviceAreas?.map((a) => `${a.serviceAreaName} (${a.approvalStatus})`).join(', ') || p.partnerProfile?.serviceArea || '—'}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            {p.email} · {p.phone} · ID: {p.partnerProfile?.idProofType} (••••{p.partnerProfile?.idProofLast4}) ·{' '}
-                            {p.partnerProfile?.effectiveCommission
-                              ? `Effective Split: ${p.partnerProfile.effectiveCommission.providerPercent}% provider / ${p.partnerProfile.effectiveCommission.platformPercent}% platform (${p.partnerProfile.effectiveCommission.description})`
-                              : 'Effective Split: governed by active Commission Rules'}
-                          </p>
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handlePartnerApproval(p.id, 'approved')}
-                            className="rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800"
-                          >
-                            Approve
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handlePartnerApproval(p.id, 'rejected')}
-                            className="rounded-lg border border-rose-200 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50"
-                          >
-                            Reject
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handlePartnerApproval(p.id, 'suspended')}
-                            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                          >
-                            Suspend
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+                  <AdminProvidersTab
+                    partners={data.partners}
+                    cities={data.cities}
+                    isSuperAdmin={isSuperAdmin}
+                    onApproval={handlePartnerApproval}
+                    onRefresh={loadData}
+                    onNotify={showNotice}
+                    onError={handleErrorMsg}
+                  />
                 )}
 
                 {tab === 'customers' && (
@@ -1447,6 +1320,15 @@ export const AdminDashboard: React.FC<{
                   </div>
                 )}
 
+                {tab === 'reviews' && (
+                  <AdminReviewsTab
+                    cities={data.cities}
+                    onRefreshOverview={loadData}
+                    onNotify={showNotice}
+                    onError={handleErrorMsg}
+                  />
+                )}
+
                 {tab === 'invoices' && (
                   <div className="space-y-4">
                     {data.invoices.map((inv) => (
@@ -1596,149 +1478,16 @@ export const AdminDashboard: React.FC<{
                   </div>
                 )}
 
-                {tab === 'payouts' && (
-                  <div className="space-y-6">
-                    {isSuperAdmin && (
-                      <form onSubmit={handleRecordPayout} className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-                        <div>
-                          <h2 className="font-display text-base font-bold text-[#0F2342]">Record Confirmed Manual Provider Payout</h2>
-                          <p className="text-xs text-slate-500 mt-0.5">
-                            No payout is marked Settled without a verified bank transfer / UPI UTR / receipt reference.
-                          </p>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                          <select
-                            required
-                            value={payoutProviderId}
-                            onChange={(e) => {
-                              setPayoutProviderId(e.target.value);
-                              setSelectedEarningIds([]);
-                            }}
-                            className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                          >
-                            <option value="">Select provider...</option>
-                            {data.partners.map((p) => (
-                              <option key={p.id} value={p.id}>{p.fullName} ({p.partnerProfile?.cityName || '—'})</option>
-                            ))}
-                          </select>
-                          <select value={payoutMethod} onChange={(e) => setPayoutMethod(e.target.value as PayoutMethod)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">
-                            <option value="upi">UPI Transfer</option>
-                            <option value="bank_transfer">Bank Transfer (IMPS/NEFT)</option>
-                            <option value="cash">Cash Handover</option>
-                          </select>
-                          <input
-                            required
-                            minLength={4}
-                            value={payoutReference}
-                            onChange={(e) => setPayoutReference(e.target.value)}
-                            placeholder="Actual UTR / Transfer ID / Receipt #"
-                            className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
-                          />
-                        </div>
-                        {payoutProviderId && (
-                          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
-                            <p className="text-xs font-semibold text-[#0F2342]">Select Pending Earnings to Settle:</p>
-                            {pendingEarningsForSelectedProvider.length === 0 ? (
-                              <p className="text-xs text-slate-500">No pending accrued earnings for this provider.</p>
-                            ) : (
-                              pendingEarningsForSelectedProvider.map((e) => (
-                                <label key={e.id} className="flex items-center justify-between gap-3 text-xs cursor-pointer">
-                                  <span className="flex items-center gap-2">
-                                    <input
-                                      type="checkbox"
-                                      checked={selectedEarningIds.includes(e.id)}
-                                      onChange={(ev) =>
-                                        setSelectedEarningIds((prev) =>
-                                          ev.target.checked ? [...prev, e.id] : prev.filter((id) => id !== e.id)
-                                        )
-                                      }
-                                    />
-                                    <span className="font-mono">{e.bookingCode}</span>
-                                    <span>{e.serviceName}</span>
-                                  </span>
-                                  <span className="font-mono font-bold text-[#0F2342]">{formatINR(e.providerEarning)}</span>
-                                </label>
-                              ))
-                            )}
-                          </div>
-                        )}
-                        <input
-                          value={payoutNotes}
-                          onChange={(e) => setPayoutNotes(e.target.value)}
-                          placeholder="Optional settlement note"
-                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                        />
-                        <button
-                          type="submit"
-                          disabled={selectedEarningIds.length === 0}
-                          className="rounded-lg bg-emerald-700 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
-                        >
-                          Confirm Manual Payout
-                        </button>
-                      </form>
-                    )}
-
-                    <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                      <div className="px-5 py-3 border-b border-slate-200 font-display text-sm font-bold text-[#0F2342]">
-                        Provider Earnings Ledger
-                      </div>
-                      <table className="w-full text-left text-sm">
-                        <thead className="bg-slate-50 text-xs text-slate-500">
-                          <tr>
-                            <th className="px-4 py-3 font-semibold">Provider</th>
-                            <th className="px-4 py-3 font-semibold">Booking</th>
-                            <th className="px-4 py-3 font-semibold">Gross</th>
-                            <th className="px-4 py-3 font-semibold">Platform Fee</th>
-                            <th className="px-4 py-3 font-semibold">Provider Share</th>
-                            <th className="px-4 py-3 font-semibold">Status</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {data.providerEarnings.map((e) => (
-                            <tr key={e.id}>
-                              <td className="px-4 py-3">
-                                <div className="font-semibold text-[#0F2342]">{e.providerName}</div>
-                                <div className="text-[11px] text-slate-500">{e.cityName}</div>
-                              </td>
-                              <td className="px-4 py-3 font-mono text-xs">{e.bookingCode}</td>
-                              <td className="px-4 py-3 font-mono tabular-nums">{formatINR(e.grossAmount)}</td>
-                              <td className="px-4 py-3 font-mono tabular-nums text-slate-500">{formatINR(e.platformCommission)} ({e.platformPercent}%)</td>
-                              <td className="px-4 py-3 font-mono tabular-nums font-bold text-[#0F2342]">{formatINR(e.providerEarning)}</td>
-                              <td className="px-4 py-3"><StatusLabel status={e.commissionStatus} /></td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-
-                    <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                      <div className="px-5 py-3 border-b border-slate-200 font-display text-sm font-bold text-[#0F2342]">
-                        Confirmed Payouts History
-                      </div>
-                      <table className="w-full text-left text-sm">
-                        <thead className="bg-slate-50 text-xs text-slate-500">
-                          <tr>
-                            <th className="px-4 py-3 font-semibold">Date</th>
-                            <th className="px-4 py-3 font-semibold">Provider</th>
-                            <th className="px-4 py-3 font-semibold">Method</th>
-                            <th className="px-4 py-3 font-semibold">Reference</th>
-                            <th className="px-4 py-3 font-semibold">Amount</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {data.providerPayouts.map((po) => (
-                            <tr key={po.id}>
-                              <td className="px-4 py-3 font-mono text-xs">{formatDateShort(po.paidAt)}</td>
-                              <td className="px-4 py-3 font-semibold text-[#0F2342]">{po.providerName}</td>
-                              <td className="px-4 py-3 uppercase text-xs">{po.paymentMethod.replace('_', ' ')}</td>
-                              <td className="px-4 py-3 font-mono text-xs">{po.paymentReference}</td>
-                              <td className="px-4 py-3 font-mono font-bold text-emerald-700">{formatINR(po.amount)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
+                {tab === 'finance' && (
+                  <AdminFinanceTab
+                    isSuperAdmin={isSuperAdmin}
+                    partners={data.partners}
+                    providerEarnings={data.providerEarnings}
+                    providerPayouts={data.providerPayouts}
+                    onRefreshOverview={loadData}
+                    onNotify={showNotice}
+                    onError={handleErrorMsg}
+                  />
                 )}
 
                 {tab === 'area_requests' && (
@@ -2055,7 +1804,7 @@ export const AdminDashboard: React.FC<{
           { id: 'bookings', label: 'Bookings', icon: Briefcase },
           { id: 'partners', label: 'Providers', icon: ShieldCheck },
           { id: 'invoices', label: 'Invoices', icon: Receipt },
-          { id: 'payouts', label: 'Payouts', icon: IndianRupee },
+          { id: 'finance', label: 'Finance', icon: IndianRupee },
         ] as const).map((item) => {
           const Icon = item.icon;
           return (

@@ -69,7 +69,8 @@ export async function canUserAccessUpload(
   checkDbAccess: (
     actor: SafeUser,
     uploadUrl: string
-  ) => Promise<'allow' | 'deny' | 'unlinked'> | 'allow' | 'deny' | 'unlinked'
+  ) => Promise<'allow' | 'deny' | 'unlinked'> | 'allow' | 'deny' | 'unlinked',
+  checkUploadOwner?: (uploadUrl: string) => Promise<number | null> | number | null
 ): Promise<boolean> {
   const parsed = parsePrivateUploadUrl(rawUrl);
   if (!parsed.isUploadPath) return true;
@@ -79,7 +80,11 @@ export async function canUserAccessUpload(
   const decision = await checkDbAccess(user, normalizedUrl);
   if (decision === 'allow') return true;
   if (decision === 'unlinked') {
-    return getPendingUploadOwner(parsed.filename) === user.id;
+    if (getPendingUploadOwner(parsed.filename) === user.id) return true;
+    if (checkUploadOwner) {
+      const ownerId = await checkUploadOwner(normalizedUrl);
+      if (ownerId === user.id) return true;
+    }
   }
   return false;
 }

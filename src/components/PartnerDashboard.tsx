@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Briefcase,
+  Camera,
   ClipboardCheck,
+  Eye,
   IndianRupee,
   LogOut,
   MapPin,
@@ -10,6 +13,7 @@ import {
   Star,
   Upload,
   User,
+  Wallet,
 } from 'lucide-react';
 import type {
   BookingRecord,
@@ -20,11 +24,15 @@ import type {
   PartnerCommissionRecord,
   PricingType,
   ProviderAvailabilityStatus,
+  ProviderCashCollectionRecord,
+  ProviderCashLiabilityRecord,
   ProviderEarningRecord,
+  ProviderFinancialSummary,
   ProviderPayoutRecord,
+  ProviderPayoutRequestRecord,
   SafeUser,
 } from '../shared/types.ts';
-import { apiFetch, formatDateShort, formatINR, uploadSinglePhoto } from '../lib/api.ts';
+import { apiFetch, formatDateShort, formatDateTimeShort, formatINR, uploadSinglePhoto } from '../lib/api.ts';
 import { PWAInstallButton } from '../lib/pwa.tsx';
 import { CreateInspectionForm, InspectionReportCard } from './InspectionReportView.tsx';
 import { BrandMark, DemoModeNotice, EmptyState, Modal, SafeImage, StatusLabel, WhatsAppLink } from './ui/Primitives.tsx';
@@ -52,6 +60,15 @@ interface PartnerOverviewPayload {
   reviews: PartnerReviewRow[];
 }
 
+interface PartnerFinancePayload {
+  summary: ProviderFinancialSummary;
+  earnings: ProviderEarningRecord[];
+  cashLiabilities: ProviderCashLiabilityRecord[];
+  cashCollections: ProviderCashCollectionRecord[];
+  payoutRequests: ProviderPayoutRequestRecord[];
+  payouts: ProviderPayoutRecord[];
+}
+
 export const PartnerDashboard: React.FC<{
   user: SafeUser;
   catalog: CatalogResponse;
@@ -61,9 +78,11 @@ export const PartnerDashboard: React.FC<{
 }> = ({ user, catalog, onUserUpdated, onLogout, onHome }) => {
   const [tab, setTab] = useState<PartnerTab>('jobs');
   const [data, setData] = useState<PartnerOverviewPayload | null>(null);
+  const [finance, setFinance] = useState<PartnerFinancePayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
   // Complete job modal
   const [completingJob, setCompletingJob] = useState<BookingRecord | null>(null);
@@ -76,7 +95,22 @@ export const PartnerDashboard: React.FC<{
   const [rejectingJob, setRejectingJob] = useState<BookingRecord | null>(null);
   const [rejectReason, setRejectReason] = useState('');
 
+  // Withdrawal request form
+  const [withdrawAmount, setWithdrawAmount] = useState('');
+  const [withdrawMethod, setWithdrawMethod] = useState<'upi' | 'bank_transfer'>(
+    user.partnerProfile?.upiId ? 'upi' : 'bank_transfer'
+  );
+  const [withdrawDest, setWithdrawDest] = useState(
+    user.partnerProfile?.upiId ||
+      (user.partnerProfile?.bankAccountLast4
+        ? `${user.partnerProfile.bankAccountName || user.fullName} (••••${user.partnerProfile.bankAccountLast4}, ${user.partnerProfile.ifscCode})`
+        : '')
+  );
+  const [withdrawNotes, setWithdrawNotes] = useState('');
+  const [submittingWithdraw, setSubmittingWithdraw] = useState(false);
+
   // Profile form
+  const [businessName, setBusinessName] = useState(user.partnerProfile?.businessName || '');
   const [skill, setSkill] = useState(user.partnerProfile?.primarySkill || '');
   const [area, setArea] = useState(user.partnerProfile?.serviceArea || '');
   const [bio, setBio] = useState(user.partnerProfile?.bio || '');
@@ -101,6 +135,7 @@ export const PartnerDashboard: React.FC<{
   const syncDraftsFromProfile = useCallback(
     (profile: SafeUser) => {
       const pp = profile.partnerProfile;
+      setBusinessName(pp?.businessName || '');
       setSkill(pp?.primarySkill || '');
       setArea(pp?.serviceArea || '');
       setBio(pp?.bio || '');
@@ -126,10 +161,17 @@ export const PartnerDashboard: React.FC<{
     setLoading(true);
     setError('');
     try {
-      const res = await apiFetch<PartnerOverviewPayload>('/api/partner/overview');
+      const [res, fin] = await Promise.all([
+        apiFetch<PartnerOverviewPayload>('/api/partner/overview'),
+        apiFetch<PartnerFinancePayload>('/api/partner/finance'),
+      ]);
       setData(res);
+      setFinance(fin);
       onUserUpdated(res.profile);
       syncDraftsFromProfile(res.profile);
+      if (fin.summary.availableBalance > 0) {
+        setWithdrawAmount((prev) => prev || String(fin.summary.availableBalance));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load provider dashboard.');
     } finally {
@@ -206,12 +248,16 @@ export const PartnerDashboard: React.FC<{
   const handleCompleteJob = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!completingJob) return;
+    if (!beforeUrl || !afterUrl) {
+      setError('Both Before Work Photo and After Work Photo are mandatory before marking a job Completed.');
+      return;
+    }
     try {
       await apiFetch(`/api/partner/jobs/${completingJob.id}/status`, {
         method: 'POST',
         body: JSON.stringify({
           status: 'Completed',
-          note: 'Work completed with provider notes',
+          note: 'Work completed with verified Before & After photos',
           completionNotes,
           beforePhotoUrl: beforeUrl,
           afterPhotoUrl: afterUrl,
@@ -225,6 +271,35 @@ export const PartnerDashboard: React.FC<{
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not complete job.');
+    }
+  };
+
+  const handleSubmitWithdrawRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const amt = Number(withdrawAmount);
+    if (!amt || amt <= 0) {
+      setError('Enter a valid withdrawal amount.');
+      return;
+    }
+    setSubmittingWithdraw(true);
+    try {
+      await apiFetch('/api/partner/payout-requests', {
+        method: 'POST',
+        body: JSON.stringify({
+          requestedAmount: amt,
+          paymentMethod: withdrawMethod,
+          payoutDestination: withdrawDest.trim(),
+          providerNotes: withdrawNotes.trim(),
+        }),
+      });
+      setWithdrawNotes('');
+      setWithdrawAmount('');
+      showNotice('Withdrawal request submitted for Super Admin review.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not submit withdrawal request.');
+    } finally {
+      setSubmittingWithdraw(false);
     }
   };
 
@@ -261,7 +336,7 @@ export const PartnerDashboard: React.FC<{
     try {
       const res = await apiFetch<{ user: SafeUser }>('/api/auth/profile', {
         method: 'PUT',
-        body: JSON.stringify({ primarySkill: skill, serviceArea: area, bio }),
+        body: JSON.stringify({ businessName, primarySkill: skill, serviceArea: area, bio }),
       });
       onUserUpdated(res.user);
       showNotice('Provider profile updated.');
@@ -276,11 +351,12 @@ export const PartnerDashboard: React.FC<{
     );
   };
 
-  const earningsList = data?.earnings || [];
-  const totalGross = earningsList.reduce((s, e) => s + e.grossAmount, 0);
-  const totalEarned = earningsList.reduce((s, e) => s + e.providerEarning, 0);
-  const totalPlatformFee = earningsList.reduce((s, e) => s + e.platformCommission, 0);
-  const totalPaid = earningsList.filter((e) => e.paymentStatus === 'Paid').reduce((s, e) => s + e.providerEarning, 0);
+  const earningsList = finance?.earnings || data?.earnings || [];
+  const summary = finance?.summary;
+  const totalGross = summary?.grossBookingValue ?? earningsList.reduce((s, e) => s + e.grossAmount, 0);
+  const totalEarned = summary?.totalProviderShare ?? earningsList.reduce((s, e) => s + e.providerEarning, 0);
+  const totalPlatformFee = summary?.totalPlatformCommission ?? earningsList.reduce((s, e) => s + e.platformCommission, 0);
+  const availableBalance = summary?.availableBalance ?? 0;
 
   const assignedPropertyChoices = Array.from(
     new Map((data?.jobs || []).map((j) => [j.propertyId, { id: j.propertyId, label: `${j.propertyLabel} (${j.propertyLocality})` }])).values()
@@ -425,6 +501,36 @@ export const PartnerDashboard: React.FC<{
                               <strong>Customer note:</strong> {job.customerNotes}
                             </p>
                           )}
+                          {(job.beforePhotoUrl || job.afterPhotoUrl) && (
+                            <div className="grid grid-cols-2 gap-3 max-w-sm">
+                              {job.beforePhotoUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewUrl(job.beforePhotoUrl)}
+                                  className="text-left overflow-hidden rounded-lg border border-slate-200 hover:border-[#0F2342]"
+                                >
+                                  <div className="aspect-[4/3]"><SafeImage src={job.beforePhotoUrl} alt="Before work" /></div>
+                                  <p className="px-2 py-1 text-[10px] font-semibold text-slate-600 flex items-center justify-between">
+                                    <span>Before Photo</span>
+                                    <Eye className="h-3 w-3" />
+                                  </p>
+                                </button>
+                              )}
+                              {job.afterPhotoUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewUrl(job.afterPhotoUrl)}
+                                  className="text-left overflow-hidden rounded-lg border border-slate-200 hover:border-[#0F2342]"
+                                >
+                                  <div className="aspect-[4/3]"><SafeImage src={job.afterPhotoUrl} alt="After work" /></div>
+                                  <p className="px-2 py-1 text-[10px] font-semibold text-slate-600 flex items-center justify-between">
+                                    <span>After Photo</span>
+                                    <Eye className="h-3 w-3" />
+                                  </p>
+                                </button>
+                              )}
+                            </div>
+                          )}
                           <div className="flex flex-wrap gap-2.5">
                             {job.status === 'Partner Assigned' && (
                               <>
@@ -463,9 +569,10 @@ export const PartnerDashboard: React.FC<{
                                   setBeforeUrl(job.beforePhotoUrl);
                                   setAfterUrl(job.afterPhotoUrl);
                                 }}
-                                className="rounded-lg bg-[#EA580C] px-4 py-2 text-xs font-semibold text-white hover:bg-[#C2410C]"
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#EA580C] px-4 py-2 text-xs font-semibold text-white hover:bg-[#C2410C]"
                               >
-                                Upload Photos &amp; Complete
+                                <Camera className="h-3.5 w-3.5" />
+                                Upload Before/After &amp; Complete
                               </button>
                             )}
                           </div>
@@ -649,18 +756,202 @@ export const PartnerDashboard: React.FC<{
                         <p className="mt-1 font-mono text-xl font-bold text-[#0F2342] tabular-nums">{formatINR(totalGross)}</p>
                       </div>
                       <div className="rounded-xl border border-slate-200 bg-white p-5">
-                        <p className="text-xs text-slate-500">Platform Commission</p>
-                        <p className="mt-1 font-mono text-xl font-bold text-slate-600 tabular-nums">{formatINR(totalPlatformFee)}</p>
-                      </div>
-                      <div className="rounded-xl border border-slate-200 bg-white p-5">
-                        <p className="text-xs text-slate-500">Your Net Earnings</p>
+                        <p className="text-xs text-slate-500">Your Total Net Share</p>
                         <p className="mt-1 font-mono text-xl font-bold text-[#0F2342] tabular-nums">{formatINR(totalEarned)}</p>
+                        <p className="mt-0.5 text-[11px] text-slate-500">Platform fee: {formatINR(totalPlatformFee)}</p>
                       </div>
                       <div className="rounded-xl border border-slate-200 bg-white p-5">
-                        <p className="text-xs text-slate-500">Pending Settlement</p>
-                        <p className="mt-1 font-mono text-xl font-bold text-[#EA580C] tabular-nums">{formatINR(totalEarned - totalPaid)}</p>
+                        <p className="text-xs text-slate-500">Cash Comm. Owed / Paid Out</p>
+                        <p className="mt-1 font-mono text-xl font-bold text-rose-700 tabular-nums">
+                          {formatINR(summary?.outstandingCashLiability ?? 0)}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-500">
+                          Paid out: {formatINR(summary?.paidOutTotal ?? 0)} · Locked: {formatINR(summary?.lockedInRequests ?? 0)}
+                        </p>
+                      </div>
+                      <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-5">
+                        <p className="text-xs font-semibold text-emerald-800 flex items-center gap-1.5">
+                          <Wallet className="h-3.5 w-3.5" />
+                          Available Withdrawable
+                        </p>
+                        <p className="mt-1 font-mono text-xl font-bold text-emerald-800 tabular-nums">{formatINR(availableBalance)}</p>
+                        <p className="mt-0.5 text-[11px] text-emerald-700">
+                          UPI Share: {formatINR(summary?.upiPlatformShare ?? 0)}
+                        </p>
                       </div>
                     </div>
+
+                    {/* Withdrawal Request Form */}
+                    <form onSubmit={handleSubmitWithdrawRequest} className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h2 className="font-display text-base font-bold text-[#0F2342]">Request Payout Withdrawal</h2>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Available balance equals unpaid verified UPI-platform earnings minus any outstanding cash commission liabilities and pending requests.
+                          </p>
+                        </div>
+                        <span className="font-mono text-xs font-bold text-emerald-700">
+                          Max eligible: {formatINR(availableBalance)}
+                        </span>
+                      </div>
+                      {(summary?.outstandingCashLiability ?? 0) > 0 && (
+                        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-start gap-2">
+                          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+                          <span>
+                            You currently owe <strong>{formatINR(summary!.outstandingCashLiability)}</strong> in platform commission from cash jobs. That liability is automatically offset from your withdrawable balance until collected by your city team.
+                          </span>
+                        </div>
+                      )}
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">Amount (₹)</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={Math.max(1, availableBalance)}
+                            step="0.01"
+                            required
+                            disabled={availableBalance <= 0}
+                            value={withdrawAmount}
+                            onChange={(e) => setWithdrawAmount(e.target.value)}
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">Transfer Method</label>
+                          <select
+                            value={withdrawMethod}
+                            onChange={(e) => setWithdrawMethod(e.target.value as 'upi' | 'bank_transfer')}
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                          >
+                            <option value="upi">UPI Transfer</option>
+                            <option value="bank_transfer">Bank Transfer (IMPS/NEFT)</option>
+                          </select>
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">Destination UPI ID / Bank Account</label>
+                          <input
+                            required
+                            value={withdrawDest}
+                            onChange={(e) => setWithdrawDest(e.target.value)}
+                            placeholder="e.g. bikash@okicici or A/C ••••1234"
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <input
+                          value={withdrawNotes}
+                          onChange={(e) => setWithdrawNotes(e.target.value)}
+                          placeholder="Optional note for finance review..."
+                          className="flex-1 min-w-[200px] rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                        />
+                        <button
+                          type="submit"
+                          disabled={availableBalance <= 0 || submittingWithdraw || !isApproved}
+                          className="rounded-lg bg-[#EA580C] px-5 py-2 text-sm font-semibold text-white hover:bg-[#C2410C] disabled:opacity-50"
+                        >
+                          {submittingWithdraw ? 'Submitting...' : 'Submit Withdrawal Request'}
+                        </button>
+                      </div>
+                    </form>
+
+                    {/* Payout Requests Table */}
+                    <div className="space-y-3">
+                      <h2 className="font-display text-base font-bold text-[#0F2342]">Your Payout Requests</h2>
+                      {(finance?.payoutRequests || []).length === 0 ? (
+                        <p className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-500">
+                          No withdrawal requests submitted yet.
+                        </p>
+                      ) : (
+                        <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
+                          <table className="w-full text-left text-sm">
+                            <thead className="bg-slate-50 text-xs text-slate-500">
+                              <tr>
+                                <th className="px-4 py-3 font-semibold">Date</th>
+                                <th className="px-4 py-3 font-semibold">Amount</th>
+                                <th className="px-4 py-3 font-semibold">Method &amp; Destination</th>
+                                <th className="px-4 py-3 font-semibold">Status</th>
+                                <th className="px-4 py-3 font-semibold">Reference / Remarks</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {finance!.payoutRequests.map((req) => (
+                                <tr key={req.id}>
+                                  <td className="px-4 py-3 font-mono text-xs">{formatDateShort(req.createdAt)}</td>
+                                  <td className="px-4 py-3 font-mono font-bold text-[#0F2342] tabular-nums">{formatINR(req.requestedAmount)}</td>
+                                  <td className="px-4 py-3 text-xs text-slate-600">
+                                    <span className="uppercase font-semibold">{req.paymentMethod.replace('_', ' ')}</span> · {req.payoutDestination}
+                                  </td>
+                                  <td className="px-4 py-3"><StatusLabel status={req.status} /></td>
+                                  <td className="px-4 py-3 text-xs">
+                                    {req.paymentReference && <div className="font-mono text-[#0F2342]">Ref: {req.paymentReference}</div>}
+                                    {req.adminRemarks && <div className="text-slate-500">{req.adminRemarks}</div>}
+                                    {req.receiptUrl && (
+                                      <button type="button" onClick={() => setPreviewUrl(req.receiptUrl)} className="text-[#EA580C] font-semibold hover:underline">
+                                        View Receipt
+                                      </button>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Cash Liabilities & Collections */}
+                    {((finance?.cashLiabilities || []).length > 0 || (finance?.cashCollections || []).length > 0) && (
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                          <div className="px-5 py-3 border-b border-slate-200 font-display text-sm font-bold text-[#0F2342]">
+                            Cash Jobs — Platform Commission Liabilities
+                          </div>
+                          <div className="divide-y divide-slate-100">
+                            {(finance?.cashLiabilities || []).map((l) => (
+                              <div key={l.id} className="p-4 flex items-center justify-between gap-3 text-xs">
+                                <div>
+                                  <div className="font-mono font-semibold text-[#0F2342]">{l.bookingCode}</div>
+                                  <div className="text-slate-500">
+                                    Cash collected: {formatINR(l.grossCashReceived)} · Platform comm: {formatINR(l.platformCommissionDue)}
+                                  </div>
+                                </div>
+                                <div className="text-right space-y-1">
+                                  <StatusLabel status={l.status} />
+                                  <div className="font-mono font-bold text-rose-700">Due: {formatINR(l.remainingDue)}</div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                          <div className="px-5 py-3 border-b border-slate-200 font-display text-sm font-bold text-[#0F2342]">
+                            Confirmed Commission Collections
+                          </div>
+                          {(finance?.cashCollections || []).length === 0 ? (
+                            <p className="p-4 text-xs text-slate-500">No cash collections recorded yet.</p>
+                          ) : (
+                            <div className="divide-y divide-slate-100">
+                              {finance!.cashCollections.map((c) => (
+                                <div key={c.id} className="p-4 flex items-center justify-between gap-3 text-xs">
+                                  <div>
+                                    <div className="font-mono font-semibold text-[#0F2342]">{formatINR(c.amount)} · {c.receiptNumber}</div>
+                                    <div className="text-slate-500">{formatDateShort(c.collectedAt)} · By {c.collectedByName}</div>
+                                  </div>
+                                  {c.receiptUrl && (
+                                    <button type="button" onClick={() => setPreviewUrl(c.receiptUrl)} className="text-[#EA580C] font-semibold hover:underline">
+                                      Receipt
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     <div className="space-y-3">
                       <h2 className="font-display text-base font-bold text-[#0F2342]">Job Earnings Breakdown</h2>
@@ -679,7 +970,7 @@ export const PartnerDashboard: React.FC<{
                             <thead className="bg-slate-50 text-xs text-slate-500">
                               <tr>
                                 <th className="px-4 py-3 font-semibold">Booking</th>
-                                <th className="px-4 py-3 font-semibold">Service</th>
+                                <th className="px-4 py-3 font-semibold">Service &amp; Collection</th>
                                 <th className="px-4 py-3 font-semibold">Gross</th>
                                 <th className="px-4 py-3 font-semibold">Commission</th>
                                 <th className="px-4 py-3 font-semibold">Net Earning</th>
@@ -692,7 +983,13 @@ export const PartnerDashboard: React.FC<{
                                   <td className="px-4 py-3 font-mono text-xs">{e.bookingCode}</td>
                                   <td className="px-4 py-3">
                                     <div className="text-slate-800">{e.serviceName}</div>
-                                    <div className="text-[11px] text-slate-500">{e.commissionRuleDesc}</div>
+                                    <div className="text-[11px] text-slate-500">
+                                      {e.customerPaymentMode === 'cash_provider'
+                                        ? 'Direct Cash (Comm. owed)'
+                                        : e.customerPaymentMode === 'upi_platform'
+                                          ? 'Verified UPI via Platform'
+                                          : 'Awaiting Customer Settlement'}
+                                    </div>
                                   </td>
                                   <td className="px-4 py-3 font-mono tabular-nums">{formatINR(e.grossAmount)}</td>
                                   <td className="px-4 py-3 font-mono tabular-nums text-slate-500">
@@ -715,9 +1012,9 @@ export const PartnerDashboard: React.FC<{
 
                     <div className="space-y-3">
                       <h2 className="font-display text-base font-bold text-[#0F2342]">Confirmed Payout History</h2>
-                      {(data.payouts || []).length === 0 ? (
+                      {(finance?.payouts || data.payouts || []).length === 0 ? (
                         <p className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-500">
-                          No payouts settled yet. Payouts appear here only after an admin enters a confirmed UTR/bank transfer reference.
+                          No payouts settled yet. Payouts appear here only after Super Admin settles your withdrawal with a verified UTR/receipt.
                         </p>
                       ) : (
                         <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
@@ -728,17 +1025,24 @@ export const PartnerDashboard: React.FC<{
                                 <th className="px-4 py-3 font-semibold">Method</th>
                                 <th className="px-4 py-3 font-semibold">Reference</th>
                                 <th className="px-4 py-3 font-semibold">Amount</th>
-                                <th className="px-4 py-3 font-semibold">Confirmed By</th>
+                                <th className="px-4 py-3 font-semibold">Confirmed By / Proof</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100">
-                              {data.payouts.map((po) => (
+                              {(finance?.payouts || data.payouts).map((po) => (
                                 <tr key={po.id}>
                                   <td className="px-4 py-3 font-mono text-xs">{formatDateShort(po.paidAt)}</td>
                                   <td className="px-4 py-3 uppercase text-xs font-semibold text-slate-700">{po.paymentMethod.replace('_', ' ')}</td>
                                   <td className="px-4 py-3 font-mono text-xs text-[#0F2342]">{po.paymentReference}</td>
                                   <td className="px-4 py-3 font-mono font-bold text-emerald-700 tabular-nums">{formatINR(po.amount)}</td>
-                                  <td className="px-4 py-3 text-xs text-slate-600">{po.confirmedByName}</td>
+                                  <td className="px-4 py-3 text-xs text-slate-600">
+                                    <div>{po.confirmedByName}</div>
+                                    {po.receiptUrl && (
+                                      <button type="button" onClick={() => setPreviewUrl(po.receiptUrl!)} className="text-[#EA580C] font-semibold hover:underline">
+                                        View Receipt
+                                      </button>
+                                    )}
+                                  </td>
                                 </tr>
                               ))}
                             </tbody>
@@ -794,6 +1098,10 @@ export const PartnerDashboard: React.FC<{
                       )}
                     </div>
                     <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Business / Trade Name (Optional)</label>
+                      <input value={businessName} onChange={(e) => setBusinessName(e.target.value)} placeholder="e.g. Kalita Electricals & Plumbing" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                    </div>
+                    <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1">Primary Skill</label>
                       <input value={skill} onChange={(e) => setSkill(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
                     </div>
@@ -836,27 +1144,42 @@ export const PartnerDashboard: React.FC<{
         })}
       </nav>
 
-      {/* Complete Job Modal */}
+      {/* Complete Job Modal (Mandatory Before & After Photos) */}
       <Modal open={Boolean(completingJob)} onClose={() => setCompletingJob(null)} title={`Complete ${completingJob?.bookingCode || ''}`}>
         <form onSubmit={handleCompleteJob} className="space-y-4">
+          <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            <strong>Mandatory Verification:</strong> Upload both a <strong>Before Work Photo</strong> and an <strong>After Work Photo</strong> before submitting completion.
+          </p>
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-2">
-              <label className="block text-xs font-semibold text-slate-700">Before Photo</label>
+              <label className="block text-xs font-semibold text-slate-700">
+                Before Photo <span className="text-rose-600">*</span>
+              </label>
               <label className="flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-xs text-slate-600 hover:bg-slate-100">
                 <Upload className="h-4 w-4 mb-1" />
-                {uploading === 'before' ? 'Uploading...' : beforeUrl ? 'Replace photo' : 'Upload Before'}
+                {uploading === 'before' ? 'Uploading...' : beforeUrl ? 'Replace Before photo' : 'Upload Before'}
                 <input type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={(e) => e.target.files?.[0] && handlePhotoUpload('before', e.target.files[0])} />
               </label>
-              {beforeUrl && <div className="aspect-[4/3] overflow-hidden rounded-lg border"><SafeImage src={beforeUrl} alt="Before" /></div>}
+              {beforeUrl ? (
+                <div className="aspect-[4/3] overflow-hidden rounded-lg border border-emerald-300"><SafeImage src={beforeUrl} alt="Before" /></div>
+              ) : (
+                <p className="text-[11px] text-rose-600 font-medium">Required before completion</p>
+              )}
             </div>
             <div className="space-y-2">
-              <label className="block text-xs font-semibold text-slate-700">After Photo</label>
+              <label className="block text-xs font-semibold text-slate-700">
+                After Photo <span className="text-rose-600">*</span>
+              </label>
               <label className="flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-xs text-slate-600 hover:bg-slate-100">
                 <Upload className="h-4 w-4 mb-1" />
-                {uploading === 'after' ? 'Uploading...' : afterUrl ? 'Replace photo' : 'Upload After'}
+                {uploading === 'after' ? 'Uploading...' : afterUrl ? 'Replace After photo' : 'Upload After'}
                 <input type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={(e) => e.target.files?.[0] && handlePhotoUpload('after', e.target.files[0])} />
               </label>
-              {afterUrl && <div className="aspect-[4/3] overflow-hidden rounded-lg border"><SafeImage src={afterUrl} alt="After" /></div>}
+              {afterUrl ? (
+                <div className="aspect-[4/3] overflow-hidden rounded-lg border border-emerald-300"><SafeImage src={afterUrl} alt="After" /></div>
+              ) : (
+                <p className="text-[11px] text-rose-600 font-medium">Required before completion</p>
+              )}
             </div>
           </div>
           <div>
@@ -870,8 +1193,12 @@ export const PartnerDashboard: React.FC<{
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
           </div>
-          <button type="submit" className="w-full rounded-lg bg-[#EA580C] py-2.5 text-sm font-semibold text-white hover:bg-[#C2410C]">
-            Mark Completed
+          <button
+            type="submit"
+            disabled={!beforeUrl || !afterUrl || uploading !== null}
+            className="w-full rounded-lg bg-[#EA580C] py-2.5 text-sm font-semibold text-white hover:bg-[#C2410C] disabled:opacity-50"
+          >
+            {uploading ? 'Uploading Photo...' : !beforeUrl || !afterUrl ? 'Upload Before & After Photos to Complete' : 'Mark Completed'}
           </button>
         </form>
       </Modal>
@@ -891,6 +1218,15 @@ export const PartnerDashboard: React.FC<{
             Confirm Reject
           </button>
         </form>
+      </Modal>
+
+      {/* Image / Receipt Preview Modal */}
+      <Modal open={Boolean(previewUrl)} onClose={() => setPreviewUrl(null)} title="Attachment Preview">
+        {previewUrl && (
+          <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
+            <SafeImage src={previewUrl} alt="Attachment preview" className="max-h-[70vh] w-full object-contain" />
+          </div>
+        )}
       </Modal>
     </div>
   );

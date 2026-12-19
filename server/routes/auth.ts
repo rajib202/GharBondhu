@@ -2,7 +2,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { Router, type Response } from 'express';
 import { z } from 'zod';
-import type { UserRole } from '../../src/shared/types.ts';
+import type { SafeUser, UserRole } from '../../src/shared/types.ts';
 import { ADMIN_ENV, IS_PRODUCTION, SESSION_TTL_MS } from '../config.ts';
 import { demoStore, getDataMode, mysqlStore } from '../db/index.ts';
 import {
@@ -100,6 +100,8 @@ const updateProfileSchema = z.object({
   upiId: z.string().trim().max(120).optional(),
   workingHours: z.string().trim().max(60).optional(),
   availabilityStatus: z.enum(['available', 'busy', 'offline']).optional(),
+  businessName: z.string().trim().max(140).optional(),
+  idProofDocUrl: z.string().trim().max(255).nullable().optional(),
 });
 
 function handleError(res: Response, err: unknown) {
@@ -338,6 +340,14 @@ router.post('/logout', async (req: AuthRequest, res) => {
   res.json({ ok: true });
 });
 
+function checkStoreUploadAccess(actor: SafeUser, uploadUrl: string) {
+  return mysqlStore ? mysqlStore.checkUploadAccess(actor, uploadUrl) : demoStore.checkUploadAccess(actor, uploadUrl);
+}
+
+function checkStoreUploadOwner(uploadUrl: string) {
+  return mysqlStore ? mysqlStore.getUploadOwner(uploadUrl) : demoStore.getUploadOwner(uploadUrl);
+}
+
 router.put('/profile', requireAuth, async (req: AuthRequest, res) => {
   try {
     const parsed = updateProfileSchema.safeParse(req.body);
@@ -347,11 +357,20 @@ router.put('/profile', requireAuth, async (req: AuthRequest, res) => {
     const allowedPhoto = await canUserAccessUpload(
       req.user!,
       parsed.data.profilePhotoUrl,
-      (actor, uploadUrl) =>
-        mysqlStore ? mysqlStore.checkUploadAccess(actor, uploadUrl) : demoStore.checkUploadAccess(actor, uploadUrl)
+      checkStoreUploadAccess,
+      checkStoreUploadOwner
     );
     if (!allowedPhoto) {
       return res.status(403).json({ error: 'You do not have permission to attach this profile photo.' });
+    }
+    const allowedIdDoc = await canUserAccessUpload(
+      req.user!,
+      parsed.data.idProofDocUrl,
+      checkStoreUploadAccess,
+      checkStoreUploadOwner
+    );
+    if (!allowedIdDoc) {
+      return res.status(403).json({ error: 'You do not have permission to attach this ID document.' });
     }
     const updated = mysqlStore
       ? await mysqlStore.updateProfile(req.user!, parsed.data)

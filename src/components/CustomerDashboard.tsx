@@ -396,7 +396,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
       });
       setReviewBooking(null);
       setReviewComment('');
-      showNotice('Thank you for rating your service.');
+      showNotice('Thank you for rating your service. Your review is pending admin moderation before publishing.');
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not submit review.');
@@ -947,9 +947,25 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               </button>
                             )}
                             {b.review && (
-                              <span className="text-xs text-slate-600">
-                                Your rating: <strong className="text-[#0F2342]">{b.review.rating}/5</strong> — {b.review.comment}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                                <span>
+                                  Your rating: <strong className="text-[#0F2342]">{b.review.rating}/5</strong>
+                                  {b.review.comment ? ` — ${b.review.comment}` : ''}
+                                </span>
+                                {b.review.moderationStatus && (
+                                  <StatusLabel
+                                    status={
+                                      b.review.moderationStatus === 'pending'
+                                        ? 'Pending'
+                                        : b.review.moderationStatus === 'approved'
+                                          ? 'Approved'
+                                          : b.review.moderationStatus === 'hidden'
+                                            ? 'Hidden'
+                                            : 'Rejected'
+                                    }
+                                  />
+                                )}
+                              </div>
                             )}
                           </div>
                         </article>

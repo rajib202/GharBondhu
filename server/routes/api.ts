@@ -192,8 +192,14 @@ function checkStoreUploadAccess(user: SafeUser, uploadUrl: string) {
     : demoStore.checkUploadAccess(user, uploadUrl);
 }
 
+function checkStoreUploadOwner(uploadUrl: string) {
+  return mysqlStore
+    ? mysqlStore.getUploadOwner(uploadUrl)
+    : demoStore.getUploadOwner(uploadUrl);
+}
+
 async function authorizeUploadUrl(user: SafeUser, rawUrl: string | null | undefined): Promise<boolean> {
-  return canUserAccessUpload(user, rawUrl, checkStoreUploadAccess);
+  return canUserAccessUpload(user, rawUrl, checkStoreUploadAccess, checkStoreUploadOwner);
 }
 
 // ---------- Authenticated File Serving (Path Traversal & Ownership Safe) ----------
@@ -213,12 +219,16 @@ router.get('/uploads/:filename', requireAuth, async (req: AuthRequest, res) => {
       return res.sendFile(resolved);
     }
 
-    const decision = await checkStoreUploadAccess(req.user!, `/api/uploads/${filename}`);
+    const uploadUrl = `/api/uploads/${filename}`;
+    const decision = await checkStoreUploadAccess(req.user!, uploadUrl);
     if (decision === 'allow') {
       return res.sendFile(resolved);
     }
-    if (decision === 'unlinked' && getPendingUploadOwner(filename) === req.user!.id) {
-      return res.sendFile(resolved);
+    if (decision === 'unlinked') {
+      const ownerId = getPendingUploadOwner(filename) ?? (await checkStoreUploadOwner(uploadUrl));
+      if (ownerId === req.user!.id) {
+        return res.sendFile(resolved);
+      }
     }
     return res.status(403).json({ error: 'You do not have permission to access this file.' });
   } catch (err) {
@@ -226,12 +236,22 @@ router.get('/uploads/:filename', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/upload-photo', requireAuth, uploadImage.single('photo'), (req: AuthRequest, res) => {
-  if (!req.file) {
-    return res.status(400).json({ error: 'Please select a valid JPG, PNG, or WebP image (max 5 MB).' });
+router.post('/upload-photo', requireAuth, uploadImage.single('photo'), async (req: AuthRequest, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'Please select a valid JPG, PNG, or WebP image (max 5 MB).' });
+    }
+    const url = `/api/uploads/${req.file.filename}`;
+    registerPendingUpload(req.file.filename, req.user!.id);
+    if (mysqlStore) {
+      await mysqlStore.registerUploadedFile(req.user!.id, req.file.filename, url, req.file.mimetype, req.file.size);
+    } else {
+      demoStore.registerUploadedFile(req.user!.id, url, req.file.mimetype);
+    }
+    return res.status(201).json({ url });
+  } catch (err) {
+    return fail(res, 500, err);
   }
-  registerPendingUpload(req.file.filename, req.user!.id);
-  return res.status(201).json({ url: `/api/uploads/${req.file.filename}` });
 });
 
 // ---------- Notifications ----------
@@ -441,21 +461,7 @@ router.post('/customer/bookings/:id/review', requireRole('customer'), async (req
     if (mysqlStore) {
       await mysqlStore.addReview(req.user!, id, parsed.data.rating, parsed.data.comment);
     } else {
-      const b = demoStore.bookings.find((x) => x.id === id && x.customerId === req.user!.id && x.status === 'Completed');
-      if (!b) return res.status(400).json({ error: 'Only completed bookings can be reviewed.' });
-      b.review = { rating: parsed.data.rating, comment: parsed.data.comment, createdAt: new Date().toISOString() };
-      if (b.assignedPartnerId) {
-        const p = demoStore.users.find((u) => u.id === b.assignedPartnerId);
-        if (p?.partnerProfile) {
-          const allReviews = demoStore.bookings
-            .filter((bk) => bk.assignedPartnerId === p.id && bk.review)
-            .map((bk) => bk.review!.rating);
-          p.partnerProfile.ratingCount = allReviews.length;
-          p.partnerProfile.ratingAvg = Number(
-            (allReviews.reduce((a, r) => a + r, 0) / Math.max(1, allReviews.length)).toFixed(1)
-          );
-        }
-      }
+      demoStore.addReview(req.user!, id, parsed.data.rating, parsed.data.comment);
     }
     res.json({ ok: true });
   } catch (err) {
@@ -583,16 +589,7 @@ router.get('/partner/overview', requireRole('partner'), async (req: AuthRequest,
       ];
   const reviews = mysqlStore
     ? await mysqlStore.listPartnerReviews(uid)
-    : demoStore.bookings
-        .filter((b) => b.assignedPartnerId === uid && b.review)
-        .map((b) => ({
-          bookingCode: b.bookingCode,
-          serviceName: b.serviceName,
-          customerName: b.customerName,
-          rating: b.review!.rating,
-          comment: b.review!.comment,
-          createdAt: b.review!.createdAt,
-        }));
+    : demoStore.listPartnerReviews(uid);
   const effectiveCommission = resolveEffectiveCommissionForProvider(
     commissionRules,
     uid,
@@ -609,6 +606,39 @@ router.get('/partner/overview', requireRole('partner'), async (req: AuthRequest,
     notifications,
     reviews,
   });
+});
+
+router.get('/partner/finance', requireRole('partner'), async (req: AuthRequest, res) => {
+  try {
+    const data = mysqlStore
+      ? await mysqlStore.getPartnerFinanceSummary(req.user!.id)
+      : demoStore.getPartnerFinanceSummary(req.user!.id);
+    res.json(data);
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post('/partner/payout-requests', requireRole('partner'), async (req: AuthRequest, res) => {
+  try {
+    const parsed = z
+      .object({
+        requestedAmount: z.coerce.number().positive('Requested amount must be greater than zero.'),
+        paymentMethod: z.enum(['upi', 'bank_transfer']),
+        payoutDestination: z.string().trim().min(3, 'Enter your UPI ID or bank account details.').max(160),
+        providerNotes: z.string().trim().max(300).default(''),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payout request.' });
+    }
+    const requestRecord = mysqlStore
+      ? await mysqlStore.submitPayoutRequest(req.user!, parsed.data)
+      : demoStore.submitPayoutRequest(req.user!, parsed.data);
+    res.status(201).json({ payoutRequest: requestRecord });
+  } catch (err) {
+    fail(res, 400, err);
+  }
 });
 
 router.put('/partner/marketplace-settings', requireRole('partner'), async (req: AuthRequest, res) => {
@@ -940,6 +970,7 @@ router.post('/admin/city-admins', requireRole('admin'), async (req: AuthRequest,
         phone: z.string().trim().min(8).max(24),
         password: z.string().min(8).max(128),
         cityId: z.coerce.number().int().positive(),
+        commissionRate: z.coerce.number().min(0).max(50).nullable().optional(),
         permissions: z.object({
           canApproveProviders: z.boolean().default(true),
           canManagePricing: z.boolean().default(false),
@@ -965,6 +996,7 @@ router.put('/admin/city-admins/:id', requireRole('admin'), async (req: AuthReque
       .object({
         cityId: z.coerce.number().int().positive().optional(),
         isActive: z.boolean().optional(),
+        commissionRate: z.coerce.number().min(0).max(50).nullable().optional(),
         permissions: z
           .object({
             canApproveProviders: z.boolean(),
@@ -1076,13 +1108,17 @@ router.post('/admin/payouts', requireRole('admin'), async (req: AuthRequest, res
         earningIds: z.array(z.coerce.number().int().positive()).min(1, 'Select at least one pending earning.'),
         paymentMethod: z.enum(['upi', 'bank_transfer', 'cash']),
         paymentReference: z.string().trim().min(4, 'Actual payment confirmation reference (UTR / transfer ID / receipt #) is required.'),
+        receiptUrl: z.string().trim().max(255).nullable().optional(),
         notes: z.string().trim().max(255).default(''),
       })
       .safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payout details.' });
+    if (!(await authorizeUploadUrl(req.user!, parsed.data.receiptUrl))) {
+      return res.status(403).json({ error: 'You do not have permission to attach this receipt.' });
+    }
     const payout = mysqlStore
-      ? await mysqlStore.recordProviderPayout(req.user!, parsed.data as { providerId: number; earningIds: number[]; paymentMethod: PayoutMethod; paymentReference: string; notes: string })
-      : demoStore.recordProviderPayout(req.user!, parsed.data as { providerId: number; earningIds: number[]; paymentMethod: PayoutMethod; paymentReference: string; notes: string });
+      ? await mysqlStore.recordProviderPayout(req.user!, parsed.data as { providerId: number; earningIds: number[]; paymentMethod: PayoutMethod; paymentReference: string; receiptUrl?: string | null; notes: string })
+      : demoStore.recordProviderPayout(req.user!, parsed.data as { providerId: number; earningIds: number[]; paymentMethod: PayoutMethod; paymentReference: string; receiptUrl?: string | null; notes: string });
     res.status(201).json({ payout });
   } catch (err) {
     fail(res, 400, err);
@@ -1147,6 +1183,7 @@ router.post('/admin/partners/:id/approval', requireRole('admin', 'city_admin'), 
         commissionRate: z.coerce.number().min(0).max(50).optional(),
         approvedAreaIds: z.array(z.coerce.number().int().positive()).optional(),
         assignCityId: z.coerce.number().int().positive().nullable().optional(),
+        remarks: z.string().trim().max(360).optional(),
       })
       .safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid approval update.' });
@@ -1157,7 +1194,8 @@ router.post('/admin/partners/:id/approval', requireRole('admin', 'city_admin'), 
           parsed.data.status as PartnerApprovalStatus,
           parsed.data.commissionRate,
           parsed.data.approvedAreaIds,
-          parsed.data.assignCityId
+          parsed.data.assignCityId,
+          parsed.data.remarks
         )
       : demoStore.updatePartnerApproval(
           req.user!,
@@ -1165,10 +1203,66 @@ router.post('/admin/partners/:id/approval', requireRole('admin', 'city_admin'), 
           parsed.data.status as PartnerApprovalStatus,
           parsed.data.commissionRate,
           parsed.data.approvedAreaIds,
-          parsed.data.assignCityId
+          parsed.data.assignCityId,
+          parsed.data.remarks
         );
     if (!updated) return res.status(404).json({ error: 'Provider not found.' });
     res.json({ partner: updated });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+// Phase 4: Provider Full Profile Detail
+router.get('/admin/providers/:id/profile', requireRole('admin', 'city_admin'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid provider ID.' });
+    const profile = mysqlStore
+      ? await mysqlStore.getProviderProfileDetail(req.user!, id)
+      : demoStore.getProviderProfileDetail(req.user!, id);
+    res.json({ detail: profile });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+// Phase 2: Booking Detail & Super Admin Exceptional Corrections
+router.get('/admin/bookings/:id', requireRole('admin', 'city_admin'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
+    const booking = mysqlStore
+      ? await mysqlStore.getBookingDetail(req.user!, id)
+      : demoStore.getBookingDetail(req.user!, id);
+    res.json({ booking });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post('/admin/bookings/:id/correct', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
+    const parsed = z
+      .object({
+        correctionType: z.enum(['status_reopen', 'amount_adjustment', 'notes_correction', 'metadata_correction']),
+        reason: z.string().trim().min(5, 'Reason (minimum 5 characters) is required.').max(500),
+        newStatus: z.enum(['Pending', 'Confirmed', 'Partner Assigned', 'Accepted', 'In Progress', 'Completed', 'Cancelled', 'Rejected']).optional(),
+        quotedAmount: z.coerce.number().min(0).max(500000).optional(),
+        completionNotes: z.string().trim().max(1000).optional(),
+        preferredDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        preferredSlot: z.string().trim().min(3).max(40).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid correction request.' });
+    }
+    const booking = mysqlStore
+      ? await mysqlStore.correctCompletedBooking(req.user!, id, parsed.data)
+      : demoStore.correctCompletedBooking(req.user!, id, parsed.data);
+    res.json({ booking });
   } catch (err) {
     fail(res, 400, err);
   }
@@ -1383,6 +1477,168 @@ router.put('/admin/complaints/:id', requireRole('admin', 'city_admin'), async (r
       : demoStore.resolveComplaint(req.user!, id, parsed.data.status as ComplaintStatus, parsed.data.adminResponse);
     if (!complaint) return res.status(404).json({ error: 'Complaint not found.' });
     res.json({ complaint });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+// Phase 5: Admin Review Moderation
+router.get('/admin/reviews', requireRole('admin', 'city_admin'), async (req: AuthRequest, res) => {
+  try {
+    const scopedCityId = getScopedCityId(req);
+    const reviews = mysqlStore
+      ? await mysqlStore.listReviewsForAdmin(scopedCityId)
+      : demoStore.listReviewsForAdmin(scopedCityId);
+    res.json({ reviews });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post('/admin/reviews/:id/moderate', requireRole('admin', 'city_admin'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid review ID.' });
+    const parsed = z
+      .object({
+        action: z.enum(['approve', 'hide', 'reject']),
+        remarks: z.string().trim().max(360).default(''),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid moderation action.' });
+    const review = mysqlStore
+      ? await mysqlStore.moderateReview(req.user!, id, parsed.data.action, parsed.data.remarks)
+      : demoStore.moderateReview(req.user!, id, parsed.data.action, parsed.data.remarks);
+    res.json({ review });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+// Phase 6 & 7: Central Finance Hub, Cash Collections, Payout Requests & Area Manager Commissions
+router.get('/admin/finance', requireRole('admin', 'city_admin'), async (req: AuthRequest, res) => {
+  try {
+    const finance = mysqlStore
+      ? await mysqlStore.getFinanceOverview(req.user!)
+      : demoStore.getFinanceOverview(req.user!);
+    res.json({ finance });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.get('/admin/manager-finance', requireRole('city_admin', 'admin'), async (req: AuthRequest, res) => {
+  try {
+    const result = mysqlStore
+      ? await mysqlStore.getManagerFinanceSelf(req.user!)
+      : demoStore.getManagerFinanceSelf(req.user!);
+    res.json(result);
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post('/admin/cash-collections', requireRole('admin', 'city_admin'), async (req: AuthRequest, res) => {
+  try {
+    const parsed = z
+      .object({
+        providerId: z.coerce.number().int().positive(),
+        amount: z.coerce.number().positive('Collection amount must be greater than zero.'),
+        paymentMethod: z.enum(['cash', 'upi', 'bank_transfer']),
+        receiptNumber: z.string().trim().min(3, 'Receipt / reference number is required.').max(120),
+        receiptUrl: z.string().trim().min(1, 'Payment receipt proof is required.').max(255),
+        notes: z.string().trim().max(300).default(''),
+        liabilityIds: z.array(z.coerce.number().int().positive()).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid cash collection details.' });
+    if (!(await authorizeUploadUrl(req.user!, parsed.data.receiptUrl))) {
+      return res.status(403).json({ error: 'You do not have permission to attach this receipt.' });
+    }
+    const collection = mysqlStore
+      ? await mysqlStore.recordCashCollection(req.user!, parsed.data)
+      : demoStore.recordCashCollection(req.user!, parsed.data);
+    res.status(201).json({ collection });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.put('/admin/manager-commission/city/:cityId', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const cityId = asId(req.params.cityId);
+    if (!cityId) return res.status(400).json({ error: 'Invalid city ID.' });
+    const parsed = z.object({ commissionPercent: z.coerce.number().min(0).max(50) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Commission rate must be between 0% and 50%.' });
+    const rate = mysqlStore
+      ? await mysqlStore.setCityManagerCommissionRate(req.user!, cityId, parsed.data.commissionPercent)
+      : demoStore.setCityManagerCommissionRate(req.user!, cityId, parsed.data.commissionPercent);
+    res.json({ rate });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.put('/admin/manager-commission/manager/:id', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid City Admin ID.' });
+    const parsed = z.object({ commissionPercent: z.coerce.number().min(0).max(50).nullable() }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Commission rate must be between 0% and 50% (or null).' });
+    const cityAdmin = mysqlStore
+      ? await mysqlStore.setManagerCommissionRate(req.user!, id, parsed.data.commissionPercent)
+      : demoStore.setManagerCommissionRate(req.user!, id, parsed.data.commissionPercent);
+    res.json({ cityAdmin });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post('/admin/manager-commission/settlements', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const parsed = z
+      .object({
+        cityAdminId: z.coerce.number().int().positive(),
+        amount: z.coerce.number().positive('Settlement amount must be greater than zero.'),
+        paymentMethod: z.enum(['upi', 'bank_transfer', 'cash']),
+        paymentReference: z.string().trim().min(4, 'Valid payment reference is required.').max(120),
+        receiptUrl: z.string().trim().min(1, 'Payment receipt upload is required.').max(255),
+        notes: z.string().trim().max(300).default(''),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid manager settlement.' });
+    if (!(await authorizeUploadUrl(req.user!, parsed.data.receiptUrl))) {
+      return res.status(403).json({ error: 'You do not have permission to attach this receipt.' });
+    }
+    const settlement = mysqlStore
+      ? await mysqlStore.recordManagerCommissionSettlement(req.user!, parsed.data)
+      : demoStore.recordManagerCommissionSettlement(req.user!, parsed.data);
+    res.status(201).json({ settlement });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post('/admin/payout-requests/:id/action', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid payout request ID.' });
+    const parsed = z
+      .object({
+        action: z.enum(['approve', 'processing', 'mark_paid', 'reject', 'fail']),
+        adminRemarks: z.string().trim().max(360).optional(),
+        paymentReference: z.string().trim().max(120).optional(),
+        receiptUrl: z.string().trim().max(255).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid payout action.' });
+    if (parsed.data.receiptUrl && !(await authorizeUploadUrl(req.user!, parsed.data.receiptUrl))) {
+      return res.status(403).json({ error: 'You do not have permission to attach this receipt.' });
+    }
+    const payoutRequest = mysqlStore
+      ? await mysqlStore.processPayoutRequest(req.user!, id, parsed.data.action, parsed.data)
+      : demoStore.processPayoutRequest(req.user!, id, parsed.data.action, parsed.data);
+    res.json({ payoutRequest });
   } catch (err) {
     fail(res, 400, err);
   }
