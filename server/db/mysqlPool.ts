@@ -385,7 +385,7 @@ export class MySQLDataStore {
       await conn.query(
         `INSERT INTO partner_profiles
          (user_id, primary_skill, experience_years, service_area, id_proof_type, id_proof_last4, approval_status, commission_rate, bio)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending', 18.00, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', 20.00, ?)`,
         [
           res.insertId,
           input.primarySkill,
@@ -1084,9 +1084,19 @@ export class MySQLDataStore {
           [prop.city_id, input.serviceId]
         );
         if (cpRows.length) {
-          if (!cpRows[0].is_available) throw new Error('This service is not currently available in the selected city.');
+          if (!Boolean(Number(cpRows[0].is_available))) {
+            throw new Error('This service is not currently available in the selected city.');
+          }
           amount = Number(cpRows[0].starting_price);
           pricingType = (cpRows[0].pricing_type || pricingType) as PricingType;
+        } else {
+          const [csRows] = await conn.query<RowDataPacket[]>(
+            'SELECT is_available FROM city_services WHERE city_id = ? AND service_id = ? LIMIT 1',
+            [prop.city_id, input.serviceId]
+          );
+          if (csRows.length && !Boolean(Number(csRows[0].is_available))) {
+            throw new Error('This service is not currently available in the selected city.');
+          }
         }
       }
       const code = `GB-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -2334,7 +2344,7 @@ export class MySQLDataStore {
       [res.insertId]
     );
     await this.pool.query(
-      'INSERT IGNORE INTO city_service_pricing (city_id, service_id, starting_price, pricing_type) SELECT ?, id, base_price, pricing_type FROM services WHERE is_active = 1',
+      'INSERT IGNORE INTO city_service_pricing (city_id, service_id, starting_price, pricing_type, is_available) SELECT ?, id, base_price, pricing_type, 1 FROM services WHERE is_active = 1',
       [res.insertId]
     );
     await this.addLog(admin.id, admin.fullName, 'CITY_CREATED', 'city', res.insertId, `Added city ${input.name}`);
@@ -2485,13 +2495,13 @@ export class MySQLDataStore {
   async listCityServicePricing(cityId?: number): Promise<CityServicePricingRecord[]> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
       `SELECT c.id AS city_id, c.name AS city_name, s.id AS service_id, s.name AS service_name, s.category,
-              COALESCE(cs.is_available, 1) AS is_available,
+              COALESCE(csp.is_available, cs.is_available, 1) AS is_available,
               COALESCE(csp.starting_price, s.base_price) AS starting_price,
               COALESCE(csp.pricing_type, s.pricing_type) AS pricing_type
        FROM cities c
        CROSS JOIN services s
-       LEFT JOIN city_services cs ON cs.city_id = c.id AND cs.service_id = s.id
        LEFT JOIN city_service_pricing csp ON csp.city_id = c.id AND csp.service_id = s.id
+       LEFT JOIN city_services cs ON cs.city_id = c.id AND cs.service_id = s.id
        ${cityId ? 'WHERE c.id = ?' : ''}
        ORDER BY c.launch_order ASC, s.sort_order ASC`,
       cityId ? [cityId] : []
@@ -2502,7 +2512,7 @@ export class MySQLDataStore {
       serviceId: Number(r.service_id),
       serviceName: r.service_name,
       category: r.category,
-      isAvailable: Boolean(r.is_available),
+      isAvailable: Boolean(Number(r.is_available)),
       startingPrice: Number(r.starting_price),
       pricingType: (r.pricing_type || 'fixed') as PricingType,
     }));
@@ -2522,15 +2532,56 @@ export class MySQLDataStore {
     } else if (actor.role !== 'admin') {
       throw new Error('Forbidden');
     }
-    await this.pool.query(
-      'INSERT INTO city_services (city_id, service_id, is_available) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE is_available = VALUES(is_available)',
-      [input.cityId, input.serviceId, input.isAvailable ? 1 : 0]
+
+    const availableFlag = input.isAvailable ? 1 : 0;
+    const conn = await this.pool.getConnection();
+    let cityName = `City ${input.cityId}`;
+    let serviceName = `Service #${input.serviceId}`;
+    try {
+      await conn.beginTransaction();
+      const [cityRows] = await conn.query<RowDataPacket[]>('SELECT id, name FROM cities WHERE id = ? LIMIT 1', [
+        input.cityId,
+      ]);
+      const [svcRows] = await conn.query<RowDataPacket[]>('SELECT id, name FROM services WHERE id = ? LIMIT 1', [
+        input.serviceId,
+      ]);
+      if (!cityRows.length || !svcRows.length) {
+        throw new Error('City or service not found.');
+      }
+      cityName = String(cityRows[0].name);
+      serviceName = String(svcRows[0].name);
+
+      await conn.query(
+        `INSERT INTO city_service_pricing (city_id, service_id, starting_price, pricing_type, is_available)
+         VALUES (?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           starting_price = VALUES(starting_price),
+           pricing_type = VALUES(pricing_type),
+           is_available = VALUES(is_available)`,
+        [input.cityId, input.serviceId, input.startingPrice, input.pricingType, availableFlag]
+      );
+      await conn.query(
+        `INSERT INTO city_services (city_id, service_id, is_available)
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE is_available = VALUES(is_available)`,
+        [input.cityId, input.serviceId, availableFlag]
+      );
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    await this.addLog(
+      actor.id,
+      actor.fullName,
+      'CITY_PRICING_UPDATED',
+      'city_service_pricing',
+      input.serviceId,
+      `${serviceName} in ${cityName}: ₹${input.startingPrice} (${input.isAvailable ? 'available' : 'unavailable'})`
     );
-    await this.pool.query(
-      'INSERT INTO city_service_pricing (city_id, service_id, starting_price, pricing_type) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE starting_price = VALUES(starting_price), pricing_type = VALUES(pricing_type)',
-      [input.cityId, input.serviceId, input.startingPrice, input.pricingType]
-    );
-    await this.addLog(actor.id, actor.fullName, 'CITY_PRICING_UPDATED', 'city_service_pricing', input.serviceId, `City ${input.cityId} ₹${input.startingPrice}`);
     const list = await this.listCityServicePricing(input.cityId);
     return list.find((r) => r.serviceId === input.serviceId)!;
   }

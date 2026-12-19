@@ -14,6 +14,7 @@ import {
 import type {
   BookingRecord,
   CatalogResponse,
+  EffectiveCommissionInfo,
   InspectionReportRecord,
   NotificationRecord,
   PartnerCommissionRecord,
@@ -41,6 +42,7 @@ interface PartnerReviewRow {
 
 interface PartnerOverviewPayload {
   profile: SafeUser;
+  effectiveCommission?: EffectiveCommissionInfo;
   jobs: BookingRecord[];
   commissions: PartnerCommissionRecord[];
   earnings: ProviderEarningRecord[];
@@ -367,7 +369,9 @@ export const PartnerDashboard: React.FC<{
                 {isApproved ? <ShieldCheck className="h-4 w-4 shrink-0" /> : <ShieldAlert className="h-4 w-4 shrink-0" />}
                 <span>
                   {isApproved
-                    ? `Verified GharBondhu Provider${pp?.cityName ? ` · ${pp.cityName}` : ''} · Default payout split: ${100 - (pp?.commissionRate ?? 20)}% you / ${pp?.commissionRate ?? 20}% platform`
+                    ? data?.effectiveCommission
+                      ? `Verified GharBondhu Provider${pp?.cityName ? ` · ${pp.cityName}` : ''} · Effective payout split: ${data.effectiveCommission.providerPercent}% you / ${data.effectiveCommission.platformPercent}% platform (${data.effectiveCommission.description})${data.effectiveCommission.hasCategoryOverrides ? ' · Category rules may apply per service' : ''}`
+                      : `Verified GharBondhu Provider${pp?.cityName ? ` · ${pp.cityName}` : ''}`
                     : `Verification Status: ${approvalStatus}. An administrator must approve your account before jobs can be assigned.`}
                 </span>
               </div>
@@ -661,7 +665,14 @@ export const PartnerDashboard: React.FC<{
                     <div className="space-y-3">
                       <h2 className="font-display text-base font-bold text-[#0F2342]">Job Earnings Breakdown</h2>
                       {earningsList.length === 0 ? (
-                        <EmptyState title="No earnings recorded yet" description="Completed jobs automatically calculate your net payout using the active commission rule (default 80% provider / 20% platform)." />
+                        <EmptyState
+                          title="No earnings recorded yet"
+                          description={
+                            data.effectiveCommission
+                              ? `Completed jobs automatically calculate your net payout using the active commission rule (${data.effectiveCommission.providerPercent}% provider / ${data.effectiveCommission.platformPercent}% platform — ${data.effectiveCommission.description}).`
+                              : 'Completed jobs automatically calculate your net payout using the active platform commission rules.'
+                          }
+                        />
                       ) : (
                         <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
                           <table className="w-full text-left text-sm">

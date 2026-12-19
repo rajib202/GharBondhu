@@ -27,6 +27,7 @@ import type {
   PaymentMethod,
   PropertyRecord,
   SafeUser,
+  ServiceRecord,
   SubscriptionRecord,
 } from '../shared/types.ts';
 import { apiFetch, formatDateShort, formatDateTimeShort, formatINR, uploadSinglePhoto } from '../lib/api.ts';
@@ -114,6 +115,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [bookPropId, setBookPropId] = useState('');
   const [bookServiceId, setBookServiceId] = useState(initialServiceId ? String(initialServiceId) : '');
   const [bookProviderId, setBookProviderId] = useState(initialProviderId ? String(initialProviderId) : '');
+  const [propertyCityCatalog, setPropertyCityCatalog] = useState<{ cityId: number; services: ServiceRecord[] } | null>(null);
   const [bookDate, setBookDate] = useState(() => {
     const d = new Date();
     d.setDate(d.getDate() + 2);
@@ -165,7 +167,10 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
       setData(res);
       if (res.properties.length && !bookPropId) setBookPropId(String(res.properties[0].id));
       if (res.properties.length && !subPropId) setSubPropId(String(res.properties[0].id));
-      if (catalog.services.length && !bookServiceId) setBookServiceId(String(catalog.services[0].id));
+      if (catalog.services.length && !bookServiceId) {
+        const firstAvailable = catalog.services.find((s) => s.isAvailableInCity !== false) || catalog.services[0];
+        setBookServiceId(String(firstAvailable.id));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load dashboard data.');
     } finally {
@@ -187,7 +192,39 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     [data?.properties, bookPropId]
   );
 
-  const selectedService = catalog.services.find((s) => String(s.id) === bookServiceId);
+  const selectedBookingCityId = selectedBookingProperty?.cityId ?? null;
+  const selectedBookingAreaId = selectedBookingProperty?.serviceAreaId ?? null;
+
+  useEffect(() => {
+    if (!selectedBookingCityId || selectedBookingCityId === (location?.cityId ?? null)) {
+      setPropertyCityCatalog(null);
+      return;
+    }
+    let cancelled = false;
+    const qs = new URLSearchParams({ cityId: String(selectedBookingCityId) });
+    if (selectedBookingAreaId) qs.set('serviceAreaId', String(selectedBookingAreaId));
+    apiFetch<CatalogResponse>(`/api/catalog?${qs.toString()}`)
+      .then((res) => {
+        if (!cancelled) {
+          setPropertyCityCatalog({ cityId: selectedBookingCityId, services: res.services });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPropertyCityCatalog(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedBookingCityId, selectedBookingAreaId, location?.cityId]);
+
+  const bookingServices = useMemo(() => {
+    if (propertyCityCatalog && selectedBookingCityId === propertyCityCatalog.cityId) {
+      return propertyCityCatalog.services;
+    }
+    return catalog.services;
+  }, [propertyCityCatalog, selectedBookingCityId, catalog.services]);
+
+  const selectedService = bookingServices.find((s) => String(s.id) === bookServiceId);
 
   const eligibleProviders = useMemo(() => {
     if (!selectedBookingProperty || !bookServiceId) return [];
@@ -717,7 +754,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               }}
                               className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm"
                             >
-                              {catalog.services.map((s) => {
+                              {bookingServices.map((s) => {
                                 const price = s.cityPrice ?? s.basePrice;
                                 const avail = s.isAvailableInCity !== false;
                                 return (
@@ -728,6 +765,11 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                 );
                               })}
                             </select>
+                            {selectedService?.isAvailableInCity === false && (
+                              <p className="mt-1 text-xs font-medium text-rose-700">
+                                {selectedService.name} is currently unavailable in {selectedBookingProperty?.city || 'this city'}. Please choose an available service.
+                              </p>
+                            )}
                           </div>
                           <div>
                             <label className="block text-xs font-semibold text-slate-700 mb-1">Preferred Date</label>
@@ -803,7 +845,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                         )}
                         <button
                           type="submit"
-                          disabled={selectedService?.isAvailableInCity === false}
+                          disabled={!selectedService || selectedService.isAvailableInCity === false}
                           className="rounded-lg bg-[#EA580C] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#C2410C] disabled:opacity-50"
                         >
                           Submit Booking Request

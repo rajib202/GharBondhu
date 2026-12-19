@@ -189,7 +189,15 @@ export interface SafeUser {
     needsLocationReview: boolean;
     ratingAvg?: number;
     ratingCount?: number;
+    effectiveCommission?: EffectiveCommissionInfo;
   };
+}
+
+export interface EffectiveCommissionInfo {
+  platformPercent: number;
+  providerPercent: number;
+  description: string;
+  hasCategoryOverrides?: boolean;
 }
 
 /** Public-safe provider summary shown on marketplace pages (no phone/email/bank/ID data) */

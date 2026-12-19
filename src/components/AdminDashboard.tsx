@@ -1110,7 +1110,10 @@ export const AdminDashboard: React.FC<{
                             Areas: {p.partnerProfile?.serviceAreas?.map((a) => `${a.serviceAreaName} (${a.approvalStatus})`).join(', ') || p.partnerProfile?.serviceArea || '—'}
                           </p>
                           <p className="text-xs text-slate-500">
-                            {p.email} · {p.phone} · ID: {p.partnerProfile?.idProofType} (••••{p.partnerProfile?.idProofLast4}) · Default Comm: {p.partnerProfile?.commissionRate}%
+                            {p.email} · {p.phone} · ID: {p.partnerProfile?.idProofType} (••••{p.partnerProfile?.idProofLast4}) ·{' '}
+                            {p.partnerProfile?.effectiveCommission
+                              ? `Effective Split: ${p.partnerProfile.effectiveCommission.providerPercent}% provider / ${p.partnerProfile.effectiveCommission.platformPercent}% platform (${p.partnerProfile.effectiveCommission.description})`
+                              : 'Effective Split: governed by active Commission Rules'}
                           </p>
                         </div>
                         <div className="flex flex-wrap gap-2">
@@ -1507,7 +1510,7 @@ export const AdminDashboard: React.FC<{
                       <div>
                         <h2 className="font-display text-base font-bold text-[#0F2342]">Platform Commission Rules</h2>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          Precedence order: Provider override &gt; City + Category &gt; Category &gt; City &gt; Global default (80% provider / 20% platform).
+                          Precedence order: Provider override &gt; City + Category &gt; Category &gt; City &gt; Active Global rule (fallback 80% provider / 20% platform). All new booking earnings use these rules rather than the legacy partner profile rate; existing completed earnings and payouts remain preserved.
                         </p>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">

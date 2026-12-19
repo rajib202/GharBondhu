@@ -70,6 +70,9 @@ Existing tables and customer records are preserved. Migrations are tracked in `s
 3. `database/migrations/003_multicity_marketplace.sql` — idempotent upgrade creating multi-city, RBAC, commission, earnings, payouts, and expansion-request tables; flags unmapped legacy rows with `needs_location_review = 1`.
 4. `database/migrations/004_seed_multicity.sql` — idempotent seed (`INSERT IGNORE` / `WHERE NOT EXISTS`) for India → Assam → 7 cities, 26 neighborhoods & pincodes, 24 services across 4 categories, city-specific pricing, and default 80/20 global commission rule.
 5. `database/migrations/005_multicity_indexes_fks.sql` — additive, idempotent migration adding multi-city indexes and orphan-checked nullable foreign keys (`ON DELETE SET NULL`) without modifying legacy records or `needs_location_review` flags.
+6. `database/migrations/006_city_service_pricing_availability.sql` — additive, idempotent migration adding `is_available` (`TINYINT(1) NOT NULL DEFAULT 1`) to `city_service_pricing`.
+7. `database/migrations/007_correct_provider_commission_default.sql` — additive, idempotent migration updating the `partner_profiles.commission_rate` column default from `18.00` to `20.00` while preserving existing provider records, bookings, earnings, and payouts.
+8. `database/migrations/008_sync_city_service_availability.sql` — additive, idempotent migration backfilling missing `(city_id, service_id)` records and synchronizing disabled availability (`is_available = 0`) between `city_services` and `city_service_pricing` without overwriting existing `starting_price` or `pricing_type` values.
 
 ```bash
 npm run db:check     # Verify MySQL connectivity

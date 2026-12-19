@@ -1530,6 +1530,16 @@ export class DemoDataStore {
     actor: SafeUser,
     input: { cityId: number; serviceId: number; isAvailable: boolean; startingPrice: number; pricingType: PricingType }
   ): CityServicePricingRecord {
+    if (actor.role === 'city_admin') {
+      if (!actor.cityAdminProfile?.permissions.canManagePricing) {
+        throw new Error('Forbidden: You are not authorized to edit city pricing.');
+      }
+      if (input.cityId !== actor.cityAdminProfile.cityId) {
+        throw new Error('Forbidden: You can only edit pricing for your assigned city.');
+      }
+    } else if (actor.role !== 'admin') {
+      throw new Error('Forbidden');
+    }
     const city = this.cities.find((c) => c.id === input.cityId);
     const svc = this.services.find((s) => s.id === input.serviceId);
     if (!city || !svc) throw new Error('City or service not found.');

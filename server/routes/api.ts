@@ -6,8 +6,10 @@ import {
   BOOKING_STATUS_FLOW,
   MARKETPLACE_CATEGORIES,
   type BookingStatus,
+  type CommissionRuleRecord,
   type CommissionScope,
   type ComplaintStatus,
+  type EffectiveCommissionInfo,
   type InspectionCondition,
   type PartnerApprovalStatus,
   type PaymentMethod,
@@ -19,6 +21,7 @@ import {
 } from '../../src/shared/types.ts';
 import { ALLOWED_UPLOAD_EXTENSIONS, BUSINESS_CONFIG, safeUploadPath } from '../config.ts';
 import { checkDatabaseHealth, demoStore, getDataMode, mysqlStore } from '../db/index.ts';
+import { resolveCommissionRule } from '../db/marketplaceData.ts';
 import { type AuthRequest, requireAuth, requireRole } from '../middleware/auth.ts';
 import {
   canUserAccessUpload,
@@ -520,10 +523,46 @@ router.post('/customer/complaints', requireRole('customer'), async (req: AuthReq
   }
 });
 
+function resolveEffectiveCommissionForProvider(
+  rules: CommissionRuleRecord[],
+  providerId: number,
+  cityId: number | null | undefined
+): EffectiveCommissionInfo {
+  const active = rules.filter((r) => r.isActive);
+  const resolved = resolveCommissionRule(active, {
+    providerId,
+    cityId: cityId ?? null,
+    category: null,
+  });
+  const hasProviderOverride = active.some((r) => r.scope === 'provider' && r.providerId === providerId);
+  const hasCategoryOverrides =
+    !hasProviderOverride &&
+    active.some((r) => r.scope === 'category' && (!r.cityId || (cityId !== null && cityId !== undefined && r.cityId === cityId)));
+  return {
+    platformPercent: resolved.platformPercent,
+    providerPercent: resolved.providerPercent,
+    description: resolved.description,
+    hasCategoryOverrides,
+  };
+}
+
+function attachEffectiveCommissions(users: SafeUser[], rules: CommissionRuleRecord[]): SafeUser[] {
+  return users.map((u) => {
+    if (u.role !== 'partner' || !u.partnerProfile) return u;
+    return {
+      ...u,
+      partnerProfile: {
+        ...u.partnerProfile,
+        effectiveCommission: resolveEffectiveCommissionForProvider(rules, u.id, u.partnerProfile.cityId),
+      },
+    };
+  });
+}
+
 // ---------- Provider / Partner Routes (Strictly Own Records) ----------
 router.get('/partner/overview', requireRole('partner'), async (req: AuthRequest, res) => {
   const uid = req.user!.id;
-  const [jobs, commissions, earnings, payouts, inspections, notifications] = mysqlStore
+  const [jobs, commissions, earnings, payouts, inspections, notifications, commissionRules] = mysqlStore
     ? await Promise.all([
         mysqlStore.listBookings({ partnerId: uid }),
         mysqlStore.listCommissions(uid),
@@ -531,6 +570,7 @@ router.get('/partner/overview', requireRole('partner'), async (req: AuthRequest,
         mysqlStore.listProviderPayouts({ providerId: uid }),
         mysqlStore.listInspections({ inspectorId: uid }),
         mysqlStore.listNotifications(uid),
+        mysqlStore.listCommissionRules(),
       ])
     : [
         demoStore.bookings.filter((b) => b.assignedPartnerId === uid),
@@ -539,6 +579,7 @@ router.get('/partner/overview', requireRole('partner'), async (req: AuthRequest,
         demoStore.providerPayouts.filter((p) => p.providerId === uid),
         demoStore.inspections.filter((r) => r.inspectorId === uid),
         demoStore.notifications.filter((n) => n.userId === uid),
+        demoStore.listCommissionRules(),
       ];
   const reviews = mysqlStore
     ? await mysqlStore.listPartnerReviews(uid)
@@ -552,7 +593,22 @@ router.get('/partner/overview', requireRole('partner'), async (req: AuthRequest,
           comment: b.review!.comment,
           createdAt: b.review!.createdAt,
         }));
-  res.json({ profile: req.user, jobs, commissions, earnings, payouts, inspections, notifications, reviews });
+  const effectiveCommission = resolveEffectiveCommissionForProvider(
+    commissionRules,
+    uid,
+    req.user!.partnerProfile?.cityId ?? null
+  );
+  res.json({
+    profile: req.user,
+    effectiveCommission,
+    jobs,
+    commissions,
+    earnings,
+    payouts,
+    inspections,
+    notifications,
+    reviews,
+  });
 });
 
 router.put('/partner/marketplace-settings', requireRole('partner'), async (req: AuthRequest, res) => {
@@ -755,6 +811,9 @@ router.get('/admin/overview', requireRole('admin', 'city_admin'), async (req: Au
       isSuper ? mysqlStore.listLogs() : mysqlStore.listLogs(req.user!.id),
     ]);
 
+    const rulesForPartnerDisplay = isSuper ? commissionRules : await mysqlStore.listCommissionRules();
+    const partnersWithCommission = attachEffectiveCommissions(partners, rulesForPartnerDisplay);
+
     return res.json({
       isSuperAdmin: isSuper,
       scopedCityId,
@@ -769,7 +828,7 @@ router.get('/admin/overview', requireRole('admin', 'city_admin'), async (req: Au
       providerPayouts,
       areaRequests,
       customers,
-      partners,
+      partners: partnersWithCommission,
       properties,
       bookings,
       services,
@@ -808,7 +867,10 @@ router.get('/admin/overview', requireRole('admin', 'city_admin'), async (req: Au
       : demoStore.providerPayouts,
     areaRequests,
     customers: demoStore.listUsersByRole('customer', scopedCityId),
-    partners: demoStore.listUsersByRole('partner', scopedCityId),
+    partners: attachEffectiveCommissions(
+      demoStore.listUsersByRole('partner', scopedCityId),
+      demoStore.listCommissionRules()
+    ),
     properties,
     bookings,
     services: demoStore.services,
