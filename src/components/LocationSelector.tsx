@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronRight, LocateFixed, MapPin, Search, CheckCircle2 } from 'lucide-react';
 import type { CityRecord, LocationPreference } from '../shared/types.ts';
+import { findNearestCity } from '../shared/search.ts';
+import { useI18n } from '../lib/i18n.tsx';
 import { Modal } from './ui/Primitives.tsx';
 
 export const LOCATION_STORAGE_KEY = 'gharbondhu_location_pref';
@@ -44,6 +46,7 @@ export const LocationSelectorModal: React.FC<{
   selected: LocationPreference | null;
   onSelect: (pref: LocationPreference) => void;
 }> = ({ open, onClose, cities, selected, onSelect }) => {
+  const { t } = useI18n();
   const [query, setQuery] = useState('');
   const [activeCityId, setActiveCityId] = useState<number | null>(selected?.cityId ?? null);
   const [geoStatus, setGeoStatus] = useState('');
@@ -66,19 +69,24 @@ export const LocationSelectorModal: React.FC<{
 
   const handleUseLocation = () => {
     if (!('geolocation' in navigator)) {
-      setGeoStatus('Location detection is unavailable on this browser. Please choose your city below.');
+      setGeoStatus(t('location.unavailable'));
       return;
     }
-    setGeoStatus('Checking location permission...');
+    setGeoStatus(t('location.detecting'));
     navigator.geolocation.getCurrentPosition(
-      () => {
-        // Without a paid geocoding API, let user pick their exact Assam city safely.
-        setGeoStatus('GPS ready — please confirm your city and service area below.');
+      (pos) => {
+        const nearest = findNearestCity(pos.coords.latitude, pos.coords.longitude, cities);
+        if (nearest) {
+          setActiveCityId(nearest.city.id);
+          setGeoStatus(`${t('location.nearestDetected')} ${nearest.city.name} (${nearest.distanceKm} km)`);
+        } else {
+          setGeoStatus(t('location.permissionSkipped'));
+        }
       },
       () => {
-        setGeoStatus('Location permission skipped. Select your city and neighborhood manually below.');
+        setGeoStatus(t('location.permissionSkipped'));
       },
-      { timeout: 5000 }
+      { timeout: 6000 }
     );
   };
 
@@ -115,13 +123,11 @@ export const LocationSelectorModal: React.FC<{
   };
 
   return (
-    <Modal open={open} onClose={onClose} title="Select Your City & Service Area" maxWidth="max-w-lg">
+    <Modal open={open} onClose={onClose} title={t('location.title')} maxWidth="max-w-lg">
       <div className="space-y-4">
-        <p className="text-xs text-slate-600">
-          Choose your city and neighborhood so GharBondhu shows services, pricing, and verified local providers available near you.
-        </p>
+        <p className="text-xs text-slate-600">{t('location.subtitle')}</p>
 
-        <div className="flex gap-2">
+        <div className="flex flex-col sm:flex-row gap-2">
           <div className="relative flex-1">
             <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" aria-hidden="true" />
             <input
@@ -131,35 +137,34 @@ export const LocationSelectorModal: React.FC<{
                 setQuery(e.target.value);
                 setActiveCityId(null);
               }}
-              placeholder="Search city, area, or 6-digit pincode..."
+              placeholder={t('location.searchPlaceholder')}
               className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-sm focus:border-[#0F2342] focus:outline-none focus:ring-2 focus:ring-[#0F2342]/15"
             />
           </div>
           <button
             type="button"
             onClick={handleUseLocation}
-            title="Optional GPS helper"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-[#0F2342] hover:bg-slate-50 shrink-0"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-[#0F2342] hover:bg-slate-50 shrink-0 whitespace-nowrap"
           >
-            <LocateFixed className="h-3.5 w-3.5 text-[#EA580C]" />
-            Use GPS
+            <LocateFixed className="h-3.5 w-3.5 text-[#EA580C]" aria-hidden="true" />
+            {t('location.detectBtn')}
           </button>
         </div>
 
-        {geoStatus && <p className="text-xs text-slate-500">{geoStatus}</p>}
+        {geoStatus && <p className="text-xs text-slate-600">{geoStatus}</p>}
 
         {/* Breadcrumb */}
-        <div className="flex flex-wrap items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+        <div className="flex flex-wrap items-center gap-1 text-xs font-medium text-slate-500">
           <span>India</span>
-          <ChevronRight className="h-3 w-3" />
+          <ChevronRight className="h-3 w-3" aria-hidden="true" />
           <span>Assam</span>
           {activeCity && (
             <>
-              <ChevronRight className="h-3 w-3" />
+              <ChevronRight className="h-3 w-3" aria-hidden="true" />
               <button
                 type="button"
                 onClick={() => setActiveCityId(null)}
-                className="text-[#EA580C] hover:underline"
+                className="text-[#EA580C] hover:underline font-semibold"
               >
                 {activeCity.name}
               </button>
@@ -184,37 +189,35 @@ export const LocationSelectorModal: React.FC<{
                 >
                   <div>
                     <p className="text-sm font-semibold text-[#0F2342]">{city.name}</p>
-                    <p className="text-[11px] text-slate-500">
-                      {city.areas.length} service areas
+                    <p className="text-xs text-slate-500 tabular-nums">
+                      {city.areas.length} areas
                       {city.activeProvidersCount ? ` · ${city.activeProvidersCount} pros` : ''}
                     </p>
                   </div>
                   {isSelected ? (
-                    <CheckCircle2 className="h-4 w-4 text-[#EA580C] shrink-0" />
+                    <CheckCircle2 className="h-4 w-4 text-[#EA580C] shrink-0" aria-hidden="true" />
                   ) : (
-                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
                   )}
                 </button>
               );
             })}
             {filteredCities.length === 0 && (
               <p className="col-span-full py-6 text-center text-sm text-slate-500">
-                No matching launch city found. Close this dialog to request GharBondhu in your area.
+                {t('location.noCityMatch')}
               </p>
             )}
           </div>
         ) : (
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
-              <p className="text-xs font-semibold text-[#0F2342]">
-                Choose a neighborhood in {activeCity.name}
-              </p>
+              <p className="text-xs font-semibold text-[#0F2342]">{activeCity.name}</p>
               <button
                 type="button"
                 onClick={() => setActiveCityId(null)}
                 className="text-xs font-semibold text-[#EA580C] hover:underline"
               >
-                Change city
+                {t('location.changeCity')}
               </button>
             </div>
             <button
@@ -222,8 +225,10 @@ export const LocationSelectorModal: React.FC<{
               onClick={() => pickArea(activeCity, null)}
               className="w-full flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-left text-sm font-medium text-[#0F2342] hover:bg-slate-100"
             >
-              <span>All areas in {activeCity.name}</span>
-              <MapPin className="h-4 w-4 text-[#EA580C]" />
+              <span>
+                {t('location.allAreas')} {activeCity.name}
+              </span>
+              <MapPin className="h-4 w-4 text-[#EA580C]" aria-hidden="true" />
             </button>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
               {activeCity.areas.map((area) => {
@@ -241,7 +246,9 @@ export const LocationSelectorModal: React.FC<{
                   >
                     <p className="text-sm font-medium text-[#0F2342]">{area.name}</p>
                     {area.pincodes.length > 0 && (
-                      <p className="text-[11px] font-mono text-slate-500">PIN {area.pincodes.join(', ')}</p>
+                      <p className="text-[11px] font-mono text-slate-500 tabular-nums">
+                        PIN {area.pincodes.join(', ')}
+                      </p>
                     )}
                   </button>
                 );
@@ -258,22 +265,26 @@ export const LocationTriggerButton: React.FC<{
   location: LocationPreference | null;
   onClick: () => void;
   tone?: 'light' | 'dark';
-}> = ({ location, onClick, tone = 'light' }) => (
-  <button
-    type="button"
-    onClick={onClick}
-    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-      tone === 'dark'
-        ? 'border-white/20 bg-white/10 text-white hover:bg-white/20'
-        : 'border-slate-200 bg-slate-50 text-[#0F2342] hover:bg-slate-100'
-    }`}
-    aria-label="Select city and service area"
-  >
-    <MapPin className="h-3.5 w-3.5 text-[#EA580C] shrink-0" aria-hidden="true" />
-    <span>
-      {location
-        ? `${location.cityName}${location.serviceAreaName ? ` · ${location.serviceAreaName}` : ''}`
-        : 'Select City'}
-    </span>
-  </button>
-);
+}> = ({ location, onClick, tone = 'light' }) => {
+  const { t } = useI18n();
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 max-w-[180px] sm:max-w-[240px] ${
+        tone === 'dark'
+          ? 'border-white/20 bg-white/10 text-white hover:bg-white/20'
+          : 'border-slate-200 bg-slate-50 text-[#0F2342] hover:bg-slate-100'
+      }`}
+      aria-label={t('location.title')}
+    >
+      <MapPin className="h-3.5 w-3.5 text-[#EA580C] shrink-0" aria-hidden="true" />
+      <span className="truncate">
+        {location
+          ? `${location.cityName}${location.serviceAreaName ? ` · ${location.serviceAreaName}` : ''}`
+          : t('location.selectCity')}
+      </span>
+    </button>
+  );
+};
+

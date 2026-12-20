@@ -9,6 +9,9 @@ export const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const rawSessionSecret = (process.env.SESSION_SECRET || '').trim();
 export const HAS_SESSION_SECRET_ENV = rawSessionSecret.length >= 16;
 export const SESSION_SECRET = rawSessionSecret || crypto.randomBytes(32).toString('hex');
+const rawCompletionOtpSecret = (process.env.COMPLETION_OTP_SECRET || '').trim();
+export const HAS_COMPLETION_OTP_SECRET_ENV = rawCompletionOtpSecret.length >= 16;
+export const COMPLETION_OTP_SECRET = rawCompletionOtpSecret || SESSION_SECRET;
 export const SESSION_COOKIE_NAME = 'gharbondhu_sid';
 export const LEGACY_SESSION_COOKIE_NAME = 'gharsathi_sid';
 export const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
@@ -40,6 +43,38 @@ export const BUSINESS_CONFIG = {
   whatsappNumber: (process.env.VITE_WHATSAPP_NUMBER || '919435000000').replace(/\D/g, ''),
   upiId: (process.env.UPI_ID || 'gharbondhu@upi').trim(),
   upiMerchantName: (process.env.UPI_MERCHANT_NAME || 'GharBondhu Marketplace').trim(),
+};
+
+// Firebase Admin SDK configuration (server-side only; never commit private keys)
+const firebasePrivateKeyRaw = process.env.FIREBASE_PRIVATE_KEY || '';
+export const FIREBASE_ENV = {
+  projectId: (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim(),
+  clientEmail: (process.env.FIREBASE_CLIENT_EMAIL || '').trim(),
+  privateKey: firebasePrivateKeyRaw ? firebasePrivateKeyRaw.replace(/\\n/g, '\n').trim() : '',
+};
+
+export const HAS_FIREBASE_PROJECT = Boolean(FIREBASE_ENV.projectId);
+export const HAS_FIREBASE_ADMIN_CERT = Boolean(
+  FIREBASE_ENV.projectId && FIREBASE_ENV.clientEmail && FIREBASE_ENV.privateKey
+);
+export const HAS_FIREBASE_CLIENT_ENV = Boolean(
+  (process.env.VITE_FIREBASE_API_KEY || '').trim() &&
+    (process.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim() &&
+    (process.env.VITE_FIREBASE_PROJECT_ID || '').trim()
+);
+
+function clampInt(value: string | undefined, fallback: number, min: number, max: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+export const OTP_CONFIG = {
+  ttlMinutes: clampInt(process.env.COMPLETION_OTP_TTL_MINUTES, 10, 2, 60),
+  maxAttempts: clampInt(process.env.COMPLETION_OTP_MAX_ATTEMPTS, 5, 3, 10),
+  lockMinutes: clampInt(process.env.COMPLETION_OTP_LOCK_MINUTES, 15, 5, 60),
+  secret: COMPLETION_OTP_SECRET,
+  hasDedicatedSecret: HAS_COMPLETION_OTP_SECRET_ENV,
 };
 
 export function resolveUploadsDir(rawDir: string | undefined = process.env.UPLOAD_DIR): string {

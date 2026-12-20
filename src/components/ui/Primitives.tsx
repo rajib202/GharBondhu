@@ -10,22 +10,62 @@ import {
 } from 'lucide-react';
 import { buildWhatsAppLink } from '../../lib/api.ts';
 
-export const BrandMark: React.FC<{ tone?: 'light' | 'dark' }> = ({ tone = 'dark' }) => (
-  <span
-    className={`font-display text-lg font-extrabold tracking-tight whitespace-nowrap shrink-0 ${
-      tone === 'light' ? 'text-white' : 'text-[#0F2342]'
-    }`}
-  >
-    Ghar<span className="text-[#EA580C]">Bondhu</span>
-  </span>
-);
+export const BrandMark: React.FC<{ tone?: 'light' | 'dark'; showIcon?: boolean; size?: 'sm' | 'md' }> = ({
+  tone = 'dark',
+  showIcon = true,
+  size = 'md',
+}) => {
+  const [iconFailed, setIconFailed] = useState(false);
+  const iconBox = size === 'sm' ? 'h-7 w-7 rounded-md' : 'h-8 w-8 rounded-lg';
+
+  return (
+    <span className="inline-flex items-center gap-2 whitespace-nowrap shrink-0">
+      {showIcon &&
+        (iconFailed ? (
+          <span
+            className={`${iconBox} inline-flex items-center justify-center bg-[#0F2342] text-white shrink-0`}
+            style={{ backgroundColor: 'var(--gb-primary, #0F2342)' }}
+            aria-hidden="true"
+          >
+            <Home className={size === 'sm' ? 'h-4 w-4 text-[#EA580C]' : 'h-4.5 w-4.5 text-[#EA580C]'} />
+          </span>
+        ) : (
+          <img
+            src="/favicon.ico"
+            alt=""
+            width={size === 'sm' ? 28 : 32}
+            height={size === 'sm' ? 28 : 32}
+            onError={() => setIconFailed(true)}
+            className={`${iconBox} object-cover border border-slate-200/80 bg-white shrink-0`}
+          />
+        ))}
+      <span
+        className={`font-display ${
+          size === 'sm' ? 'text-base' : 'text-lg'
+        } font-extrabold tracking-tight ${
+          tone === 'light' ? 'text-white' : 'text-[#0F2342]'
+        }`}
+        style={tone === 'light' ? undefined : { color: 'var(--gb-primary, #0F2342)' }}
+      >
+        Ghar
+        <span
+          className="text-[#EA580C]"
+          style={{ color: tone === 'light' ? '#FDBA74' : 'var(--gb-accent, #EA580C)' }}
+        >
+          Bondhu
+        </span>
+      </span>
+    </span>
+  );
+};
 
 export const SafeImage: React.FC<{
   src: string | null | undefined;
   alt: string;
   className?: string;
   fallbackTitle?: string;
-}> = ({ src, alt, className = 'w-full h-full object-cover', fallbackTitle }) => {
+  loading?: 'lazy' | 'eager';
+}> = ({ src, alt, className = 'w-full h-full object-cover', fallbackTitle, loading = 'lazy' }) => {
   const [failed, setFailed] = useState(false);
 
   if (!src || failed) {
@@ -43,6 +83,8 @@ export const SafeImage: React.FC<{
     <img
       src={src}
       alt={alt}
+      loading={loading}
+      decoding="async"
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={className}
@@ -83,19 +125,34 @@ export const EmptyState: React.FC<{
   description: string;
   actionLabel?: string;
   onAction?: () => void;
-}> = ({ title, description, actionLabel, onAction }) => (
-  <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center">
+  secondaryActionLabel?: string;
+  onSecondaryAction?: () => void;
+}> = ({ title, description, actionLabel, onAction, secondaryActionLabel, onSecondaryAction }) => (
+  <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-10 text-center">
     <p className="font-display text-base font-semibold text-[#0F2342]">{title}</p>
     <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-500">{description}</p>
-    {actionLabel && onAction && (
-      <button
-        type="button"
-        onClick={onAction}
-        className="mt-5 inline-flex items-center rounded-lg bg-[#EA580C] px-4 py-2 text-sm font-medium text-white hover:bg-[#C2410C] transition-colors"
-      >
-        {actionLabel}
-      </button>
-    )}
+    {(actionLabel && onAction) || (secondaryActionLabel && onSecondaryAction) ? (
+      <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+        {actionLabel && onAction && (
+          <button
+            type="button"
+            onClick={onAction}
+            className="inline-flex items-center justify-center min-h-[44px] rounded-lg bg-[#EA580C] px-4 py-2 text-sm font-medium text-white hover:bg-[#C2410C] transition-colors"
+          >
+            {actionLabel}
+          </button>
+        )}
+        {secondaryActionLabel && onSecondaryAction && (
+          <button
+            type="button"
+            onClick={onSecondaryAction}
+            className="inline-flex items-center justify-center min-h-[44px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-[#0F2342] hover:bg-slate-50 transition-colors"
+          >
+            {secondaryActionLabel}
+          </button>
+        )}
+      </div>
+    ) : null}
   </div>
 );
 

@@ -7,7 +7,7 @@ import {
   SESSION_TTL_MS,
   resolveCookiePolicy,
 } from '../config.ts';
-import { demoStore, mysqlStore } from '../db/index.ts';
+import { assertStoreAvailable, demoStore, mysqlStore } from '../db/index.ts';
 
 export interface AuthRequest extends Request {
   user?: SafeUser;
@@ -20,6 +20,30 @@ export const authRateLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many authentication attempts. Please try again in 15 minutes.' },
+});
+
+export const loginRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many sign-in attempts. Please wait 15 minutes before trying again.' },
+});
+
+export const otpRequestRateLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many completion OTP requests. Please wait a few minutes and try again.' },
+});
+
+export const otpVerifyRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many OTP verification attempts. Please wait before trying again.' },
 });
 
 const SESSION_ID_PATTERN = /^[a-f0-9]{64}$/;
@@ -90,18 +114,23 @@ export function verifyMutationOrigin(req: Request, res: Response, next: NextFunc
 }
 
 export async function attachSession(req: AuthRequest, _res: Response, next: NextFunction) {
-  const sid = req.cookies?.[SESSION_COOKIE_NAME] || req.cookies?.[LEGACY_SESSION_COOKIE_NAME];
-  if (!sid || typeof sid !== 'string' || !SESSION_ID_PATTERN.test(sid)) {
+  try {
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] || req.cookies?.[LEGACY_SESSION_COOKIE_NAME];
+    if (!sid || typeof sid !== 'string' || !SESSION_ID_PATTERN.test(sid)) {
+      return next();
+    }
+    assertStoreAvailable();
+    const user = mysqlStore
+      ? await mysqlStore.getSessionUser(sid)
+      : await demoStore.getSessionUser(sid);
+    if (user) {
+      req.user = user;
+      req.sessionId = sid;
+    }
     return next();
+  } catch (err) {
+    return next(err);
   }
-  const user = mysqlStore
-    ? await mysqlStore.getSessionUser(sid)
-    : await demoStore.getSessionUser(sid);
-  if (user) {
-    req.user = user;
-    req.sessionId = sid;
-  }
-  next();
 }
 
 export function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {

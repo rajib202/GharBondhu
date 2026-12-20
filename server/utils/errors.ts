@@ -40,8 +40,13 @@ export function translateDatabaseError(err: unknown): AppError {
         'SCHEMA_MISSING'
       );
     case 'ECONNREFUSED':
+    case 'ECONNRESET':
+    case 'ENOTFOUND':
+    case 'EHOSTUNREACH':
     case 'ETIMEDOUT':
     case 'PROTOCOL_CONNECTION_LOST':
+    case 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR':
+    case 'ER_CON_COUNT_ERROR':
     case 'ER_ACCESS_DENIED_ERROR':
       return new AppError(503, 'Database service is temporarily unavailable.', 'DB_UNAVAILABLE');
     default: {

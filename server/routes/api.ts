@@ -19,10 +19,36 @@ import {
   type ServiceAreaRequestStatus,
   type SubscriptionStatus,
 } from '../../src/shared/types.ts';
+import {
+  derivePopularSearchTerms,
+  searchCatalogProviders,
+  searchCatalogServices,
+} from '../../src/shared/search.ts';
 import { ALLOWED_UPLOAD_EXTENSIONS, BUSINESS_CONFIG, safeUploadPath } from '../config.ts';
-import { checkDatabaseHealth, demoStore, getDataMode, mysqlStore } from '../db/index.ts';
+import { assertStoreAvailable, checkDatabaseHealth, demoStore, getDataMode, mysqlStore } from '../db/index.ts';
 import { resolveCommissionRule } from '../db/marketplaceData.ts';
-import { type AuthRequest, requireAuth, requireRole } from '../middleware/auth.ts';
+import {
+  getAdminSiteConfig,
+  getPublicSiteConfig,
+  publishSiteConfig,
+  rollbackSiteConfig,
+  saveSiteConfigDraft,
+} from '../services/siteConfigService.ts';
+import {
+  getAdminOtpSmsSettings,
+  getMaintenanceStatus,
+  getSmsDeliveryLogs,
+  testSmsProviderConnection,
+  updateAdminOtpSmsSettings,
+  updateMaintenanceMode,
+} from '../services/smsOtpService.ts';
+import {
+  type AuthRequest,
+  otpRequestRateLimiter,
+  otpVerifyRateLimiter,
+  requireAuth,
+  requireRole,
+} from '../middleware/auth.ts';
 import {
   canUserAccessUpload,
   getPendingUploadOwner,
@@ -30,6 +56,8 @@ import {
   uploadImage,
 } from '../middleware/upload.ts';
 import { translateDatabaseError } from '../utils/errors.ts';
+import { assertProviderSlotAvailable, withBookingSlotLock } from '../services/phase3Service.ts';
+import phase3Router from './phase3.ts';
 
 const router = Router();
 
@@ -58,6 +86,17 @@ function getScopedCityId(req: AuthRequest): number | null {
   return null;
 }
 
+// Strictly refuse in-memory fallback for all operational routes when running in production
+router.use((req, res, next) => {
+  if (req.path === '/health') return next();
+  try {
+    assertStoreAvailable();
+    return next();
+  } catch (err) {
+    return fail(res, 503, err);
+  }
+});
+
 // ---------- Public Health, Locations, Catalog & Safe Providers ----------
 router.get('/health', async (_req, res) => {
   const health = await checkDatabaseHealth();
@@ -70,92 +109,176 @@ router.get('/health', async (_req, res) => {
 });
 
 router.get('/locations', async (_req, res) => {
-  const states = mysqlStore ? await mysqlStore.listStates() : demoStore.listStates();
-  const cities = mysqlStore ? await mysqlStore.listCities(false) : demoStore.listCities(false);
-  res.json({ states, cities });
+  try {
+    const states = mysqlStore ? await mysqlStore.listStates() : demoStore.listStates();
+    const cities = mysqlStore ? await mysqlStore.listCities(false) : demoStore.listCities(false);
+    res.json({ states, cities });
+  } catch (err) {
+    fail(res, 500, err);
+  }
 });
 
 router.get('/catalog', async (req, res) => {
-  const cityId = req.query.cityId ? asId(req.query.cityId) : null;
-  const serviceAreaId = req.query.serviceAreaId ? asId(req.query.serviceAreaId) : null;
-  const category = typeof req.query.category === 'string' && req.query.category.trim() ? req.query.category.trim() : undefined;
-  const q = typeof req.query.q === 'string' ? req.query.q.trim() : undefined;
-  const minPrice = req.query.minPrice !== undefined && req.query.minPrice !== '' ? Number(req.query.minPrice) : undefined;
-  const maxPrice = req.query.maxPrice !== undefined && req.query.maxPrice !== '' ? Number(req.query.maxPrice) : undefined;
-  const minRating = req.query.minRating !== undefined && req.query.minRating !== '' ? Number(req.query.minRating) : undefined;
-  const availableOnly = req.query.availableOnly !== 'false';
+  try {
+    const cityId = req.query.cityId ? asId(req.query.cityId) : null;
+    const serviceAreaId = req.query.serviceAreaId ? asId(req.query.serviceAreaId) : null;
+    const category = typeof req.query.category === 'string' && req.query.category.trim() ? req.query.category.trim() : undefined;
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : undefined;
+    const minPrice = req.query.minPrice !== undefined && req.query.minPrice !== '' ? Number(req.query.minPrice) : undefined;
+    const maxPrice = req.query.maxPrice !== undefined && req.query.maxPrice !== '' ? Number(req.query.maxPrice) : undefined;
+    const minRating = req.query.minRating !== undefined && req.query.minRating !== '' ? Number(req.query.minRating) : undefined;
+    const availableOnly = req.query.availableOnly !== 'false';
 
-  const cities = mysqlStore ? await mysqlStore.listCities(false) : demoStore.listCities(false);
-  const services = mysqlStore
-    ? await mysqlStore.listServicesForLocation(cityId)
-    : demoStore.listServicesForLocation(cityId, serviceAreaId);
-  const plans = mysqlStore ? await mysqlStore.listPlans() : demoStore.plans.filter((p) => p.isActive);
-  const providers = mysqlStore
-    ? await mysqlStore.listPublicProviders({
-        cityId: cityId || undefined,
-        serviceAreaId: serviceAreaId || undefined,
-        category,
-        q,
-        minPrice: Number.isFinite(minPrice) ? minPrice : undefined,
-        maxPrice: Number.isFinite(maxPrice) ? maxPrice : undefined,
-        minRating: Number.isFinite(minRating) ? minRating : undefined,
-        availableOnly,
-      })
-    : demoStore.listPublicProviders({
-        cityId: cityId || undefined,
-        serviceAreaId: serviceAreaId || undefined,
-        category,
-        q,
-        minPrice: Number.isFinite(minPrice) ? minPrice : undefined,
-        maxPrice: Number.isFinite(maxPrice) ? maxPrice : undefined,
-        minRating: Number.isFinite(minRating) ? minRating : undefined,
-        availableOnly,
-      });
+    const cities = mysqlStore ? await mysqlStore.listCities(false) : demoStore.listCities(false);
+    const services = mysqlStore
+      ? await mysqlStore.listServicesForLocation(cityId)
+      : demoStore.listServicesForLocation(cityId, serviceAreaId);
+    const plans = mysqlStore ? await mysqlStore.listPlans() : demoStore.plans.filter((p) => p.isActive);
+    const providers = mysqlStore
+      ? await mysqlStore.listPublicProviders({
+          cityId: cityId || undefined,
+          serviceAreaId: serviceAreaId || undefined,
+          category,
+          q,
+          minPrice: Number.isFinite(minPrice) ? minPrice : undefined,
+          maxPrice: Number.isFinite(maxPrice) ? maxPrice : undefined,
+          minRating: Number.isFinite(minRating) ? minRating : undefined,
+          availableOnly,
+        })
+      : demoStore.listPublicProviders({
+          cityId: cityId || undefined,
+          serviceAreaId: serviceAreaId || undefined,
+          category,
+          q,
+          minPrice: Number.isFinite(minPrice) ? minPrice : undefined,
+          maxPrice: Number.isFinite(maxPrice) ? maxPrice : undefined,
+          minRating: Number.isFinite(minRating) ? minRating : undefined,
+          availableOnly,
+        });
 
-  const recentReviews = mysqlStore
-    ? await mysqlStore.getRecentPublicReviews(cityId)
-    : demoStore.getRecentPublicReviews();
+    const recentReviews = mysqlStore
+      ? await mysqlStore.getRecentPublicReviews(cityId)
+      : demoStore.getRecentPublicReviews();
 
-  res.json({
-    dataMode: getDataMode(),
-    services,
-    categories: MARKETPLACE_CATEGORIES,
-    plans,
-    cities,
-    providers,
-    recentReviews,
-    whatsappNumber: BUSINESS_CONFIG.whatsappNumber,
-    upiId: BUSINESS_CONFIG.upiId,
-    upiMerchantName: BUSINESS_CONFIG.upiMerchantName,
-  });
+    const siteConfig = await getPublicSiteConfig();
+    const maintenance = await getMaintenanceStatus();
+
+    res.json({
+      dataMode: getDataMode(),
+      services,
+      categories: MARKETPLACE_CATEGORIES,
+      plans,
+      cities,
+      providers,
+      recentReviews,
+      whatsappNumber: BUSINESS_CONFIG.whatsappNumber,
+      upiId: BUSINESS_CONFIG.upiId,
+      upiMerchantName: BUSINESS_CONFIG.upiMerchantName,
+      siteConfig,
+      maintenance,
+    });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+router.get('/site-config', async (_req, res) => {
+  try {
+    const config = await getPublicSiteConfig();
+    res.json({ config });
+  } catch (err) {
+    fail(res, 500, err);
+  }
 });
 
 router.get('/providers', async (req, res) => {
-  const cityId = req.query.cityId ? asId(req.query.cityId) : undefined;
-  const serviceAreaId = req.query.serviceAreaId ? asId(req.query.serviceAreaId) : undefined;
-  const serviceId = req.query.serviceId ? asId(req.query.serviceId) : undefined;
-  const category = typeof req.query.category === 'string' && req.query.category.trim() ? req.query.category.trim() : undefined;
-  const q = typeof req.query.q === 'string' ? req.query.q.trim() : undefined;
-  const minPrice = req.query.minPrice !== undefined && req.query.minPrice !== '' ? Number(req.query.minPrice) : undefined;
-  const maxPrice = req.query.maxPrice !== undefined && req.query.maxPrice !== '' ? Number(req.query.maxPrice) : undefined;
-  const minRating = req.query.minRating !== undefined && req.query.minRating !== '' ? Number(req.query.minRating) : undefined;
-  const availableOnly = req.query.availableOnly !== 'false';
+  try {
+    const cityId = req.query.cityId ? asId(req.query.cityId) : undefined;
+    const serviceAreaId = req.query.serviceAreaId ? asId(req.query.serviceAreaId) : undefined;
+    const serviceId = req.query.serviceId ? asId(req.query.serviceId) : undefined;
+    const category = typeof req.query.category === 'string' && req.query.category.trim() ? req.query.category.trim() : undefined;
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : undefined;
+    const minPrice = req.query.minPrice !== undefined && req.query.minPrice !== '' ? Number(req.query.minPrice) : undefined;
+    const maxPrice = req.query.maxPrice !== undefined && req.query.maxPrice !== '' ? Number(req.query.maxPrice) : undefined;
+    const minRating = req.query.minRating !== undefined && req.query.minRating !== '' ? Number(req.query.minRating) : undefined;
+    const availableOnly = req.query.availableOnly !== 'false';
 
-  const filters = {
-    cityId: cityId || undefined,
-    serviceAreaId: serviceAreaId || undefined,
-    serviceId: serviceId || undefined,
-    category,
-    q,
-    minPrice: Number.isFinite(minPrice) ? minPrice : undefined,
-    maxPrice: Number.isFinite(maxPrice) ? maxPrice : undefined,
-    minRating: Number.isFinite(minRating) ? minRating : undefined,
-    availableOnly,
-  };
-  const providers = mysqlStore
-    ? await mysqlStore.listPublicProviders(filters)
-    : demoStore.listPublicProviders(filters);
-  res.json({ providers });
+    const filters = {
+      cityId: cityId || undefined,
+      serviceAreaId: serviceAreaId || undefined,
+      serviceId: serviceId || undefined,
+      category,
+      q,
+      minPrice: Number.isFinite(minPrice) ? minPrice : undefined,
+      maxPrice: Number.isFinite(maxPrice) ? maxPrice : undefined,
+      minRating: Number.isFinite(minRating) ? minRating : undefined,
+      availableOnly,
+    };
+    const providers = mysqlStore
+      ? await mysqlStore.listPublicProviders(filters)
+      : demoStore.listPublicProviders(filters);
+    res.json({ providers });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+router.get('/providers/:id', async (req, res) => {
+  try {
+    const providerId = asId(req.params.id);
+    if (!providerId) return res.status(400).json({ error: 'Invalid provider ID.' });
+    const profile = mysqlStore
+      ? await mysqlStore.getPublicProviderProfile(providerId)
+      : demoStore.getPublicProviderProfile(providerId);
+    if (!profile) return res.status(404).json({ error: 'Verified provider profile not found.' });
+    return res.json({ provider: profile });
+  } catch (err) {
+    return fail(res, 500, err);
+  }
+});
+
+router.get('/search', async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
+    const cityId = req.query.cityId ? asId(req.query.cityId) : null;
+    const serviceAreaId = req.query.serviceAreaId ? asId(req.query.serviceAreaId) : null;
+    const limitRaw = req.query.limit ? Number(req.query.limit) : 8;
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(20, Math.floor(limitRaw))) : 8;
+
+    const allServices = mysqlStore
+      ? await mysqlStore.listServicesForLocation(cityId)
+      : demoStore.listServicesForLocation(cityId, serviceAreaId);
+    const activeServices = allServices.filter((s) => s.isActive);
+    const popularSearches = derivePopularSearchTerms(activeServices);
+
+    const allProviders = mysqlStore
+      ? await mysqlStore.listPublicProviders({
+          cityId: cityId || undefined,
+          serviceAreaId: serviceAreaId || undefined,
+          availableOnly: false,
+        })
+      : demoStore.listPublicProviders({
+          cityId: cityId || undefined,
+          serviceAreaId: serviceAreaId || undefined,
+          availableOnly: false,
+        });
+
+    const services = searchCatalogServices(activeServices, q, limit);
+    const providers = q ? searchCatalogProviders(allProviders, q, 6) : allProviders.slice(0, 4);
+    const categories = q
+      ? Array.from(new Set(services.map((s) => s.category))).slice(0, 4)
+      : MARKETPLACE_CATEGORIES.slice(0, 4);
+
+    return res.json({
+      query: q,
+      services,
+      providers,
+      categories,
+      popularSearches,
+    });
+  } catch (err) {
+    return fail(res, 500, err);
+  }
 });
 
 // Public or signed-in unavailable-area request
@@ -256,22 +379,30 @@ router.post('/upload-photo', requireAuth, uploadImage.single('photo'), async (re
 
 // ---------- Notifications ----------
 router.get('/notifications', requireAuth, async (req: AuthRequest, res) => {
-  const items = mysqlStore
-    ? await mysqlStore.listNotifications(req.user!.id)
-    : demoStore.notifications.filter((n) => n.userId === req.user!.id);
-  res.json({ notifications: items });
+  try {
+    const items = mysqlStore
+      ? await mysqlStore.listNotifications(req.user!.id)
+      : demoStore.notifications.filter((n) => n.userId === req.user!.id);
+    res.json({ notifications: items });
+  } catch (err) {
+    fail(res, 500, err);
+  }
 });
 
 router.post('/notifications/mark-read', requireAuth, async (req: AuthRequest, res) => {
-  const id = req.body?.id ? Number(req.body.id) : undefined;
-  if (mysqlStore) {
-    await mysqlStore.markNotificationRead(req.user!.id, id);
-  } else {
-    demoStore.notifications.forEach((n) => {
-      if (n.userId === req.user!.id && (!id || n.id === id)) n.isRead = true;
-    });
+  try {
+    const id = req.body?.id ? Number(req.body.id) : undefined;
+    if (mysqlStore) {
+      await mysqlStore.markNotificationRead(req.user!.id, id);
+    } else {
+      demoStore.notifications.forEach((n) => {
+        if (n.userId === req.user!.id && (!id || n.id === id)) n.isRead = true;
+      });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    fail(res, 500, err);
   }
-  res.json({ ok: true });
 });
 
 // ---------- Customer Routes (Strictly Own Records) ----------
@@ -292,27 +423,31 @@ const propertySchema = z.object({
 });
 
 router.get('/customer/overview', requireRole('customer'), async (req: AuthRequest, res) => {
-  const uid = req.user!.id;
-  const [properties, bookings, subscriptions, inspections, invoices, complaints, notifications] = mysqlStore
-    ? await Promise.all([
-        mysqlStore.listProperties(uid),
-        mysqlStore.listBookings({ customerId: uid }),
-        mysqlStore.listSubscriptions(uid),
-        mysqlStore.listInspections({ customerId: uid }),
-        mysqlStore.listInvoices(uid),
-        mysqlStore.listComplaints(uid),
-        mysqlStore.listNotifications(uid),
-      ])
-    : [
-        demoStore.properties.filter((p) => p.customerId === uid),
-        demoStore.bookings.filter((b) => b.customerId === uid),
-        demoStore.subscriptions.filter((s) => s.customerId === uid),
-        demoStore.inspections.filter((r) => r.customerId === uid),
-        demoStore.invoices.filter((i) => i.customerId === uid),
-        demoStore.complaints.filter((c) => c.customerId === uid),
-        demoStore.notifications.filter((n) => n.userId === uid),
-      ];
-  res.json({ properties, bookings, subscriptions, inspections, invoices, complaints, notifications });
+  try {
+    const uid = req.user!.id;
+    const [properties, bookings, subscriptions, inspections, invoices, complaints, notifications] = mysqlStore
+      ? await Promise.all([
+          mysqlStore.listProperties(uid),
+          mysqlStore.listBookings({ customerId: uid }),
+          mysqlStore.listSubscriptions(uid),
+          mysqlStore.listInspections({ customerId: uid }),
+          mysqlStore.listInvoices(uid),
+          mysqlStore.listComplaints(uid),
+          mysqlStore.listNotifications(uid),
+        ])
+      : [
+          demoStore.properties.filter((p) => p.customerId === uid),
+          demoStore.bookings.filter((b) => b.customerId === uid),
+          demoStore.subscriptions.filter((s) => s.customerId === uid),
+          demoStore.inspections.filter((r) => r.customerId === uid),
+          demoStore.invoices.filter((i) => i.customerId === uid),
+          demoStore.complaints.filter((c) => c.customerId === uid),
+          demoStore.notifications.filter((n) => n.userId === uid),
+        ];
+    res.json({ properties, bookings, subscriptions, inspections, invoices, complaints, notifications });
+  } catch (err) {
+    fail(res, 500, err);
+  }
 });
 
 router.post('/customer/properties', requireRole('customer'), async (req: AuthRequest, res) => {
@@ -338,14 +473,18 @@ router.post('/customer/properties', requireRole('customer'), async (req: AuthReq
 });
 
 router.get('/customer/properties/:id', requireRole('customer'), async (req: AuthRequest, res) => {
-  const id = asId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid property ID.' });
-  const list = mysqlStore
-    ? await mysqlStore.listProperties(req.user!.id)
-    : demoStore.properties.filter((p) => p.customerId === req.user!.id);
-  const property = list.find((p) => p.id === id);
-  if (!property) return res.status(404).json({ error: 'Property not found.' });
-  res.json({ property });
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid property ID.' });
+    const list = mysqlStore
+      ? await mysqlStore.listProperties(req.user!.id)
+      : demoStore.properties.filter((p) => p.customerId === req.user!.id);
+    const property = list.find((p) => p.id === id);
+    if (!property) return res.status(404).json({ error: 'Property not found.' });
+    res.json({ property });
+  } catch (err) {
+    fail(res, 500, err);
+  }
 });
 
 router.put('/customer/properties/:id', requireRole('customer'), async (req: AuthRequest, res) => {
@@ -382,36 +521,48 @@ router.delete('/customer/properties/:id', requireRole('customer'), async (req: A
 });
 
 router.get('/customer/bookings/:id', requireRole('customer'), async (req: AuthRequest, res) => {
-  const id = asId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
-  const list = mysqlStore
-    ? await mysqlStore.listBookings({ customerId: req.user!.id })
-    : demoStore.bookings.filter((b) => b.customerId === req.user!.id);
-  const booking = list.find((b) => b.id === id);
-  if (!booking) return res.status(404).json({ error: 'Booking not found.' });
-  res.json({ booking });
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
+    const list = mysqlStore
+      ? await mysqlStore.listBookings({ customerId: req.user!.id })
+      : demoStore.bookings.filter((b) => b.customerId === req.user!.id);
+    const booking = list.find((b) => b.id === id);
+    if (!booking) return res.status(404).json({ error: 'Booking not found.' });
+    res.json({ booking });
+  } catch (err) {
+    fail(res, 500, err);
+  }
 });
 
 router.get('/customer/inspections/:id', requireRole('customer'), async (req: AuthRequest, res) => {
-  const id = asId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid inspection report ID.' });
-  const list = mysqlStore
-    ? await mysqlStore.listInspections({ customerId: req.user!.id })
-    : demoStore.inspections.filter((r) => r.customerId === req.user!.id);
-  const report = list.find((r) => r.id === id);
-  if (!report) return res.status(404).json({ error: 'Inspection report not found.' });
-  res.json({ report });
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid inspection report ID.' });
+    const list = mysqlStore
+      ? await mysqlStore.listInspections({ customerId: req.user!.id })
+      : demoStore.inspections.filter((r) => r.customerId === req.user!.id);
+    const report = list.find((r) => r.id === id);
+    if (!report) return res.status(404).json({ error: 'Inspection report not found.' });
+    res.json({ report });
+  } catch (err) {
+    fail(res, 500, err);
+  }
 });
 
 router.get('/customer/invoices/:id', requireRole('customer'), async (req: AuthRequest, res) => {
-  const id = asId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid invoice ID.' });
-  const list = mysqlStore
-    ? await mysqlStore.listInvoices(req.user!.id)
-    : demoStore.invoices.filter((i) => i.customerId === req.user!.id);
-  const invoice = list.find((i) => i.id === id);
-  if (!invoice) return res.status(404).json({ error: 'Invoice not found.' });
-  res.json({ invoice });
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid invoice ID.' });
+    const list = mysqlStore
+      ? await mysqlStore.listInvoices(req.user!.id)
+      : demoStore.invoices.filter((i) => i.customerId === req.user!.id);
+    const invoice = list.find((i) => i.id === id);
+    if (!invoice) return res.status(404).json({ error: 'Invoice not found.' });
+    res.json({ invoice });
+  } catch (err) {
+    fail(res, 500, err);
+  }
 });
 
 const bookingCreateSchema = z.object({
@@ -421,15 +572,46 @@ const bookingCreateSchema = z.object({
   preferredSlot: z.string().trim().min(3).max(40),
   customerNotes: z.string().trim().max(600).default(''),
   preferredProviderId: z.coerce.number().int().positive().nullable().optional(),
+  problemDescription: z.string().trim().max(1200).optional(),
+  partsExpectation: z.enum(['yes', 'no', 'unsure']).optional(),
+  knownPartName: z.string().trim().max(200).nullable().optional(),
+  requirementPhotoUrl: z.string().trim().max(500).nullable().optional(),
 });
 
 router.post('/customer/bookings', requireRole('customer'), async (req: AuthRequest, res) => {
   try {
+    const maintenance = await getMaintenanceStatus();
+    if (maintenance.enabled) {
+      return res.status(503).json({
+        error: maintenance.message || 'Bookings are temporarily paused for scheduled maintenance.',
+        code: 'MAINTENANCE_MODE',
+      });
+    }
     const parsed = bookingCreateSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Please select a property, service, date, and time slot.' });
-    const booking = mysqlStore
-      ? await mysqlStore.createBooking(req.user!, parsed.data)
-      : demoStore.createBooking(req.user!, parsed.data);
+    if (!(await authorizeUploadUrl(req.user!, parsed.data.requirementPhotoUrl))) {
+      return res.status(403).json({ error: 'You do not have permission to attach the selected requirement photo.' });
+    }
+    const runCreate = async () => {
+      if (parsed.data.preferredProviderId) {
+        await assertProviderSlotAvailable(
+          parsed.data.preferredProviderId,
+          parsed.data.preferredDate,
+          parsed.data.preferredSlot
+        );
+      }
+      return mysqlStore
+        ? await mysqlStore.createBooking(req.user!, parsed.data)
+        : demoStore.createBooking(req.user!, parsed.data);
+    };
+    const booking = parsed.data.preferredProviderId
+      ? await withBookingSlotLock(
+          parsed.data.preferredProviderId,
+          parsed.data.preferredDate,
+          parsed.data.preferredSlot,
+          runCreate
+        )
+      : await runCreate();
     res.status(201).json({ booking });
   } catch (err) {
     fail(res, 400, err);
@@ -471,6 +653,13 @@ router.post('/customer/bookings/:id/review', requireRole('customer'), async (req
 
 router.post('/customer/subscriptions', requireRole('customer'), async (req: AuthRequest, res) => {
   try {
+    const maintenance = await getMaintenanceStatus();
+    if (maintenance.enabled) {
+      return res.status(503).json({
+        error: maintenance.message || 'New subscriptions are temporarily paused for scheduled maintenance.',
+        code: 'MAINTENANCE_MODE',
+      });
+    }
     const parsed = z
       .object({
         propertyId: z.coerce.number().int().positive(),
@@ -567,45 +756,49 @@ function attachEffectiveCommissions(users: SafeUser[], rules: CommissionRuleReco
 
 // ---------- Provider / Partner Routes (Strictly Own Records) ----------
 router.get('/partner/overview', requireRole('partner'), async (req: AuthRequest, res) => {
-  const uid = req.user!.id;
-  const [jobs, commissions, earnings, payouts, inspections, notifications, commissionRules] = mysqlStore
-    ? await Promise.all([
-        mysqlStore.listBookings({ partnerId: uid }),
-        mysqlStore.listCommissions(uid),
-        mysqlStore.listProviderEarnings({ providerId: uid }),
-        mysqlStore.listProviderPayouts({ providerId: uid }),
-        mysqlStore.listInspections({ inspectorId: uid }),
-        mysqlStore.listNotifications(uid),
-        mysqlStore.listCommissionRules(),
-      ])
-    : [
-        demoStore.bookings.filter((b) => b.assignedPartnerId === uid),
-        demoStore.commissions.filter((c) => c.partnerId === uid),
-        demoStore.providerEarnings.filter((e) => e.providerId === uid),
-        demoStore.providerPayouts.filter((p) => p.providerId === uid),
-        demoStore.inspections.filter((r) => r.inspectorId === uid),
-        demoStore.notifications.filter((n) => n.userId === uid),
-        demoStore.listCommissionRules(),
-      ];
-  const reviews = mysqlStore
-    ? await mysqlStore.listPartnerReviews(uid)
-    : demoStore.listPartnerReviews(uid);
-  const effectiveCommission = resolveEffectiveCommissionForProvider(
-    commissionRules,
-    uid,
-    req.user!.partnerProfile?.cityId ?? null
-  );
-  res.json({
-    profile: req.user,
-    effectiveCommission,
-    jobs,
-    commissions,
-    earnings,
-    payouts,
-    inspections,
-    notifications,
-    reviews,
-  });
+  try {
+    const uid = req.user!.id;
+    const [jobs, commissions, earnings, payouts, inspections, notifications, commissionRules] = mysqlStore
+      ? await Promise.all([
+          mysqlStore.listBookings({ partnerId: uid }),
+          mysqlStore.listCommissions(uid),
+          mysqlStore.listProviderEarnings({ providerId: uid }),
+          mysqlStore.listProviderPayouts({ providerId: uid }),
+          mysqlStore.listInspections({ inspectorId: uid }),
+          mysqlStore.listNotifications(uid),
+          mysqlStore.listCommissionRules(),
+        ])
+      : [
+          demoStore.bookings.filter((b) => b.assignedPartnerId === uid),
+          demoStore.commissions.filter((c) => c.partnerId === uid),
+          demoStore.providerEarnings.filter((e) => e.providerId === uid),
+          demoStore.providerPayouts.filter((p) => p.providerId === uid),
+          demoStore.inspections.filter((r) => r.inspectorId === uid),
+          demoStore.notifications.filter((n) => n.userId === uid),
+          demoStore.listCommissionRules(),
+        ];
+    const reviews = mysqlStore
+      ? await mysqlStore.listPartnerReviews(uid)
+      : demoStore.listPartnerReviews(uid);
+    const effectiveCommission = resolveEffectiveCommissionForProvider(
+      commissionRules,
+      uid,
+      req.user!.partnerProfile?.cityId ?? null
+    );
+    res.json({
+      profile: req.user,
+      effectiveCommission,
+      jobs,
+      commissions,
+      earnings,
+      payouts,
+      inspections,
+      notifications,
+      reviews,
+    });
+  } catch (err) {
+    fail(res, 500, err);
+  }
 });
 
 router.get('/partner/finance', requireRole('partner'), async (req: AuthRequest, res) => {
@@ -653,7 +846,7 @@ router.put('/partner/marketplace-settings', requireRole('partner'), async (req: 
             z.object({
               serviceId: z.coerce.number().int().positive(),
               customPrice: z.coerce.number().min(0).max(500000).nullable(),
-              pricingType: z.enum(['fixed', 'quotation']),
+              pricingType: z.enum(['fixed', 'minimum', 'quotation']),
               isActive: z.boolean(),
             })
           )
@@ -723,15 +916,42 @@ router.post('/partner/jobs/:id/status', requireRole('partner'), async (req: Auth
         completionNotes: z.string().trim().max(1000).optional(),
         beforePhotoUrl: z.string().trim().max(255).nullable().optional(),
         afterPhotoUrl: z.string().trim().max(255).nullable().optional(),
+        otpCode: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit completion OTP from the customer.').optional(),
       })
       .safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ error: 'Invalid status update.' });
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid status update.' });
+    }
     if (
       !(await authorizeUploadUrl(req.user!, parsed.data.beforePhotoUrl)) ||
       !(await authorizeUploadUrl(req.user!, parsed.data.afterPhotoUrl))
     ) {
       return res.status(403).json({ error: 'You do not have permission to attach one or more photos.' });
     }
+
+    if (parsed.data.status === 'Completed') {
+      if (!parsed.data.otpCode) {
+        return res.status(400).json({
+          error: 'Customer completion OTP verification is required before marking this job Completed.',
+          code: 'COMPLETION_OTP_REQUIRED',
+        });
+      }
+      const result = mysqlStore
+        ? await mysqlStore.verifyAndCompleteBookingWithOtp(req.user!, id, parsed.data.otpCode, {
+            completionNotes: parsed.data.completionNotes,
+            beforePhotoUrl: parsed.data.beforePhotoUrl,
+            afterPhotoUrl: parsed.data.afterPhotoUrl,
+            ipAddress: req.ip,
+          })
+        : demoStore.verifyAndCompleteBookingWithOtp(req.user!, id, parsed.data.otpCode, {
+            completionNotes: parsed.data.completionNotes,
+            beforePhotoUrl: parsed.data.beforePhotoUrl,
+            afterPhotoUrl: parsed.data.afterPhotoUrl,
+            ipAddress: req.ip,
+          });
+      return res.json({ job: result.booking, otpSummary: result.otpSummary });
+    }
+
     const updated = mysqlStore
       ? await mysqlStore.updateBookingStatus(req.user!, id, parsed.data.status, parsed.data.note, {
           completionNotes: parsed.data.completionNotes,
@@ -746,6 +966,267 @@ router.post('/partner/jobs/:id/status', requireRole('partner'), async (req: Auth
     res.json({ job: updated });
   } catch (err) {
     fail(res, 400, err);
+  }
+});
+
+// ---------- Stage 5: Secure Job Completion OTP Endpoints ----------
+
+router.post(
+  '/partner/jobs/:id/completion-otp/request',
+  requireRole('partner'),
+  otpRequestRateLimiter,
+  async (req: AuthRequest, res) => {
+    try {
+      const id = asId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'Invalid job ID.' });
+      const parsed = z
+        .object({
+          beforePhotoUrl: z.string().trim().max(255).nullable().optional(),
+          afterPhotoUrl: z.string().trim().max(255).nullable().optional(),
+          completionNotes: z.string().trim().max(1000).optional(),
+        })
+        .safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid completion verification request.' });
+      }
+      if (
+        !(await authorizeUploadUrl(req.user!, parsed.data.beforePhotoUrl)) ||
+        !(await authorizeUploadUrl(req.user!, parsed.data.afterPhotoUrl))
+      ) {
+        return res.status(403).json({ error: 'You do not have permission to attach one or more completion photos.' });
+      }
+      const result = mysqlStore
+        ? await mysqlStore.requestBookingCompletionOtp(req.user!, id, {
+            beforePhotoUrl: parsed.data.beforePhotoUrl,
+            afterPhotoUrl: parsed.data.afterPhotoUrl,
+            completionNotes: parsed.data.completionNotes,
+            ipAddress: req.ip,
+          })
+        : demoStore.requestBookingCompletionOtp(req.user!, id, {
+            beforePhotoUrl: parsed.data.beforePhotoUrl,
+            afterPhotoUrl: parsed.data.afterPhotoUrl,
+            completionNotes: parsed.data.completionNotes,
+            ipAddress: req.ip,
+          });
+      // Security: Never expose the plaintext OTP in provider response
+      res.status(201).json({ job: result.booking, otpSummary: result.otpSummary });
+    } catch (err) {
+      fail(res, 400, err);
+    }
+  }
+);
+
+router.post(
+  '/partner/jobs/:id/completion-otp/verify',
+  requireRole('partner'),
+  otpVerifyRateLimiter,
+  async (req: AuthRequest, res) => {
+    try {
+      const id = asId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'Invalid job ID.' });
+      const parsed = z
+        .object({
+          otpCode: z.string().trim().regex(/^\d{6}$/, 'Enter a valid 6-digit completion OTP.'),
+          completionNotes: z.string().trim().max(1000).optional(),
+          beforePhotoUrl: z.string().trim().max(255).nullable().optional(),
+          afterPhotoUrl: z.string().trim().max(255).nullable().optional(),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a valid 6-digit completion OTP.' });
+      }
+      if (
+        !(await authorizeUploadUrl(req.user!, parsed.data.beforePhotoUrl)) ||
+        !(await authorizeUploadUrl(req.user!, parsed.data.afterPhotoUrl))
+      ) {
+        return res.status(403).json({ error: 'You do not have permission to attach one or more photos.' });
+      }
+      const result = mysqlStore
+        ? await mysqlStore.verifyAndCompleteBookingWithOtp(req.user!, id, parsed.data.otpCode, {
+            completionNotes: parsed.data.completionNotes,
+            beforePhotoUrl: parsed.data.beforePhotoUrl,
+            afterPhotoUrl: parsed.data.afterPhotoUrl,
+            ipAddress: req.ip,
+          })
+        : demoStore.verifyAndCompleteBookingWithOtp(req.user!, id, parsed.data.otpCode, {
+            completionNotes: parsed.data.completionNotes,
+            beforePhotoUrl: parsed.data.beforePhotoUrl,
+            afterPhotoUrl: parsed.data.afterPhotoUrl,
+            ipAddress: req.ip,
+          });
+      res.json({ job: result.booking, otpSummary: result.otpSummary });
+    } catch (err) {
+      fail(res, 400, err);
+    }
+  }
+);
+
+router.get('/customer/bookings/:id/completion-otp', requireRole('customer'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
+    const payload = mysqlStore
+      ? await mysqlStore.getCustomerCompletionOtp(req.user!, id, { ipAddress: req.ip })
+      : demoStore.getCustomerCompletionOtp(req.user!, id, { ipAddress: req.ip });
+    res.json({ completionOtp: payload });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post(
+  '/customer/bookings/:id/completion-otp/confirm',
+  requireRole('customer'),
+  otpVerifyRateLimiter,
+  async (req: AuthRequest, res) => {
+    try {
+      const id = asId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
+      const parsed = z
+        .object({
+          otpCode: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit completion OTP.'),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a valid 6-digit completion OTP.' });
+      }
+      const result = mysqlStore
+        ? await mysqlStore.verifyAndCompleteBookingWithOtp(req.user!, id, parsed.data.otpCode, {
+            ipAddress: req.ip,
+          })
+        : demoStore.verifyAndCompleteBookingWithOtp(req.user!, id, parsed.data.otpCode, {
+            ipAddress: req.ip,
+          });
+      res.json({ booking: result.booking, otpSummary: result.otpSummary });
+    } catch (err) {
+      fail(res, 400, err);
+    }
+  }
+);
+
+router.get(
+  '/bookings/:id/completion-otp/audit',
+  requireRole('customer', 'partner', 'city_admin', 'admin'),
+  async (req: AuthRequest, res) => {
+    try {
+      const id = asId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
+      const audit = mysqlStore
+        ? await mysqlStore.getCompletionOtpAuditTrail(req.user!, id)
+        : demoStore.getCompletionOtpAuditTrail(req.user!, id);
+      res.json({ audit });
+    } catch (err) {
+      fail(res, 400, err);
+    }
+  }
+);
+
+// ---------- Stage 3: Flexible Pricing, Preparation & Estimate Approval Routes ----------
+
+router.get('/bookings/:id/estimates', requireRole('customer', 'partner', 'city_admin', 'admin'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
+    const bundle = mysqlStore
+      ? await mysqlStore.getBookingEstimateBundle(req.user!, id)
+      : demoStore.getBookingEstimateBundle(req.user!, id);
+    res.json(bundle);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to load estimates.';
+    fail(res, msg.startsWith('Forbidden') ? 403 : 404, err);
+  }
+});
+
+router.post('/partner/jobs/:id/prep-status', requireRole('partner'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job ID.' });
+    const parsed = z
+      .object({
+        prepStatus: z.enum(['no_parts_expected', 'parts_may_be_required', 'parts_prepared', 'inspection_required']),
+        prepNotes: z.string().trim().max(500).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Please select a valid preparation status.' });
+    const updated = mysqlStore
+      ? await mysqlStore.updateProviderPrepStatus(req.user!, id, parsed.data)
+      : demoStore.updateProviderPrepStatus(req.user!, id, parsed.data);
+    res.json({ job: updated });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to update preparation status.';
+    fail(res, msg.startsWith('Forbidden') ? 403 : 400, err);
+  }
+});
+
+const estimateItemSchema = z.object({
+  chargeType: z.enum(['labour', 'material', 'replacement_part', 'additional_service']),
+  description: z.string().trim().min(2, 'Item description is required.').max(240),
+  quantity: z.coerce.number().positive('Quantity must be greater than zero.').max(1000),
+  unitPrice: z.coerce.number().min(0, 'Unit price cannot be negative.').max(10000000),
+  reason: z.string().trim().max(320).optional(),
+  isUnavailable: z.boolean().optional(),
+  isUnused: z.boolean().optional(),
+});
+
+router.post('/partner/jobs/:id/estimates', requireRole('partner'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job ID.' });
+    const parsed = z
+      .object({
+        inspectionSummary: z.string().trim().min(5, 'Provide a clear inspection summary.').max(1500),
+        providerNotes: z.string().trim().max(1000).optional(),
+        originalScopeSafe: z.boolean().nullable().optional(),
+        items: z.array(estimateItemSchema).min(1, 'Add at least one itemized charge.').max(50),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid estimate details.' });
+    }
+    const result = mysqlStore
+      ? await mysqlStore.submitBookingEstimate(req.user!, id, parsed.data)
+      : demoStore.submitBookingEstimate(req.user!, id, parsed.data);
+    res.status(201).json({ job: result.booking, estimate: result.estimate });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to submit estimate.';
+    fail(res, msg.startsWith('Forbidden') ? 403 : 400, err);
+  }
+});
+
+router.post('/partner/jobs/:id/unresolved', requireRole('partner'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job ID.' });
+    const reason = String(req.body?.reason || '').trim();
+    const updated = mysqlStore
+      ? await mysqlStore.markJobUnresolved(req.user!, id, reason)
+      : demoStore.markJobUnresolved(req.user!, id, reason);
+    res.json({ job: updated });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to mark job unresolved.';
+    fail(res, msg.startsWith('Forbidden') ? 403 : 400, err);
+  }
+});
+
+router.post('/customer/bookings/:id/estimates/:estimateId/respond', requireRole('customer'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    const estimateId = asId(req.params.estimateId);
+    if (!id || !estimateId) return res.status(400).json({ error: 'Invalid booking or estimate ID.' });
+    const parsed = z
+      .object({
+        decision: z.enum(['approve', 'reject', 'clarify']),
+        comment: z.string().trim().max(1000).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid estimate response.' });
+    const result = mysqlStore
+      ? await mysqlStore.respondToBookingEstimate(req.user!, id, estimateId, parsed.data)
+      : demoStore.respondToBookingEstimate(req.user!, id, estimateId, parsed.data);
+    res.json({ booking: result.booking, estimate: result.estimate });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to respond to estimate.';
+    fail(res, msg.startsWith('Forbidden') ? 403 : 400, err);
   }
 });
 
@@ -791,129 +1272,133 @@ router.post('/inspections', requireRole('partner', 'admin', 'city_admin'), async
 
 // ---------- Admin & City Admin Routes (Strictly Scoped Server-Side) ----------
 router.get('/admin/overview', requireRole('admin', 'city_admin'), async (req: AuthRequest, res) => {
-  const scopedCityId = getScopedCityId(req);
-  const isSuper = req.user!.role === 'admin';
+  try {
+    const scopedCityId = getScopedCityId(req);
+    const isSuper = req.user!.role === 'admin';
 
-  if (mysqlStore) {
-    const [
-      stats,
-      cities,
-      cityAdmins,
-      cityPricing,
-      cityRevenue,
-      commissionRules,
-      providerEarnings,
-      providerPayouts,
-      areaRequests,
-      customers,
-      partners,
-      properties,
-      bookings,
-      services,
-      plans,
-      subscriptions,
-      inspections,
-      invoices,
-      commissions,
-      complaints,
-      logs,
-    ] = await Promise.all([
-      mysqlStore.getOverviewStats(scopedCityId),
-      mysqlStore.listCities(isSuper),
-      isSuper ? mysqlStore.listCityAdmins() : Promise.resolve([]),
-      mysqlStore.listCityServicePricing(scopedCityId ?? undefined),
-      mysqlStore.getCityRevenueSummaries(scopedCityId),
-      isSuper ? mysqlStore.listCommissionRules() : Promise.resolve([]),
-      mysqlStore.listProviderEarnings({ cityId: scopedCityId }),
-      mysqlStore.listProviderPayouts({ cityId: scopedCityId }),
-      mysqlStore.listServiceAreaRequests(scopedCityId),
-      mysqlStore.listUsersByRole('customer', scopedCityId),
-      mysqlStore.listUsersByRole('partner', scopedCityId),
-      mysqlStore.listProperties(undefined, scopedCityId),
-      mysqlStore.listBookings({ cityId: scopedCityId }),
-      mysqlStore.listServices(true),
-      mysqlStore.listPlans(),
-      mysqlStore.listSubscriptions(undefined, scopedCityId),
-      mysqlStore.listInspections({ cityId: scopedCityId }),
-      mysqlStore.listInvoices(undefined, scopedCityId),
-      mysqlStore.listCommissions(undefined, scopedCityId),
-      mysqlStore.listComplaints(undefined, scopedCityId),
-      isSuper ? mysqlStore.listLogs() : mysqlStore.listLogs(req.user!.id),
-    ]);
+    if (mysqlStore) {
+      const [
+        stats,
+        cities,
+        cityAdmins,
+        cityPricing,
+        cityRevenue,
+        commissionRules,
+        providerEarnings,
+        providerPayouts,
+        areaRequests,
+        customers,
+        partners,
+        properties,
+        bookings,
+        services,
+        plans,
+        subscriptions,
+        inspections,
+        invoices,
+        commissions,
+        complaints,
+        logs,
+      ] = await Promise.all([
+        mysqlStore.getOverviewStats(scopedCityId),
+        mysqlStore.listCities(isSuper),
+        isSuper ? mysqlStore.listCityAdmins() : Promise.resolve([]),
+        mysqlStore.listCityServicePricing(scopedCityId ?? undefined),
+        mysqlStore.getCityRevenueSummaries(scopedCityId),
+        isSuper ? mysqlStore.listCommissionRules() : Promise.resolve([]),
+        mysqlStore.listProviderEarnings({ cityId: scopedCityId }),
+        mysqlStore.listProviderPayouts({ cityId: scopedCityId }),
+        mysqlStore.listServiceAreaRequests(scopedCityId),
+        mysqlStore.listUsersByRole('customer', scopedCityId),
+        mysqlStore.listUsersByRole('partner', scopedCityId),
+        mysqlStore.listProperties(undefined, scopedCityId),
+        mysqlStore.listBookings({ cityId: scopedCityId }),
+        mysqlStore.listServices(true),
+        mysqlStore.listPlans(),
+        mysqlStore.listSubscriptions(undefined, scopedCityId),
+        mysqlStore.listInspections({ cityId: scopedCityId }),
+        mysqlStore.listInvoices(undefined, scopedCityId),
+        mysqlStore.listCommissions(undefined, scopedCityId),
+        mysqlStore.listComplaints(undefined, scopedCityId),
+        isSuper ? mysqlStore.listLogs() : mysqlStore.listLogs(req.user!.id),
+      ]);
 
-    const rulesForPartnerDisplay = isSuper ? commissionRules : await mysqlStore.listCommissionRules();
-    const partnersWithCommission = attachEffectiveCommissions(partners, rulesForPartnerDisplay);
+      const rulesForPartnerDisplay = isSuper ? commissionRules : await mysqlStore.listCommissionRules();
+      const partnersWithCommission = attachEffectiveCommissions(partners, rulesForPartnerDisplay);
+
+      return res.json({
+        isSuperAdmin: isSuper,
+        scopedCityId,
+        scopedCityName: req.user!.cityAdminProfile?.cityName || null,
+        stats,
+        cities: scopedCityId !== null ? cities.filter((c) => c.id === scopedCityId) : cities,
+        cityAdmins,
+        cityPricing,
+        cityRevenue,
+        commissionRules,
+        providerEarnings,
+        providerPayouts,
+        areaRequests,
+        customers,
+        partners: partnersWithCommission,
+        properties,
+        bookings,
+        services,
+        plans,
+        subscriptions,
+        inspections,
+        invoices,
+        commissions,
+        complaints,
+        logs,
+      });
+    }
+
+    const properties = scopedCityId ? demoStore.properties.filter((p) => p.cityId === scopedCityId) : demoStore.properties;
+    const bookings = scopedCityId ? demoStore.bookings.filter((b) => b.cityId === scopedCityId) : demoStore.bookings;
+    const subscriptions = scopedCityId ? demoStore.subscriptions.filter((s) => s.cityId === scopedCityId) : demoStore.subscriptions;
+    const invoices = scopedCityId ? demoStore.invoices.filter((i) => i.cityId === scopedCityId) : demoStore.invoices;
+    const complaints = scopedCityId ? demoStore.complaints.filter((c) => c.cityId === scopedCityId) : demoStore.complaints;
+    const areaRequests = scopedCityId ? demoStore.serviceAreaRequests.filter((r) => r.cityId === scopedCityId) : demoStore.serviceAreaRequests;
 
     return res.json({
       isSuperAdmin: isSuper,
       scopedCityId,
       scopedCityName: req.user!.cityAdminProfile?.cityName || null,
-      stats,
-      cities: scopedCityId !== null ? cities.filter((c) => c.id === scopedCityId) : cities,
-      cityAdmins,
-      cityPricing,
-      cityRevenue,
-      commissionRules,
-      providerEarnings,
-      providerPayouts,
+      stats: demoStore.getOverviewStats(scopedCityId),
+      cities: scopedCityId ? demoStore.listCities(true).filter((c) => c.id === scopedCityId) : demoStore.listCities(true),
+      cityAdmins: isSuper ? demoStore.listCityAdmins() : [],
+      cityPricing: demoStore.listCityServicePricing(scopedCityId || undefined),
+      cityRevenue: demoStore.getCityRevenueSummaries(scopedCityId),
+      commissionRules: isSuper ? demoStore.listCommissionRules() : [],
+      providerEarnings: scopedCityId
+        ? demoStore.providerEarnings.filter((e) => e.cityId === scopedCityId)
+        : demoStore.providerEarnings,
+      providerPayouts: scopedCityId
+        ? demoStore.providerPayouts.filter((p) => p.cityId === scopedCityId)
+        : demoStore.providerPayouts,
       areaRequests,
-      customers,
-      partners: partnersWithCommission,
+      customers: demoStore.listUsersByRole('customer', scopedCityId),
+      partners: attachEffectiveCommissions(
+        demoStore.listUsersByRole('partner', scopedCityId),
+        demoStore.listCommissionRules()
+      ),
       properties,
       bookings,
-      services,
-      plans,
+      services: demoStore.services,
+      plans: demoStore.plans,
       subscriptions,
-      inspections,
+      inspections: scopedCityId
+        ? demoStore.inspections.filter((r) => r.cityName === req.user!.cityAdminProfile?.cityName)
+        : demoStore.inspections,
       invoices,
-      commissions,
+      commissions: scopedCityId ? demoStore.commissions.filter((c) => c.cityId === scopedCityId) : demoStore.commissions,
       complaints,
-      logs,
+      logs: isSuper ? demoStore.logs : demoStore.logs.filter((l) => l.adminId === req.user!.id),
     });
+  } catch (err) {
+    fail(res, 500, err);
   }
-
-  const properties = scopedCityId ? demoStore.properties.filter((p) => p.cityId === scopedCityId) : demoStore.properties;
-  const bookings = scopedCityId ? demoStore.bookings.filter((b) => b.cityId === scopedCityId) : demoStore.bookings;
-  const subscriptions = scopedCityId ? demoStore.subscriptions.filter((s) => s.cityId === scopedCityId) : demoStore.subscriptions;
-  const invoices = scopedCityId ? demoStore.invoices.filter((i) => i.cityId === scopedCityId) : demoStore.invoices;
-  const complaints = scopedCityId ? demoStore.complaints.filter((c) => c.cityId === scopedCityId) : demoStore.complaints;
-  const areaRequests = scopedCityId ? demoStore.serviceAreaRequests.filter((r) => r.cityId === scopedCityId) : demoStore.serviceAreaRequests;
-
-  return res.json({
-    isSuperAdmin: isSuper,
-    scopedCityId,
-    scopedCityName: req.user!.cityAdminProfile?.cityName || null,
-    stats: demoStore.getOverviewStats(scopedCityId),
-    cities: scopedCityId ? demoStore.listCities(true).filter((c) => c.id === scopedCityId) : demoStore.listCities(true),
-    cityAdmins: isSuper ? demoStore.listCityAdmins() : [],
-    cityPricing: demoStore.listCityServicePricing(scopedCityId || undefined),
-    cityRevenue: demoStore.getCityRevenueSummaries(scopedCityId),
-    commissionRules: isSuper ? demoStore.listCommissionRules() : [],
-    providerEarnings: scopedCityId
-      ? demoStore.providerEarnings.filter((e) => e.cityId === scopedCityId)
-      : demoStore.providerEarnings,
-    providerPayouts: scopedCityId
-      ? demoStore.providerPayouts.filter((p) => p.cityId === scopedCityId)
-      : demoStore.providerPayouts,
-    areaRequests,
-    customers: demoStore.listUsersByRole('customer', scopedCityId),
-    partners: attachEffectiveCommissions(
-      demoStore.listUsersByRole('partner', scopedCityId),
-      demoStore.listCommissionRules()
-    ),
-    properties,
-    bookings,
-    services: demoStore.services,
-    plans: demoStore.plans,
-    subscriptions,
-    inspections: scopedCityId
-      ? demoStore.inspections.filter((r) => r.cityName === req.user!.cityAdminProfile?.cityName)
-      : demoStore.inspections,
-    invoices,
-    commissions: scopedCityId ? demoStore.commissions.filter((c) => c.cityId === scopedCityId) : demoStore.commissions,
-    complaints,
-    logs: isSuper ? demoStore.logs : demoStore.logs.filter((l) => l.adminId === req.user!.id),
-  });
 });
 
 // Cities & Service Areas (Super Admin ONLY)
@@ -1039,7 +1524,7 @@ router.put('/admin/city-pricing', requireRole('admin', 'city_admin'), async (req
         serviceId: z.coerce.number().int().positive(),
         isAvailable: z.boolean(),
         startingPrice: z.coerce.number().min(0).max(500000),
-        pricingType: z.enum(['fixed', 'quotation']),
+        pricingType: z.enum(['fixed', 'minimum', 'quotation']),
       })
       .safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid city pricing update.' });
@@ -1108,7 +1593,7 @@ router.post('/admin/payouts', requireRole('admin'), async (req: AuthRequest, res
         earningIds: z.array(z.coerce.number().int().positive()).min(1, 'Select at least one pending earning.'),
         paymentMethod: z.enum(['upi', 'bank_transfer', 'cash']),
         paymentReference: z.string().trim().min(4, 'Actual payment confirmation reference (UTR / transfer ID / receipt #) is required.'),
-        receiptUrl: z.string().trim().max(255).nullable().optional(),
+        receiptUrl: z.string().trim().min(1, 'Uploaded payment proof / receipt is required to record a payout.').max(255),
         notes: z.string().trim().max(255).default(''),
       })
       .safeParse(req.body);
@@ -1117,8 +1602,8 @@ router.post('/admin/payouts', requireRole('admin'), async (req: AuthRequest, res
       return res.status(403).json({ error: 'You do not have permission to attach this receipt.' });
     }
     const payout = mysqlStore
-      ? await mysqlStore.recordProviderPayout(req.user!, parsed.data as { providerId: number; earningIds: number[]; paymentMethod: PayoutMethod; paymentReference: string; receiptUrl?: string | null; notes: string })
-      : demoStore.recordProviderPayout(req.user!, parsed.data as { providerId: number; earningIds: number[]; paymentMethod: PayoutMethod; paymentReference: string; receiptUrl?: string | null; notes: string });
+      ? await mysqlStore.recordProviderPayout(req.user!, parsed.data as { providerId: number; earningIds: number[]; paymentMethod: PayoutMethod; paymentReference: string; receiptUrl: string; notes: string })
+      : demoStore.recordProviderPayout(req.user!, parsed.data as { providerId: number; earningIds: number[]; paymentMethod: PayoutMethod; paymentReference: string; receiptUrl: string; notes: string });
     res.status(201).json({ payout });
   } catch (err) {
     fail(res, 400, err);
@@ -1318,6 +1803,12 @@ router.post('/admin/bookings/:id/status', requireRole('admin', 'city_admin'), as
     if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
     const status = String(req.body?.status || '') as BookingStatus;
     if (!BOOKING_STATUS_FLOW.includes(status)) return res.status(400).json({ error: 'Invalid booking status.' });
+    if (status === 'Completed') {
+      return res.status(400).json({
+        error: 'Bookings can only be marked Completed after customer completion OTP verification.',
+        code: 'COMPLETION_OTP_REQUIRED',
+      });
+    }
     const note = String(req.body?.note || '').slice(0, 240);
     const updated = mysqlStore
       ? await mysqlStore.updateBookingStatus(req.user!, id, status, note || undefined)
@@ -1338,7 +1829,7 @@ const serviceSchema = z.object({
   description: z.string().trim().min(5).max(1500),
   basePrice: z.coerce.number().min(0).max(500000),
   priceUnit: z.string().trim().min(1).max(40),
-  pricingType: z.enum(['fixed', 'quotation']).default('fixed'),
+  pricingType: z.enum(['fixed', 'minimum', 'quotation']).default('fixed'),
   durationLabel: z.string().trim().min(1).max(40),
   isActive: z.boolean().default(true),
   sortOrder: z.coerce.number().int().default(10),
@@ -1643,5 +2134,116 @@ router.post('/admin/payout-requests/:id/action', requireRole('admin'), async (re
     fail(res, 400, err);
   }
 });
+
+// ---------- Super Admin Website Content & Theme Management ----------
+router.get('/admin/site-config', requireRole('admin'), async (_req: AuthRequest, res) => {
+  try {
+    const payload = await getAdminSiteConfig();
+    res.json(payload);
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+router.put('/admin/site-config/draft', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const summary = typeof req.body?.summary === 'string' ? req.body.summary : undefined;
+    const payload = await saveSiteConfigDraft(req.user!, req.body?.draft, summary);
+    res.json(payload);
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post('/admin/site-config/publish', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const summary = typeof req.body?.summary === 'string' ? req.body.summary : undefined;
+    const payload = await publishSiteConfig(req.user!, summary);
+    res.json(payload);
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post('/admin/site-config/rollback', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const payload = await rollbackSiteConfig(req.user!);
+    res.json(payload);
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+// ---------- Super Admin OTP & SMS Provider Management ----------
+router.get('/admin/otp-settings', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const settings = await getAdminOtpSmsSettings(req.user!);
+    res.json({ settings });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+router.put('/admin/otp-settings', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const settings = await updateAdminOtpSmsSettings(req.user!, req.body);
+    res.json({ settings });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post('/admin/otp-settings/test', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const parsed = z
+      .object({
+        provider: z.enum(['firebase', 'fast2sms']),
+        testPhone: z.string().trim().max(24).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Select a valid OTP/SMS provider to test.' });
+    }
+    const result = await testSmsProviderConnection(req.user!, parsed.data);
+    res.json(result);
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.get('/admin/otp-logs', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const logs = await getSmsDeliveryLogs(req.user!, {
+      provider: typeof req.query.provider === 'string' ? req.query.provider : undefined,
+      outcome: typeof req.query.outcome === 'string' ? req.query.outcome : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : 80,
+    });
+    res.json({ logs });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+// ---------- Super Admin Maintenance Mode ----------
+router.get('/admin/maintenance', requireRole('admin'), async (_req: AuthRequest, res) => {
+  try {
+    const maintenance = await getMaintenanceStatus();
+    res.json({ maintenance });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+router.put('/admin/maintenance', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const maintenance = await updateMaintenanceMode(req.user!, req.body);
+    res.json({ maintenance });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+// ---------- Phase 3 Marketplace Operations (B1–B8 + A1 Oversight) ----------
+router.use(phase3Router);
 
 export default router;

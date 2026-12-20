@@ -4,8 +4,12 @@ import type {
   AdminActivityLogRecord,
   AdminOverviewStats,
   AdminReviewRecord,
+  AuthProviderType,
   BookingAssignmentEntry,
+  BookingCompletionOtpSummary,
   BookingCorrectionEntry,
+  BookingEstimateHistoryEntry,
+  BookingEstimateRecord,
   BookingMediaEntry,
   BookingRecord,
   BookingStatus,
@@ -19,6 +23,9 @@ import type {
   CommissionScope,
   ComplaintRecord,
   ComplaintStatus,
+  CompletionOtpAuditEntry,
+  CompletionOtpStatus,
+  CustomerCompletionOtpPayload,
   FinanceDashboardOverview,
   InspectionCondition,
   InspectionReportRecord,
@@ -29,6 +36,7 @@ import type {
   NotificationRecord,
   PartnerApprovalStatus,
   PartnerCommissionRecord,
+  PartsExpectation,
   PaymentMethod,
   PayoutMethod,
   PayoutRequestStatus,
@@ -40,6 +48,7 @@ import type {
   ProviderCashCollectionRecord,
   ProviderCashLiabilityRecord,
   ProviderEarningRecord,
+  ProviderPrepStatus,
   ProviderFinancialSummary,
   ProviderFullProfileDetail,
   ProviderPayoutRecord,
@@ -48,6 +57,7 @@ import type {
   ProviderServiceOffer,
   ProviderSuggestion,
   PublicProviderCard,
+  PublicProviderProfile,
   ReviewModerationStatus,
   SafeUser,
   ServiceAreaRecord,
@@ -60,7 +70,23 @@ import type {
   SubscriptionStatus,
   UserRole,
 } from '../../src/shared/types.ts';
-import { ADMIN_ENV, BCRYPT_ROUNDS, formatDateISO, formatDateOnly } from '../config.ts';
+import { ADMIN_ENV, BCRYPT_ROUNDS, OTP_CONFIG, formatDateISO, formatDateOnly } from '../config.ts';
+import { AppError } from '../utils/errors.ts';
+import {
+  decryptCustomerOtp,
+  encryptCustomerOtp,
+  generateCompletionOtp,
+  hashCompletionOtp,
+  maskIdentifier,
+  normalizeIndianPhoneDigits,
+  verifyCompletionOtpHash,
+} from '../services/completionOtp.ts';
+import {
+  calculateEstimateTotals,
+  calculateFlexibleCommission,
+  getLatestApprovedEstimate,
+  type EstimateItemInput,
+} from '../../src/shared/pricing.ts';
 import {
   DEFAULT_PLATFORM_COMMISSION_PERCENT,
   INITIAL_CITIES,
@@ -80,6 +106,42 @@ interface InternalSession {
   id: string;
   userId: number;
   expiresAt: number;
+}
+
+interface InternalCompletionOtp {
+  id: number;
+  bookingId: number;
+  otpHash: string;
+  customerOtpEncrypted: string | null;
+  deliveryChannel: 'in_app';
+  status: Exclude<CompletionOtpStatus, 'none'>;
+  attemptsUsed: number;
+  maxAttempts: number;
+  expiresAt: string;
+  lockedUntil: string | null;
+  requestedBy: number;
+  verifiedBy: number | null;
+  requestedAt: string;
+  verifiedAt: string | null;
+  invalidatedAt: string | null;
+}
+
+interface InternalCompletionOtpAudit extends CompletionOtpAuditEntry {
+  ipAddress?: string | null;
+  metadata?: Record<string, unknown> | null;
+}
+
+export interface AuthAuditLogRecord {
+  id: number;
+  userId: number | null;
+  actorRole: string | null;
+  eventType: string;
+  identifierMasked: string;
+  ipAddress: string;
+  userAgent: string;
+  outcome: 'success' | 'failure' | 'blocked';
+  reason: string;
+  createdAt: string;
 }
 
 const IMAGE_INSPECTION = '/src/assets/images/service_inspection_1797656572535.jpg';
@@ -156,6 +218,9 @@ export class DemoDataStore {
     assignment: 20,
     media: 20,
     correction: 10,
+    estimate: 20,
+    estimateItem: 60,
+    estimateHistory: 60,
     review: 20,
     reviewHistory: 20,
     approvalHistory: 20,
@@ -178,6 +243,9 @@ export class DemoDataStore {
     notification: 40,
     complaint: 20,
     log: 40,
+    completionOtp: 1,
+    completionOtpAudit: 1,
+    authAudit: 1,
   };
 
   states: StateRecord[] = [];
@@ -212,6 +280,9 @@ export class DemoDataStore {
   notifications: NotificationRecord[] = [];
   complaints: ComplaintRecord[] = [];
   logs: AdminActivityLogRecord[] = [];
+  completionOtps: InternalCompletionOtp[] = [];
+  completionOtpAudits: InternalCompletionOtpAudit[] = [];
+  authAuditLogs: AuthAuditLogRecord[] = [];
 
   constructor() {
     this.seed();
@@ -1140,6 +1211,83 @@ export class DemoDataStore {
     return this.users.find((u) => u.email.toLowerCase() === norm) || null;
   }
 
+  async findUserByPhone(phone: string): Promise<InternalUser | null> {
+    const digits = normalizeIndianPhoneDigits(phone);
+    if (!digits) return null;
+    return this.users.find((u) => normalizeIndianPhoneDigits(u.phone) === digits) || null;
+  }
+
+  async findUserByFirebaseUid(uid: string): Promise<InternalUser | null> {
+    const clean = String(uid || '').trim();
+    if (!clean) return null;
+    return this.users.find((u) => u.firebaseUid === clean) || null;
+  }
+
+  async logAuthEvent(input: {
+    userId?: number | null;
+    actorRole?: string | null;
+    eventType: string;
+    identifier?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    outcome: 'success' | 'failure' | 'blocked';
+    reason?: string;
+  }): Promise<void> {
+    this.authAuditLogs.unshift({
+      id: this.nextId.authAudit++,
+      userId: input.userId ?? null,
+      actorRole: input.actorRole ?? null,
+      eventType: input.eventType.slice(0, 64),
+      identifierMasked: maskIdentifier(input.identifier || ''),
+      ipAddress: String(input.ipAddress || '').slice(0, 64),
+      userAgent: String(input.userAgent || '').slice(0, 255),
+      outcome: input.outcome,
+      reason: String(input.reason || '').slice(0, 255),
+      createdAt: formatDateISO(),
+    });
+    if (this.authAuditLogs.length > 2000) {
+      this.authAuditLogs.length = 2000;
+    }
+  }
+
+  async linkFirebaseIdentity(
+    userId: number,
+    input: {
+      firebaseUid: string;
+      phone?: string | null;
+      phoneVerified?: boolean;
+      authProvider: AuthProviderType;
+    }
+  ): Promise<SafeUser | null> {
+    const user = this.users.find((u) => u.id === userId);
+    if (!user) return null;
+    const existingUidOwner = this.users.find(
+      (u) => u.firebaseUid === input.firebaseUid && u.id !== userId
+    );
+    if (existingUidOwner) {
+      throw new AppError(409, 'This Firebase identity is already linked to another GharBondhu account.', 'FIREBASE_UID_CONFLICT');
+    }
+    if (input.phone) {
+      const digits = normalizeIndianPhoneDigits(input.phone);
+      if (digits) {
+        const phoneOwner = this.users.find(
+          (u) => normalizeIndianPhoneDigits(u.phone) === digits && u.id !== userId
+        );
+        if (phoneOwner) {
+          throw new AppError(409, 'An account with this mobile number already exists.', 'DUPLICATE_PHONE');
+        }
+        user.phone = input.phone;
+      }
+    }
+    user.firebaseUid = input.firebaseUid;
+    user.authProvider = input.authProvider;
+    if (input.phoneVerified) {
+      user.phoneVerified = true;
+      user.phoneVerifiedAt = user.phoneVerifiedAt || formatDateISO();
+    }
+    return this.toSafeUser(user);
+  }
+
   async getUserById(id: number): Promise<SafeUser | null> {
     const u = this.users.find((x) => x.id === id);
     return u ? this.toSafeUser(u) : null;
@@ -1165,26 +1313,48 @@ export class DemoDataStore {
 
   async registerCustomer(input: {
     fullName: string;
-    email: string;
+    email?: string;
     phone: string;
-    password: string;
+    password?: string;
     city?: string;
     isNriOrOutstation?: boolean;
+    firebaseUid?: string | null;
+    phoneVerified?: boolean;
+    authProvider?: AuthProviderType;
   }): Promise<SafeUser> {
-    const existing = await this.findUserByEmail(input.email);
-    if (existing) throw new Error('An account with this email already exists.');
+    const digits = normalizeIndianPhoneDigits(input.phone);
+    if (!digits) throw new AppError(400, 'Please enter a valid 10-digit mobile number.', 'INVALID_PHONE');
+    const existingPhone = await this.findUserByPhone(input.phone);
+    if (existingPhone) throw new AppError(409, 'An account with this mobile number already exists.', 'DUPLICATE_PHONE');
+    if (input.firebaseUid) {
+      const existingUid = await this.findUserByFirebaseUid(input.firebaseUid);
+      if (existingUid) {
+        throw new AppError(409, 'This Firebase account is already registered.', 'FIREBASE_UID_CONFLICT');
+      }
+    }
+    const normalizedEmail = input.email?.trim()
+      ? input.email.trim().toLowerCase()
+      : `phone-${digits}@phone.gharbondhu.invalid`;
+    const existing = await this.findUserByEmail(normalizedEmail);
+    if (existing) throw new AppError(409, 'An account with this email already exists.', 'DUPLICATE_EMAIL');
+    const rawPassword = input.password || crypto.randomBytes(32).toString('hex');
     const id = this.nextId.user++;
     const cityName = input.city || 'Dibrugarh';
     const matchedCity = this.cities.find((c) => c.name.toLowerCase() === cityName.toLowerCase());
+    const now = formatDateISO();
     const user: InternalUser = {
       id,
       fullName: input.fullName,
-      email: input.email.trim().toLowerCase(),
+      email: normalizedEmail,
       phone: input.phone,
       role: 'customer',
       isActive: true,
-      createdAt: formatDateISO(),
-      passwordHash: await bcrypt.hash(input.password, BCRYPT_ROUNDS),
+      createdAt: now,
+      firebaseUid: input.firebaseUid || null,
+      phoneVerified: Boolean(input.phoneVerified),
+      phoneVerifiedAt: input.phoneVerified ? now : null,
+      authProvider: input.authProvider || 'password',
+      passwordHash: await bcrypt.hash(rawPassword, BCRYPT_ROUNDS),
       customerProfile: {
         addressLine: '',
         city: cityName,
@@ -1209,7 +1379,7 @@ export class DemoDataStore {
     fullName: string;
     email: string;
     phone: string;
-    password: string;
+    password?: string;
     primarySkill: string;
     businessName?: string;
     experienceYears: number;
@@ -1227,9 +1397,22 @@ export class DemoDataStore {
     ifscCode?: string;
     upiId?: string;
     workingHours?: string;
+    firebaseUid?: string | null;
+    phoneVerified?: boolean;
+    authProvider?: AuthProviderType;
   }): Promise<SafeUser> {
+    const digits = normalizeIndianPhoneDigits(input.phone);
+    if (!digits) throw new AppError(400, 'Please enter a valid 10-digit mobile number.', 'INVALID_PHONE');
+    const existingPhone = await this.findUserByPhone(input.phone);
+    if (existingPhone) throw new AppError(409, 'An account with this mobile number already exists.', 'DUPLICATE_PHONE');
+    if (input.firebaseUid) {
+      const existingUid = await this.findUserByFirebaseUid(input.firebaseUid);
+      if (existingUid) {
+        throw new AppError(409, 'This Firebase account is already registered.', 'FIREBASE_UID_CONFLICT');
+      }
+    }
     const existing = await this.findUserByEmail(input.email);
-    if (existing) throw new Error('An account with this email already exists.');
+    if (existing) throw new AppError(409, 'An account with this email already exists.', 'DUPLICATE_EMAIL');
     const city = input.cityId ? this.cities.find((c) => c.id === input.cityId) : null;
     const areaRecords: ProviderServiceAreaRecord[] = [];
     if (city && input.serviceAreaIds?.length) {
@@ -1263,6 +1446,8 @@ export class DemoDataStore {
       }
     }
     const workingHours = input.workingHours || '08:00 - 19:00';
+    const rawPassword = input.password || crypto.randomBytes(32).toString('hex');
+    const now = formatDateISO();
     const id = this.nextId.user++;
     const user: InternalUser = {
       id,
@@ -1271,8 +1456,12 @@ export class DemoDataStore {
       phone: input.phone,
       role: 'partner',
       isActive: true,
-      createdAt: formatDateISO(),
-      passwordHash: await bcrypt.hash(input.password, BCRYPT_ROUNDS),
+      createdAt: now,
+      firebaseUid: input.firebaseUid || null,
+      phoneVerified: Boolean(input.phoneVerified),
+      phoneVerifiedAt: input.phoneVerified ? now : null,
+      authProvider: input.authProvider || 'password',
+      passwordHash: await bcrypt.hash(rawPassword, BCRYPT_ROUNDS),
       partnerProfile: {
         cityId: city?.id ?? null,
         cityName: city?.name ?? null,
@@ -1812,6 +2001,66 @@ export class DemoDataStore {
       }));
   }
 
+  getPublicProviderProfile(providerId: number): PublicProviderProfile | null {
+    const u = this.users.find((x) => x.id === providerId && x.role === 'partner' && x.isActive);
+    if (!u || !u.partnerProfile || u.partnerProfile.approvalStatus !== 'approved') return null;
+    const pp = u.partnerProfile;
+    const approvedAreas = pp.serviceAreas.filter((a) => a.approvalStatus === 'approved');
+    const activeOffers = pp.servicesOffered.filter((o) => o.isActive);
+    const servicesOffered = activeOffers.map((o) => {
+      const svc = this.services.find((s) => s.id === o.serviceId);
+      const cityInfo = pp.cityId ? this.getServiceCityPrice(pp.cityId, o.serviceId) : null;
+      return {
+        serviceId: o.serviceId,
+        serviceName: o.serviceName || svc?.name || 'Service',
+        category: o.category || svc?.category || 'HOME MAINTENANCE',
+        price: o.customPrice ?? cityInfo?.startingPrice ?? svc?.basePrice ?? 0,
+        pricingType: o.pricingType || cityInfo?.pricingType || svc?.pricingType || 'fixed',
+        priceUnit: svc?.priceUnit || 'per visit',
+      };
+    });
+    const reviews = this.adminReviews
+      .filter((r) => r.partnerId === u.id && r.moderationStatus === 'approved')
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((r) => ({
+        id: r.id,
+        customerName: r.customerName.split(' ')[0],
+        cityName: r.cityName || pp.cityName || 'Assam',
+        serviceName: r.serviceName,
+        rating: r.rating,
+        comment: r.comment,
+        createdAt: r.createdAt,
+      }));
+    const ratingCount = reviews.length;
+    const ratingAvg = ratingCount > 0 ? Number((reviews.reduce((sum, r) => sum + r.rating, 0) / ratingCount).toFixed(1)) : 0;
+    const completedJobs = this.bookings.filter((b) => b.assignedPartnerId === u.id && b.status === 'Completed').length;
+    const firstOffer = servicesOffered[0];
+    return {
+      id: u.id,
+      fullName: u.fullName,
+      profilePhotoUrl: pp.profilePhotoUrl,
+      primarySkill: pp.primarySkill,
+      experienceYears: pp.experienceYears,
+      bio: pp.bio,
+      cityId: pp.cityId || 0,
+      cityName: pp.cityName || 'Assam',
+      approvedAreaNames: approvedAreas.map((a) => a.serviceAreaName),
+      serviceIds: servicesOffered.map((s) => s.serviceId),
+      serviceNames: servicesOffered.map((s) => s.serviceName),
+      startingPrice: firstOffer?.price ?? 0,
+      pricingType: firstOffer?.pricingType ?? 'fixed',
+      workingHours: pp.workingHours,
+      availabilityStatus: pp.availabilityStatus,
+      ratingAvg,
+      ratingCount,
+      completedJobs,
+      isVerified: true,
+      servicesOffered,
+      availabilitySlots: pp.availabilitySlots || [],
+      reviews,
+    };
+  }
+
   // ---------- Commission Rules, Earnings & Confirmed Payouts ----------
   listCommissionRules(): CommissionRuleRecord[] {
     return this.commissionRules;
@@ -1900,18 +2149,26 @@ export class DemoDataStore {
     if (cleanRef.length < 4) {
       throw new Error('An actual payment confirmation reference (UTR / transfer ref / receipt #) is required to record a payout.');
     }
+    const cleanReceipt = (input.receiptUrl || '').trim();
+    if (!cleanReceipt) {
+      throw new Error('Uploaded payment proof / receipt is required to record a provider payout.');
+    }
+    if (this.providerPayouts.some((p) => p.paymentReference.trim().toLowerCase() === cleanRef.toLowerCase())) {
+      throw new Error('Duplicate payment reference: a provider payout with this reference already exists.');
+    }
     const provider = this.users.find((u) => u.id === input.providerId && u.role === 'partner');
     if (!provider) throw new Error('Provider not found.');
 
+    const uniqueIds = Array.from(new Set(input.earningIds));
     const earningsToSettle = this.providerEarnings.filter(
       (e) =>
         e.providerId === input.providerId &&
-        input.earningIds.includes(e.id) &&
+        uniqueIds.includes(e.id) &&
         e.paymentStatus === 'Pending' &&
         e.customerPaymentMode === 'upi_platform'
     );
-    if (earningsToSettle.length === 0) {
-      throw new Error('No verified UPI platform earnings selected for payout. Cash-collected or unsettled customer bookings cannot be paid out here.');
+    if (earningsToSettle.length === 0 || earningsToSettle.length !== uniqueIds.length) {
+      throw new Error('Selected earnings must be pending, belong to this provider, and have verified UPI platform customer payment.');
     }
 
     const amount = roundCurrency(
@@ -1934,7 +2191,7 @@ export class DemoDataStore {
       amount,
       paymentMethod: input.paymentMethod,
       paymentReference: cleanRef,
-      receiptUrl: input.receiptUrl || null,
+      receiptUrl: cleanReceipt,
       confirmedByName: superAdmin.fullName,
       notes: input.notes.trim(),
       paidAt: now,
@@ -2244,6 +2501,10 @@ export class DemoDataStore {
       preferredSlot: string;
       customerNotes: string;
       preferredProviderId?: number | null;
+      problemDescription?: string;
+      partsExpectation?: PartsExpectation;
+      knownPartName?: string | null;
+      requirementPhotoUrl?: string | null;
     }
   ): BookingRecord {
     const property = this.properties.find((p) => p.id === input.propertyId && p.customerId === customer.id);
@@ -2306,14 +2567,28 @@ export class DemoDataStore {
       preferredSlot: input.preferredSlot,
       status: preferredPartner ? 'Partner Assigned' : 'Pending',
       quotedAmount,
+      baseAmount: quotedAmount,
+      approvedAdditionalAmount: 0,
       pricingType,
       needsLocationReview: !property.cityId || !property.serviceAreaId,
       customerNotes: input.customerNotes,
+      problemDescription: String(input.problemDescription || '').trim(),
+      partsExpectation: input.partsExpectation || 'unsure',
+      knownPartName: input.knownPartName ? String(input.knownPartName).trim().slice(0, 200) : null,
+      requirementPhotoUrl: input.requirementPhotoUrl ? String(input.requirementPhotoUrl).trim().slice(0, 500) : null,
+      providerPrepStatus: input.partsExpectation === 'no' ? 'no_parts_expected' : input.partsExpectation === 'yes' ? 'parts_may_be_required' : 'inspection_required',
+      providerPrepNotes: '',
+      providerPrepUpdatedAt: null,
+      activeEstimateStatus: 'none',
+      originalScopeSafe: null,
+      unresolvedReason: null,
       completionNotes: '',
       beforePhotoUrl: null,
       afterPhotoUrl: null,
       createdAt: now,
       updatedAt: now,
+      estimates: [],
+      estimateHistory: [],
       history: [
         {
           id: this.nextId.history++,
@@ -2469,6 +2744,16 @@ export class DemoDataStore {
       if (actor.partnerProfile?.approvalStatus !== 'approved') {
         throw new Error('Provider account must be approved first.');
       }
+      const allowedNextByPrev: Partial<Record<BookingStatus, BookingStatus>> = {
+        'Partner Assigned': 'Accepted',
+        Accepted: 'In Progress',
+        'In Progress': 'Completed',
+      };
+      if (allowedNextByPrev[booking.status] !== nextStatus) {
+        throw new Error(
+          `Cannot transition booking from "${booking.status}" to "${nextStatus}". Required provider flow: Partner Assigned → Accepted → In Progress → Completed.`
+        );
+      }
     }
     if (actor.role === 'city_admin' && booking.cityId !== actor.cityAdminProfile?.cityId) {
       throw new Error('Forbidden: Booking belongs to another city.');
@@ -2478,30 +2763,7 @@ export class DemoDataStore {
     const afterUrl = extra?.afterPhotoUrl?.trim() || booking.afterPhotoUrl || null;
 
     if (nextStatus === 'Completed') {
-      if (!beforeUrl || !afterUrl) {
-        throw new Error('Both Before and After photos are required before completing a job.');
-      }
-      // Prevent cross-booking reuse of uploaded photos
-      const isPhotoReusedElsewhere = (url: string) =>
-        this.bookings.some(
-          (other) =>
-            other.id !== bookingId &&
-            (other.beforePhotoUrl === url ||
-              other.afterPhotoUrl === url ||
-              (other.media || []).some((m) => m.photoUrl === url))
-        );
-      if (isPhotoReusedElsewhere(beforeUrl) || isPhotoReusedElsewhere(afterUrl)) {
-        throw new Error('Before/After photos from another booking cannot be reused. Please upload fresh photos for this job.');
-      }
-      // Verify uploaded photo ownership when recorded in uploadedFiles
-      for (const photoUrl of [beforeUrl, afterUrl]) {
-        if (photoUrl.startsWith('/api/uploads/')) {
-          const owner = this.getUploadOwner(photoUrl);
-          if (owner !== null && owner !== actor.id && actor.role !== 'admin') {
-            throw new Error('Forbidden: You can only attach job photos uploaded by your own account.');
-          }
-        }
-      }
+      this.validateCompletionPreconditions(actor, booking, beforeUrl, afterUrl);
     }
 
     const prev = booking.status;
@@ -2570,8 +2832,21 @@ export class DemoDataStore {
           cityId: booking.cityId,
           category: booking.serviceCategory,
         });
-        const platformCommission = roundCurrency((booking.quotedAmount * resolved.platformPercent) / 100);
-        const providerEarning = roundCurrency(booking.quotedAmount - platformCommission);
+        const approvedEstimate = getLatestApprovedEstimate(booking.estimates);
+        const baseServiceAmount = approvedEstimate
+          ? approvedEstimate.baseServiceAmount
+          : booking.baseAmount ?? booking.quotedAmount;
+        const commissionCalc = calculateFlexibleCommission({
+          baseServiceAmount,
+          approvedEstimate,
+          platformPercent: resolved.platformPercent,
+          providerPercent: resolved.providerPercent,
+        });
+        const finalGross = approvedEstimate
+          ? roundCurrency(approvedEstimate.proposedTotal)
+          : roundCurrency(booking.quotedAmount);
+        const platformCommission = commissionCalc.platformCommission;
+        const providerEarning = commissionCalc.providerTotalEarning;
 
         // Check if invoice already has a verified payment
         const inv = this.invoices.find((i) => i.bookingId === booking.id);
@@ -2602,11 +2877,14 @@ export class DemoDataStore {
           providerName: booking.assignedPartnerName || 'Provider',
           cityId: booking.cityId,
           cityName: booking.cityName,
-          grossAmount: booking.quotedAmount,
+          grossAmount: finalGross,
+          commissionableAmount: commissionCalc.commissionableAmount,
+          passThroughPartsAmount: commissionCalc.passThroughPartsAmount,
           platformPercent: resolved.platformPercent,
           platformCommission,
           providerEarning,
           commissionRuleDesc: resolved.description,
+          commissionBreakdown: commissionCalc,
           paymentStatus,
           commissionStatus: 'Accrued',
           payoutId: null,
@@ -2675,6 +2953,535 @@ export class DemoDataStore {
       this.addLog(actor.id, actor.fullName, 'BOOKING_STATUS_CHANGED', 'booking', booking.id, `${booking.bookingCode}: ${prev} → ${nextStatus}`);
     }
     return booking;
+  }
+
+  private validateCompletionPreconditions(
+    actor: SafeUser,
+    booking: BookingRecord,
+    beforeUrl: string | null,
+    afterUrl: string | null
+  ) {
+    if (booking.status === 'Completed') {
+      throw new AppError(
+        409,
+        'Completed bookings are locked. Only Super Admin may perform an exceptional audited correction.',
+        'BOOKING_ALREADY_COMPLETED'
+      );
+    }
+    if (
+      booking.activeEstimateStatus === 'pending_approval' ||
+      booking.activeEstimateStatus === 'clarification_requested'
+    ) {
+      throw new AppError(
+        409,
+        'Cannot complete this job while an additional-work estimate is awaiting customer approval or clarification.',
+        'ESTIMATE_PENDING'
+      );
+    }
+    if (booking.activeEstimateStatus === 'rejected' && booking.originalScopeSafe === false) {
+      throw new AppError(
+        409,
+        'Customer declined the required additional repair and this job was marked unsafe to complete under the original scope. Use the unresolved/cancellation flow instead.',
+        'ESTIMATE_UNSAFE'
+      );
+    }
+    if (!beforeUrl || !afterUrl) {
+      throw new AppError(400, 'Both Before and After photos are required before completing a job.', 'PHOTOS_REQUIRED');
+    }
+    const isPhotoReusedElsewhere = (url: string) =>
+      this.bookings.some(
+        (other) =>
+          other.id !== booking.id &&
+          (other.beforePhotoUrl === url ||
+            other.afterPhotoUrl === url ||
+            (other.media || []).some((m) => m.photoUrl === url))
+      );
+    if (isPhotoReusedElsewhere(beforeUrl) || isPhotoReusedElsewhere(afterUrl)) {
+      throw new AppError(
+        400,
+        'Before/After photos from another booking cannot be reused. Please upload fresh photos for this job.',
+        'PHOTO_REUSED'
+      );
+    }
+    const ownerAllowId = actor.role === 'customer' ? booking.assignedPartnerId : actor.id;
+    for (const photoUrl of [beforeUrl, afterUrl]) {
+      if (photoUrl.startsWith('/api/uploads/')) {
+        const owner = this.getUploadOwner(photoUrl);
+        if (owner !== null && owner !== ownerAllowId && actor.role !== 'admin') {
+          throw new AppError(403, 'Forbidden: You can only attach job photos uploaded by your own account.', 'FORBIDDEN_UPLOAD');
+        }
+      }
+    }
+  }
+
+  private pushOtpAudit(input: {
+    bookingId: number;
+    otpId: number | null;
+    actorId: number | null;
+    actorRole: string;
+    eventType: InternalCompletionOtpAudit['eventType'];
+    reason: string;
+    ipAddress?: string | null;
+    metadata?: Record<string, unknown> | null;
+    nowIso?: string;
+  }) {
+    this.completionOtpAudits.unshift({
+      id: this.nextId.completionOtpAudit++,
+      bookingId: input.bookingId,
+      otpId: input.otpId,
+      actorId: input.actorId,
+      actorRole: input.actorRole,
+      eventType: input.eventType,
+      reason: input.reason.slice(0, 255),
+      ipAddress: input.ipAddress || null,
+      metadata: input.metadata || null,
+      createdAt: input.nowIso || formatDateISO(),
+    });
+  }
+
+  private summarizeCompletionOtp(bookingId: number, nowMs: number = Date.now()): BookingCompletionOtpSummary | null {
+    const latest = this.completionOtps.find((o) => o.bookingId === bookingId);
+    if (!latest) return null;
+    if (latest.status === 'active' && nowMs >= Date.parse(latest.expiresAt)) {
+      latest.status = 'expired';
+      latest.customerOtpEncrypted = null;
+      this.pushOtpAudit({
+        bookingId,
+        otpId: latest.id,
+        actorId: null,
+        actorRole: 'system',
+        eventType: 'expired',
+        reason: 'Completion OTP expired after configured window.',
+        nowIso: new Date(nowMs).toISOString(),
+      });
+    }
+    return {
+      status: latest.status,
+      deliveryChannel: latest.deliveryChannel,
+      expiresAt: latest.expiresAt,
+      attemptsUsed: latest.attemptsUsed,
+      maxAttempts: latest.maxAttempts,
+      requestedAt: latest.requestedAt,
+      verifiedAt: latest.verifiedAt,
+      lockedUntil: latest.lockedUntil,
+    };
+  }
+
+  requestBookingCompletionOtp(
+    actor: SafeUser,
+    bookingId: number,
+    opts?: {
+      beforePhotoUrl?: string | null;
+      afterPhotoUrl?: string | null;
+      completionNotes?: string;
+      ipAddress?: string | null;
+      nowMs?: number;
+    }
+  ): { booking: BookingRecord; otpSummary: BookingCompletionOtpSummary } {
+    const nowMs = opts?.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new AppError(404, 'Booking not found.', 'BOOKING_NOT_FOUND');
+    if (actor.role !== 'partner' || booking.assignedPartnerId !== actor.id) {
+      throw new AppError(403, 'Forbidden: Only the assigned service provider can request completion OTP.', 'FORBIDDEN');
+    }
+    if (actor.partnerProfile?.approvalStatus !== 'approved') {
+      throw new AppError(403, 'Provider account must be approved first.', 'PARTNER_NOT_APPROVED');
+    }
+    if (booking.status !== 'In Progress') {
+      throw new AppError(
+        409,
+        `Completion OTP can only be requested while the job is In Progress (current status: ${booking.status}).`,
+        'INVALID_BOOKING_STATUS'
+      );
+    }
+
+    const beforeUrl = opts?.beforePhotoUrl?.trim() || booking.beforePhotoUrl || null;
+    const afterUrl = opts?.afterPhotoUrl?.trim() || booking.afterPhotoUrl || null;
+    this.validateCompletionPreconditions(actor, booking, beforeUrl, afterUrl);
+
+    const latest = this.completionOtps.find((o) => o.bookingId === bookingId);
+    if (latest?.status === 'locked' && latest.lockedUntil && Date.parse(latest.lockedUntil) > nowMs) {
+      this.pushOtpAudit({
+        bookingId,
+        otpId: latest.id,
+        actorId: actor.id,
+        actorRole: actor.role,
+        eventType: 'blocked',
+        reason: 'OTP generation blocked while lockout period is active.',
+        ipAddress: opts?.ipAddress,
+        nowIso,
+      });
+      throw new AppError(
+        429,
+        `Too many failed OTP attempts. Wait until ${new Date(latest.lockedUntil).toLocaleTimeString('en-IN')} before requesting a new code.`,
+        'OTP_LOCKED'
+      );
+    }
+
+    // Persist uploaded completion proof on the booking so customer can inspect before giving OTP
+    if (beforeUrl) booking.beforePhotoUrl = beforeUrl;
+    if (afterUrl) booking.afterPhotoUrl = afterUrl;
+    if (opts?.completionNotes !== undefined) booking.completionNotes = opts.completionNotes;
+    booking.updatedAt = nowIso;
+    booking.media = booking.media || [];
+    if (opts?.beforePhotoUrl?.trim() && !booking.media.some((m) => m.mediaType === 'before' && m.photoUrl === opts.beforePhotoUrl!.trim())) {
+      booking.media.push({
+        id: this.nextId.media++,
+        bookingId: booking.id,
+        mediaType: 'before',
+        photoUrl: opts.beforePhotoUrl.trim(),
+        uploadedBy: actor.id,
+        uploadedByName: actor.fullName,
+        notes: 'Before work photo',
+        uploadedAt: nowIso,
+      });
+    }
+    if (opts?.afterPhotoUrl?.trim() && !booking.media.some((m) => m.mediaType === 'after' && m.photoUrl === opts.afterPhotoUrl!.trim())) {
+      booking.media.push({
+        id: this.nextId.media++,
+        bookingId: booking.id,
+        mediaType: 'after',
+        photoUrl: opts.afterPhotoUrl.trim(),
+        uploadedBy: actor.id,
+        uploadedByName: actor.fullName,
+        notes: 'After work photo',
+        uploadedAt: nowIso,
+      });
+    }
+
+    const regenerated = Boolean(latest);
+    if (latest && latest.status === 'active') {
+      latest.status = 'invalidated';
+      latest.invalidatedAt = nowIso;
+      latest.customerOtpEncrypted = null;
+      this.pushOtpAudit({
+        bookingId,
+        otpId: latest.id,
+        actorId: actor.id,
+        actorRole: actor.role,
+        eventType: 'invalidated',
+        reason: 'Superseded by new completion OTP request.',
+        ipAddress: opts?.ipAddress,
+        nowIso,
+      });
+    }
+
+    const rawOtp = generateCompletionOtp();
+    const record: InternalCompletionOtp = {
+      id: this.nextId.completionOtp++,
+      bookingId,
+      otpHash: hashCompletionOtp(bookingId, rawOtp),
+      customerOtpEncrypted: encryptCustomerOtp(bookingId, rawOtp),
+      deliveryChannel: 'in_app',
+      status: 'active',
+      attemptsUsed: 0,
+      maxAttempts: OTP_CONFIG.maxAttempts,
+      expiresAt: new Date(nowMs + OTP_CONFIG.ttlMinutes * 60_000).toISOString(),
+      lockedUntil: null,
+      requestedBy: actor.id,
+      verifiedBy: null,
+      requestedAt: nowIso,
+      verifiedAt: null,
+      invalidatedAt: null,
+    };
+    this.completionOtps.unshift(record);
+    const summary = this.summarizeCompletionOtp(bookingId, nowMs)!;
+    booking.completionOtp = summary;
+
+    this.pushOtpAudit({
+      bookingId,
+      otpId: record.id,
+      actorId: actor.id,
+      actorRole: actor.role,
+      eventType: regenerated ? 'regenerated' : 'generated',
+      reason: `6-digit in-app completion OTP generated (valid for ${OTP_CONFIG.ttlMinutes} minutes).`,
+      ipAddress: opts?.ipAddress,
+      nowIso,
+    });
+
+    this.pushNotification(
+      booking.customerId,
+      `Completion Verification for ${booking.bookingCode}`,
+      `${actor.fullName} uploaded Before & After photos for ${booking.serviceName}. Inspect the work and view your 6-digit completion OTP in your Bookings tab.`,
+      booking.cityId
+    );
+
+    return { booking, otpSummary: summary };
+  }
+
+  getCustomerCompletionOtp(
+    actor: SafeUser,
+    bookingId: number,
+    opts?: { ipAddress?: string | null; nowMs?: number }
+  ): CustomerCompletionOtpPayload {
+    const nowMs = opts?.nowMs ?? Date.now();
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new AppError(404, 'Booking not found.', 'BOOKING_NOT_FOUND');
+    if (actor.role !== 'customer' || booking.customerId !== actor.id) {
+      throw new AppError(403, 'Forbidden: Only the booking customer can view this completion OTP.', 'FORBIDDEN');
+    }
+
+    const summary = this.summarizeCompletionOtp(bookingId, nowMs);
+    booking.completionOtp = summary;
+    const latest = this.completionOtps.find((o) => o.bookingId === bookingId);
+
+    if (!latest || !summary) {
+      return {
+        bookingId,
+        bookingCode: booking.bookingCode,
+        status: 'none',
+        deliveryChannel: 'in_app',
+        otpCode: null,
+        expiresAt: null,
+        attemptsUsed: 0,
+        maxAttempts: OTP_CONFIG.maxAttempts,
+        verifiedAt: null,
+        lockedUntil: null,
+        note: 'Completion verification has not been requested by the provider yet.',
+      };
+    }
+
+    const otpCode =
+      latest.status === 'active'
+        ? decryptCustomerOtp(bookingId, latest.customerOtpEncrypted)
+        : null;
+
+    if (otpCode) {
+      this.pushOtpAudit({
+        bookingId,
+        otpId: latest.id,
+        actorId: actor.id,
+        actorRole: actor.role,
+        eventType: 'viewed_by_customer',
+        reason: 'Customer viewed active in-app completion OTP.',
+        ipAddress: opts?.ipAddress,
+        nowIso: new Date(nowMs).toISOString(),
+      });
+    }
+
+    return {
+      bookingId,
+      bookingCode: booking.bookingCode,
+      status: summary.status,
+      deliveryChannel: 'in_app',
+      otpCode,
+      expiresAt: summary.expiresAt,
+      attemptsUsed: summary.attemptsUsed,
+      maxAttempts: summary.maxAttempts,
+      verifiedAt: summary.verifiedAt,
+      lockedUntil: summary.lockedUntil,
+      note:
+        summary.status === 'active'
+          ? 'In-app authenticated verification (SMS delivery is not configured on this server). Share this 6-digit code with your provider or confirm completion only after inspecting work.'
+          : summary.status === 'verified'
+            ? 'Completion OTP verified and invalidated.'
+            : summary.status === 'locked'
+              ? 'OTP locked temporarily due to incorrect verification attempts.'
+              : 'This OTP is no longer active. Ask your provider to request a fresh verification code.',
+    };
+  }
+
+  verifyAndCompleteBookingWithOtp(
+    actor: SafeUser,
+    bookingId: number,
+    otpCode: string,
+    opts?: {
+      completionNotes?: string;
+      beforePhotoUrl?: string | null;
+      afterPhotoUrl?: string | null;
+      ipAddress?: string | null;
+      nowMs?: number;
+    }
+  ): { booking: BookingRecord; otpSummary: BookingCompletionOtpSummary } {
+    const nowMs = opts?.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new AppError(404, 'Booking not found.', 'BOOKING_NOT_FOUND');
+
+    const isAssignedPartner = actor.role === 'partner' && booking.assignedPartnerId === actor.id;
+    const isOwningCustomer = actor.role === 'customer' && booking.customerId === actor.id;
+    if (!isAssignedPartner && !isOwningCustomer) {
+      throw new AppError(403, 'Forbidden: You are not authorized to complete this booking.', 'FORBIDDEN');
+    }
+    if (isAssignedPartner && actor.partnerProfile?.approvalStatus !== 'approved') {
+      throw new AppError(403, 'Provider account must be approved first.', 'PARTNER_NOT_APPROVED');
+    }
+    if (booking.status === 'Completed') {
+      throw new AppError(409, 'Booking is already completed.', 'BOOKING_ALREADY_COMPLETED');
+    }
+    if (booking.status !== 'In Progress') {
+      throw new AppError(
+        409,
+        `Booking must be In Progress before OTP completion (current status: ${booking.status}).`,
+        'INVALID_BOOKING_STATUS'
+      );
+    }
+    if (this.providerEarnings.some((e) => e.bookingId === booking.id)) {
+      throw new AppError(409, 'Financial ledger entry already exists for this booking.', 'DUPLICATE_EARNING_BLOCKED');
+    }
+
+    const beforeUrl = opts?.beforePhotoUrl?.trim() || booking.beforePhotoUrl || null;
+    const afterUrl = opts?.afterPhotoUrl?.trim() || booking.afterPhotoUrl || null;
+    this.validateCompletionPreconditions(actor, booking, beforeUrl, afterUrl);
+
+    const latest = this.completionOtps.find((o) => o.bookingId === bookingId);
+    if (!latest) {
+      this.pushOtpAudit({
+        bookingId,
+        otpId: null,
+        actorId: actor.id,
+        actorRole: actor.role,
+        eventType: 'blocked',
+        reason: 'Attempted OTP verification without an active completion OTP request.',
+        ipAddress: opts?.ipAddress,
+        nowIso,
+      });
+      throw new AppError(400, 'Provider must request a completion verification OTP before completing this job.', 'OTP_NOT_REQUESTED');
+    }
+
+    if (latest.status === 'verified' || latest.status === 'invalidated') {
+      this.pushOtpAudit({
+        bookingId,
+        otpId: latest.id,
+        actorId: actor.id,
+        actorRole: actor.role,
+        eventType: 'blocked',
+        reason: `Rejected attempt against already ${latest.status} OTP.`,
+        ipAddress: opts?.ipAddress,
+        nowIso,
+      });
+      throw new AppError(409, 'This completion OTP has already been used or invalidated. Request a new code.', 'OTP_ALREADY_USED');
+    }
+
+    if (latest.status === 'locked' && latest.lockedUntil && Date.parse(latest.lockedUntil) > nowMs) {
+      this.pushOtpAudit({
+        bookingId,
+        otpId: latest.id,
+        actorId: actor.id,
+        actorRole: actor.role,
+        eventType: 'blocked',
+        reason: 'Rejected verification while OTP is locked.',
+        ipAddress: opts?.ipAddress,
+        nowIso,
+      });
+      throw new AppError(429, 'Too many incorrect OTP attempts. Verification is temporarily locked.', 'OTP_LOCKED');
+    }
+
+    if (latest.status === 'expired' || nowMs >= Date.parse(latest.expiresAt)) {
+      latest.status = 'expired';
+      latest.customerOtpEncrypted = null;
+      booking.completionOtp = this.summarizeCompletionOtp(bookingId, nowMs);
+      this.pushOtpAudit({
+        bookingId,
+        otpId: latest.id,
+        actorId: actor.id,
+        actorRole: actor.role,
+        eventType: 'expired',
+        reason: 'OTP verification rejected because the code expired.',
+        ipAddress: opts?.ipAddress,
+        nowIso,
+      });
+      throw new AppError(410, 'Completion OTP has expired. Ask the provider to request a new code.', 'OTP_EXPIRED');
+    }
+
+    const matched = verifyCompletionOtpHash(bookingId, otpCode, latest.otpHash);
+    if (!matched) {
+      latest.attemptsUsed += 1;
+      if (latest.attemptsUsed >= latest.maxAttempts) {
+        latest.status = 'locked';
+        latest.lockedUntil = new Date(nowMs + OTP_CONFIG.lockMinutes * 60_000).toISOString();
+        latest.customerOtpEncrypted = null;
+        booking.completionOtp = this.summarizeCompletionOtp(bookingId, nowMs);
+        this.pushOtpAudit({
+          bookingId,
+          otpId: latest.id,
+          actorId: actor.id,
+          actorRole: actor.role,
+          eventType: 'locked',
+          reason: `Maximum ${latest.maxAttempts} incorrect OTP attempts reached.`,
+          ipAddress: opts?.ipAddress,
+          nowIso,
+        });
+        throw new AppError(
+          429,
+          `Maximum incorrect OTP attempts (${latest.maxAttempts}) exceeded. Locked for ${OTP_CONFIG.lockMinutes} minutes.`,
+          'OTP_LOCKED'
+        );
+      }
+      booking.completionOtp = this.summarizeCompletionOtp(bookingId, nowMs);
+      const remaining = latest.maxAttempts - latest.attemptsUsed;
+      this.pushOtpAudit({
+        bookingId,
+        otpId: latest.id,
+        actorId: actor.id,
+        actorRole: actor.role,
+        eventType: 'verify_failed',
+        reason: `Incorrect OTP entered (${remaining} attempt${remaining === 1 ? '' : 's'} remaining).`,
+        ipAddress: opts?.ipAddress,
+        nowIso,
+      });
+      throw new AppError(
+        400,
+        `Incorrect completion OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`,
+        'OTP_INVALID'
+      );
+    }
+
+    // Success: mark OTP verified & scrub encrypted display copy immediately so it cannot be reused
+    latest.status = 'verified';
+    latest.verifiedAt = nowIso;
+    latest.verifiedBy = actor.id;
+    latest.customerOtpEncrypted = null;
+    const summary = this.summarizeCompletionOtp(bookingId, nowMs)!;
+    booking.completionOtp = summary;
+
+    this.pushOtpAudit({
+      bookingId,
+      otpId: latest.id,
+      actorId: actor.id,
+      actorRole: actor.role,
+      eventType: 'verify_success',
+      reason: `Completion OTP verified by ${actor.role}.`,
+      ipAddress: opts?.ipAddress,
+      nowIso,
+    });
+
+    // Delegate final status + single ledger transition via the assigned partner identity if customer verified
+    const assignedPartnerUser = isOwningCustomer
+      ? this.users.find((u) => u.id === booking.assignedPartnerId)
+      : undefined;
+    const completionActor: SafeUser = assignedPartnerUser
+      ? this.toSafeUser(assignedPartnerUser)
+      : actor;
+
+    const note = isOwningCustomer
+      ? `Job completed with customer-confirmed in-app OTP verification`
+      : `Job completed with verified customer completion OTP`;
+
+    const updatedBooking = this.updateBookingStatus(completionActor, bookingId, 'Completed', note, {
+      completionNotes: opts?.completionNotes ?? booking.completionNotes,
+      beforePhotoUrl: beforeUrl,
+      afterPhotoUrl: afterUrl,
+    });
+    updatedBooking.completionOtp = summary;
+    return { booking: updatedBooking, otpSummary: summary };
+  }
+
+  getCompletionOtpAuditTrail(actor: SafeUser, bookingId: number): CompletionOtpAuditEntry[] {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new AppError(404, 'Booking not found.', 'BOOKING_NOT_FOUND');
+    const allowed =
+      actor.role === 'admin' ||
+      (actor.role === 'city_admin' && booking.cityId === actor.cityAdminProfile?.cityId) ||
+      (actor.role === 'partner' && booking.assignedPartnerId === actor.id) ||
+      (actor.role === 'customer' && booking.customerId === actor.id);
+    if (!allowed) {
+      throw new AppError(403, 'Forbidden: You do not have access to this completion audit trail.', 'FORBIDDEN');
+    }
+    return this.completionOtpAudits
+      .filter((a) => a.bookingId === bookingId)
+      .map(({ ipAddress: _ip, metadata: _meta, ...entry }) => entry);
   }
 
   rejectPartnerJob(partner: SafeUser, bookingId: number, reason: string): BookingRecord {
@@ -2834,6 +3641,15 @@ export class DemoDataStore {
     }
     const pay = inv.payments.find((p) => p.id === paymentId);
     if (!pay) throw new Error('Payment record not found.');
+    if (pay.verificationStatus === 'Verified') {
+      throw new Error('This payment has already been verified and cannot be verified or reversed again here.');
+    }
+    if (pay.verificationStatus === 'Rejected') {
+      throw new Error('This payment has already been rejected. Please submit a new payment record.');
+    }
+    if (inv.status === 'Paid') {
+      throw new Error('This invoice is already paid and cannot be modified without an audited reversal.');
+    }
     pay.verificationStatus = approve ? 'Verified' : 'Rejected';
     pay.verifiedByName = admin.fullName;
     pay.verifiedAt = formatDateISO();
@@ -2848,12 +3664,18 @@ export class DemoDataStore {
       if (inv.bookingId) {
         const earning = this.providerEarnings.find((e) => e.bookingId === inv.bookingId);
         if (earning) {
+          if (earning.customerPaymentMode && earning.customerPaymentMode !== 'unsettled') {
+            throw new Error('Booking earning payment mode is already settled and cannot be overwritten.');
+          }
           if (pay.method === 'upi_manual') {
             earning.customerPaymentMode = 'upi_platform';
             earning.platformFeeStatus = 'collected';
             earning.platformFeeSettledAt = pay.verifiedAt;
             this.accrueManagerCommissionIfEligible(earning.id);
           } else if (pay.method === 'cash') {
+            if (earning.paymentStatus === 'Paid' || (earning.settledAmount ?? 0) > 0) {
+              throw new Error('Cannot mark booking as cash-collected after provider payout settlement has already begun.');
+            }
             earning.customerPaymentMode = 'cash_provider';
             earning.platformFeeStatus = 'unsettled';
             earning.paymentStatus = 'Paid';
@@ -3036,8 +3858,14 @@ export class DemoDataStore {
   }
 
   markCommissionPaid(admin: SafeUser, id: number): PartnerCommissionRecord {
+    if (admin.role !== 'admin') {
+      throw new Error('Forbidden: Only Super Admin can mark legacy commissions paid.');
+    }
     const comm = this.commissions.find((c) => c.id === id);
     if (!comm) throw new Error('Commission record not found.');
+    if (comm.payoutStatus === 'Paid') {
+      throw new Error('This commission record is already marked Paid.');
+    }
     comm.payoutStatus = 'Paid';
     comm.paidAt = formatDateISO();
     this.pushNotification(comm.partnerId, 'Payout Released', `₹${comm.partnerPayout} for ${comm.bookingCode} has been marked Paid.`, comm.cityId);
@@ -3299,6 +4127,14 @@ export class DemoDataStore {
           liab.platformCommissionDue = earning.platformCommission;
           liab.remainingDue = roundCurrency(Math.max(0, earning.platformCommission - liab.amountCollected));
         }
+        const mgrEntry = this.managerLedger.find((m) => m.bookingId === booking.id && m.settledAmount === 0);
+        if (mgrEntry) {
+          prevSnapshot.managerCommissionBase = mgrEntry.platformCommissionBase;
+          prevSnapshot.managerCommission = mgrEntry.managerCommission;
+          mgrEntry.platformCommissionBase = earning.platformCommission;
+          mgrEntry.managerCommission = roundCurrency((earning.platformCommission * mgrEntry.managerPercent) / 100);
+          mgrEntry.remainingPayable = mgrEntry.managerCommission;
+        }
       }
     } else if (input.correctionType === 'notes_correction') {
       if (input.completionNotes !== undefined) booking.completionNotes = input.completionNotes;
@@ -3310,12 +4146,14 @@ export class DemoDataStore {
       booking.updatedAt = now;
     }
 
+    const updatedMgr = this.managerLedger.find((m) => m.bookingId === booking.id);
     const newSnapshot: Record<string, unknown> = {
       status: booking.status,
       quotedAmount: booking.quotedAmount,
       completionNotes: booking.completionNotes,
       preferredDate: booking.preferredDate,
       preferredSlot: booking.preferredSlot,
+      ...(updatedMgr ? { managerCommissionBase: updatedMgr.platformCommissionBase, managerCommission: updatedMgr.managerCommission } : {}),
     };
 
     booking.corrections = booking.corrections || [];
@@ -3508,7 +4346,10 @@ export class DemoDataStore {
   }
 
   // ---------- Phase 6 & 7: Finance, Cash Collections, Payout Requests & Area Manager Commissions ----------
-  computeProviderFinancialSummary(providerId: number): ProviderFinancialSummary {
+  computeProviderFinancialSummary(
+    providerId: number,
+    options?: { excludeRequestId?: number }
+  ): ProviderFinancialSummary {
     const provider = this.users.find((u) => u.id === providerId && u.role === 'partner');
     const earnings = this.providerEarnings.filter((e) => e.providerId === providerId);
     const grossBookingValue = roundCurrency(earnings.reduce((s, e) => s + e.grossAmount, 0));
@@ -3536,7 +4377,12 @@ export class DemoDataStore {
     );
     const lockedInRequests = roundCurrency(
       this.providerPayoutRequests
-        .filter((r) => r.providerId === providerId && (r.status === 'Pending' || r.status === 'Approved' || r.status === 'Processing'))
+        .filter(
+          (r) =>
+            r.providerId === providerId &&
+            (!options?.excludeRequestId || r.id !== options.excludeRequestId) &&
+            (r.status === 'Pending' || r.status === 'Approved' || r.status === 'Processing')
+        )
         .reduce((s, r) => s + r.requestedAmount, 0)
     );
     const outstandingCashLiability = roundCurrency(
@@ -3636,15 +4482,25 @@ export class DemoDataStore {
       throw new Error('Forbidden: Provider belongs to another city.');
     }
     const cleanAmount = roundCurrency(input.amount);
+    const cleanReceiptNo = input.receiptNumber.trim();
     if (cleanAmount <= 0) throw new Error('Collection amount must be greater than zero.');
-    if (input.receiptNumber.trim().length < 3) throw new Error('Receipt / reference number is required.');
+    if (cleanReceiptNo.length < 3) throw new Error('Receipt / reference number is required.');
     if (!input.receiptUrl.trim()) throw new Error('Uploaded payment receipt proof is required.');
+    if (this.cashCollections.some((c) => c.receiptNumber.trim().toLowerCase() === cleanReceiptNo.toLowerCase())) {
+      throw new Error('Duplicate receipt number: a cash collection with this receipt number already exists.');
+    }
 
     let openLiabs = this.cashLiabilities
       .filter((l) => l.providerId === input.providerId && l.remainingDue > 0)
       .sort((a, b) => a.id - b.id);
     if (input.liabilityIds && input.liabilityIds.length > 0) {
-      openLiabs = openLiabs.filter((l) => input.liabilityIds!.includes(l.id));
+      const uniqueLiabIds = Array.from(new Set(input.liabilityIds));
+      openLiabs = openLiabs.filter((l) => uniqueLiabIds.includes(l.id));
+      if (openLiabs.length !== uniqueLiabIds.length) {
+        throw new Error(
+          'One or more selected liability IDs are invalid, already settled, or belong to a different provider.'
+        );
+      }
     }
     const totalDue = roundCurrency(openLiabs.reduce((s, l) => s + l.remainingDue, 0));
     if (totalDue <= 0) throw new Error('No outstanding cash commission liabilities found for this provider.');
@@ -3756,8 +4612,12 @@ export class DemoDataStore {
     if (!ca) throw new Error('Area Manager not found.');
     const amount = roundCurrency(input.amount);
     if (amount <= 0) throw new Error('Settlement amount must be greater than zero.');
-    if (input.paymentReference.trim().length < 4) throw new Error('Valid payment reference is required.');
+    const cleanRef = input.paymentReference.trim();
+    if (cleanRef.length < 4) throw new Error('Valid payment reference is required.');
     if (!input.receiptUrl.trim()) throw new Error('Payment receipt upload is required to confirm manager settlement.');
+    if (this.managerSettlements.some((s) => s.paymentReference.trim().toLowerCase() === cleanRef.toLowerCase())) {
+      throw new Error('Duplicate payment reference: a manager commission settlement with this reference already exists.');
+    }
 
     const openRows = this.managerLedger
       .filter((m) => m.cityAdminId === ca.id && m.remainingPayable > 0)
@@ -3938,13 +4798,17 @@ export class DemoDataStore {
       if (!cleanReceipt) {
         throw new Error('Uploaded payment proof / receipt is required to mark a payout Paid.');
       }
+      if (this.providerPayouts.some((p) => p.paymentReference.trim().toLowerCase() === cleanRef.toLowerCase())) {
+        throw new Error('Duplicate payment reference: a provider payout with this reference already exists.');
+      }
 
-      // Verify remaining available balance (excluding this locked request itself!)
-      const currentSummary = this.computeProviderFinancialSummary(req.providerId);
-      const maxAllowed = roundCurrency(currentSummary.availableBalance + req.requestedAmount);
-      if (req.requestedAmount > maxAllowed + 0.01) {
+      // Compute true eligible balance EXCLUDING this request (never add reqAmount back to a clamped 0!)
+      const eligibleSummary = this.computeProviderFinancialSummary(req.providerId, {
+        excludeRequestId: requestId,
+      });
+      if (req.requestedAmount > eligibleSummary.availableBalance + 0.01) {
         throw new Error(
-          `Cannot mark paid: ₹${req.requestedAmount} exceeds provider's eligible withdrawable balance ₹${maxAllowed} (due to cash commission liability).`
+          `Cannot mark paid: ₹${req.requestedAmount} exceeds provider's eligible withdrawable balance ₹${eligibleSummary.availableBalance} (after deducting outstanding cash liabilities ₹${eligibleSummary.outstandingCashLiability} and other locked requests ₹${eligibleSummary.lockedInRequests}).`
         );
       }
 
@@ -4249,9 +5113,13 @@ export class DemoDataStore {
       }
     }
 
-    // 3. Booking before/after & media gallery photos
+    // 3. Booking before/after, requirement photo & media gallery photos
     const matchedBookings = this.bookings.filter(
-      (b) => b.beforePhotoUrl === uploadUrl || b.afterPhotoUrl === uploadUrl || (b.media || []).some((m) => m.photoUrl === uploadUrl)
+      (b) =>
+        b.beforePhotoUrl === uploadUrl ||
+        b.afterPhotoUrl === uploadUrl ||
+        b.requirementPhotoUrl === uploadUrl ||
+        (b.media || []).some((m) => m.photoUrl === uploadUrl)
     );
     if (matchedBookings.length > 0) {
       found = true;
@@ -4317,5 +5185,415 @@ export class DemoDataStore {
     }
 
     return found ? 'deny' : 'unlinked';
+  }
+
+  // ---------- Stage 3: Flexible Pricing, Provider Prep & Estimate Workflow ----------
+
+  private ensureBookingEstimateCollections(booking: BookingRecord) {
+    booking.estimates = booking.estimates || [];
+    booking.estimateHistory = booking.estimateHistory || [];
+    if (booking.baseAmount === undefined || booking.baseAmount === null) {
+      booking.baseAmount = booking.quotedAmount;
+    }
+    if (booking.approvedAdditionalAmount === undefined || booking.approvedAdditionalAmount === null) {
+      booking.approvedAdditionalAmount = 0;
+    }
+  }
+
+  private pushEstimateHistory(
+    booking: BookingRecord,
+    actor: SafeUser,
+    action: string,
+    comment: string,
+    estimateId: number | null,
+    snapshot?: Record<string, unknown> | null
+  ) {
+    this.ensureBookingEstimateCollections(booking);
+    const entry: BookingEstimateHistoryEntry = {
+      id: this.nextId.estimateHistory++,
+      bookingId: booking.id,
+      estimateId,
+      actorId: actor.id,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+      action,
+      comment: comment.trim(),
+      snapshot: snapshot ?? null,
+      createdAt: formatDateISO(),
+    };
+    booking.estimateHistory!.unshift(entry);
+    return entry;
+  }
+
+  getBookingEstimateBundle(actor: SafeUser, bookingId: number) {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new Error('Booking not found.');
+    if (actor.role === 'customer' && booking.customerId !== actor.id) {
+      throw new Error('Forbidden: You can only view estimates for your own bookings.');
+    }
+    if (actor.role === 'partner' && booking.assignedPartnerId !== actor.id) {
+      throw new Error('Forbidden: You can only view estimates for jobs assigned to you.');
+    }
+    if (
+      actor.role === 'city_admin' &&
+      booking.cityId !== (actor.cityAdminProfile?.cityId ?? -1)
+    ) {
+      throw new Error('Forbidden: Booking belongs to another city.');
+    }
+    this.ensureBookingEstimateCollections(booking);
+    return {
+      bookingId: booking.id,
+      bookingCode: booking.bookingCode,
+      pricingType: booking.pricingType,
+      baseAmount: booking.baseAmount ?? booking.quotedAmount,
+      approvedAdditionalAmount: booking.approvedAdditionalAmount ?? 0,
+      quotedAmount: booking.quotedAmount,
+      activeEstimateStatus: booking.activeEstimateStatus || 'none',
+      originalScopeSafe: booking.originalScopeSafe ?? null,
+      providerPrepStatus: booking.providerPrepStatus || 'inspection_required',
+      providerPrepNotes: booking.providerPrepNotes || '',
+      estimates: booking.estimates || [],
+      history: booking.estimateHistory || [],
+    };
+  }
+
+  updateProviderPrepStatus(
+    actor: SafeUser,
+    bookingId: number,
+    input: { prepStatus: ProviderPrepStatus; prepNotes?: string }
+  ): BookingRecord {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new Error('Booking not found.');
+    if (actor.role !== 'partner' || booking.assignedPartnerId !== actor.id) {
+      throw new Error('Forbidden: Only the assigned service provider can update preparation status.');
+    }
+    if (actor.partnerProfile?.approvalStatus !== 'approved') {
+      throw new Error('Provider account must be approved before updating job preparation status.');
+    }
+    if (booking.status === 'Completed' || booking.status === 'Cancelled') {
+      throw new Error(`Cannot update preparation status for a ${booking.status} booking.`);
+    }
+
+    const now = formatDateISO();
+    const notes = String(input.prepNotes || '').trim().slice(0, 500);
+    // Preparation status NEVER modifies the booking price.
+    booking.providerPrepStatus = input.prepStatus;
+    booking.providerPrepNotes = notes;
+    booking.providerPrepUpdatedAt = now;
+    booking.updatedAt = now;
+
+    this.pushEstimateHistory(
+      booking,
+      actor,
+      'prep_status_updated',
+      notes || `Preparation status set to ${input.prepStatus.replace(/_/g, ' ')}`,
+      null,
+      { prepStatus: input.prepStatus, quotedAmountUnchanged: booking.quotedAmount }
+    );
+    this.pushNotification(
+      booking.customerId,
+      `Prep Update: ${booking.bookingCode}`,
+      `${actor.fullName} updated visit preparation status to "${input.prepStatus.replace(/_/g, ' ')}". Your booking price has not changed.`,
+      booking.cityId
+    );
+    return booking;
+  }
+
+  submitBookingEstimate(
+    actor: SafeUser,
+    bookingId: number,
+    input: {
+      inspectionSummary: string;
+      providerNotes?: string;
+      originalScopeSafe?: boolean | null;
+      items: EstimateItemInput[];
+    }
+  ): { booking: BookingRecord; estimate: BookingEstimateRecord } {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new Error('Booking not found.');
+    if (actor.role !== 'partner' || booking.assignedPartnerId !== actor.id) {
+      throw new Error('Forbidden: Only the assigned provider may submit an inspection estimate.');
+    }
+    if (actor.partnerProfile?.approvalStatus !== 'approved') {
+      throw new Error('Provider account must be approved before submitting estimates.');
+    }
+    if (booking.status === 'Completed' || booking.status === 'Cancelled') {
+      throw new Error(`Cannot submit an estimate for a ${booking.status} booking.`);
+    }
+    const invoice = this.invoices.find((i) => i.bookingId === booking.id);
+    if (invoice && invoice.status === 'Paid') {
+      throw new Error('Cannot revise an estimate because the booking invoice is already paid.');
+    }
+
+    const inspectionSummary = String(input.inspectionSummary || '').trim();
+    if (inspectionSummary.length < 5) {
+      throw new Error('Please provide a clear on-site inspection summary (at least 5 characters).');
+    }
+
+    this.ensureBookingEstimateCollections(booking);
+    const baseServiceAmount = booking.baseAmount ?? booking.quotedAmount;
+    const totals = calculateEstimateTotals(baseServiceAmount, input.items);
+
+    const now = formatDateISO();
+    const maxRev = (booking.estimates || []).reduce((m, e) => Math.max(m, e.revisionNumber), 0);
+    const revisionNumber = maxRev + 1;
+
+    // Supersede any previously open (pending/clarification) revisions while NEVER mutating approved/rejected history
+    for (const prev of booking.estimates || []) {
+      if (prev.status === 'pending_approval' || prev.status === 'clarification_requested') {
+        prev.status = 'superseded';
+        prev.updatedAt = now;
+      }
+    }
+
+    const estimateId = this.nextId.estimate++;
+    const estimate: BookingEstimateRecord = {
+      id: estimateId,
+      bookingId: booking.id,
+      revisionNumber,
+      submittedBy: actor.id,
+      submittedByName: actor.fullName,
+      baseServiceAmount: totals.baseServiceAmount,
+      additionalLabourAmount: totals.additionalLabourAmount,
+      additionalServiceAmount: totals.additionalServiceAmount,
+      partsAmount: totals.partsAmount,
+      materialsAmount: totals.materialsAmount,
+      proposedTotal: totals.proposedTotal,
+      status: 'pending_approval',
+      inspectionSummary,
+      providerNotes: String(input.providerNotes || '').trim().slice(0, 1000),
+      originalScopeSafe: input.originalScopeSafe ?? null,
+      customerComment: '',
+      respondedBy: null,
+      respondedByName: null,
+      respondedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      items: totals.normalizedItems.map((item) => ({
+        ...item,
+        id: this.nextId.estimateItem++,
+        estimateId,
+        createdAt: now,
+      })),
+    };
+
+    booking.estimates!.push(estimate);
+    booking.activeEstimateStatus = 'pending_approval';
+    booking.originalScopeSafe = input.originalScopeSafe ?? null;
+    booking.updatedAt = now;
+
+    this.pushEstimateHistory(
+      booking,
+      actor,
+      revisionNumber === 1 ? 'estimate_submitted' : 'estimate_revised',
+      inspectionSummary,
+      estimateId,
+      {
+        revisionNumber,
+        baseServiceAmount: estimate.baseServiceAmount,
+        proposedTotal: estimate.proposedTotal,
+        itemCount: estimate.items.length,
+      }
+    );
+
+    this.pushNotification(
+      booking.customerId,
+      `Approval Needed: ${booking.bookingCode} (Rev ${revisionNumber})`,
+      `${actor.fullName} submitted an itemized estimate of ₹${Math.round(estimate.proposedTotal).toLocaleString('en-IN')}. Review and approve before extra work begins.`,
+      booking.cityId
+    );
+    return { booking, estimate };
+  }
+
+  respondToBookingEstimate(
+    actor: SafeUser,
+    bookingId: number,
+    estimateId: number,
+    input: { decision: 'approve' | 'reject' | 'clarify'; comment?: string }
+  ): { booking: BookingRecord; estimate: BookingEstimateRecord } {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new Error('Booking not found.');
+    if (actor.role !== 'customer' || booking.customerId !== actor.id) {
+      throw new Error('Forbidden: Only the customer who placed this booking can approve or reject estimates.');
+    }
+    if (booking.status === 'Completed' || booking.status === 'Cancelled') {
+      throw new Error(`Cannot respond to an estimate on a ${booking.status} booking.`);
+    }
+
+    this.ensureBookingEstimateCollections(booking);
+    const estimate = (booking.estimates || []).find((e) => e.id === estimateId);
+    if (!estimate) throw new Error('Estimate revision not found.');
+    if (
+      estimate.status !== 'pending_approval' &&
+      estimate.status !== 'clarification_requested'
+    ) {
+      throw new Error(`This estimate revision is already "${estimate.status.replace(/_/g, ' ')}" and cannot be modified.`);
+    }
+
+    const comment = String(input.comment || '').trim().slice(0, 1000);
+    if (input.decision === 'clarify' && comment.length < 3) {
+      throw new Error('Please add a brief question or comment when requesting clarification.');
+    }
+
+    const now = formatDateISO();
+    estimate.customerComment = comment;
+    estimate.respondedBy = actor.id;
+    estimate.respondedByName = actor.fullName;
+    estimate.respondedAt = now;
+    estimate.updatedAt = now;
+
+    if (input.decision === 'approve') {
+      const invoice = this.invoices.find((i) => i.bookingId === booking.id);
+      if (invoice && invoice.status === 'Paid') {
+        throw new Error('Invoice is already paid; contact support before approving additional charges.');
+      }
+
+      // Mark any older approved revision as superseded (retaining its history)
+      for (const prev of booking.estimates || []) {
+        if (prev.id !== estimate.id && prev.status === 'approved') {
+          prev.status = 'superseded';
+          prev.updatedAt = now;
+        }
+      }
+
+      estimate.status = 'approved';
+      const approvedAdd = roundCurrency(
+        estimate.additionalLabourAmount +
+          estimate.additionalServiceAmount +
+          estimate.partsAmount +
+          estimate.materialsAmount
+      );
+      booking.baseAmount = estimate.baseServiceAmount;
+      booking.approvedAdditionalAmount = approvedAdd;
+      booking.quotedAmount = estimate.proposedTotal;
+      booking.activeEstimateStatus = 'approved';
+      booking.originalScopeSafe = true;
+      booking.updatedAt = now;
+
+      // Sync unpaid linked invoice so final payable amount matches latest approved estimate
+      if (invoice && (invoice.status === 'Unpaid' || invoice.status === 'Verification Pending')) {
+        invoice.subtotal = estimate.proposedTotal;
+        invoice.totalAmount = roundCurrency(estimate.proposedTotal + (invoice.taxAmount || 0));
+      }
+
+      this.pushEstimateHistory(
+        booking,
+        actor,
+        'estimate_approved',
+        comment || `Approved estimate revision ${estimate.revisionNumber} (₹${estimate.proposedTotal})`,
+        estimate.id,
+        { revisionNumber: estimate.revisionNumber, approvedTotal: estimate.proposedTotal }
+      );
+      if (booking.assignedPartnerId) {
+        this.pushNotification(
+          booking.assignedPartnerId,
+          `Estimate Approved: ${booking.bookingCode}`,
+          `${actor.fullName} approved Rev ${estimate.revisionNumber} (₹${Math.round(estimate.proposedTotal).toLocaleString('en-IN')}). You may proceed with the approved work.`,
+          booking.cityId
+        );
+      }
+    } else if (input.decision === 'reject') {
+      estimate.status = 'rejected';
+      // Check if an older approved revision still applies; otherwise keep original base scope & price
+      const priorApproved = getLatestApprovedEstimate(booking.estimates);
+      if (!priorApproved) {
+        const base = booking.baseAmount ?? booking.quotedAmount;
+        booking.approvedAdditionalAmount = 0;
+        booking.quotedAmount = base;
+        const invoice = this.invoices.find((i) => i.bookingId === booking.id);
+        if (invoice && invoice.status === 'Unpaid') {
+          invoice.subtotal = base;
+          invoice.totalAmount = roundCurrency(base + (invoice.taxAmount || 0));
+        }
+      }
+      booking.activeEstimateStatus = 'rejected';
+      booking.originalScopeSafe = estimate.originalScopeSafe;
+      booking.updatedAt = now;
+
+      this.pushEstimateHistory(
+        booking,
+        actor,
+        'estimate_rejected',
+        comment || `Rejected estimate revision ${estimate.revisionNumber}. Original scope and price preserved.`,
+        estimate.id,
+        { revisionNumber: estimate.revisionNumber, preservedAmount: booking.quotedAmount }
+      );
+      if (booking.assignedPartnerId) {
+        this.pushNotification(
+          booking.assignedPartnerId,
+          `Estimate Rejected: ${booking.bookingCode}`,
+          `${actor.fullName} declined Rev ${estimate.revisionNumber}. Do NOT perform extra work. Proceed only with the original agreed scope if safe, or mark unresolved.`,
+          booking.cityId
+        );
+      }
+    } else {
+      estimate.status = 'clarification_requested';
+      booking.activeEstimateStatus = 'clarification_requested';
+      booking.updatedAt = now;
+
+      this.pushEstimateHistory(
+        booking,
+        actor,
+        'estimate_clarification_requested',
+        comment,
+        estimate.id,
+        { revisionNumber: estimate.revisionNumber }
+      );
+      if (booking.assignedPartnerId) {
+        this.pushNotification(
+          booking.assignedPartnerId,
+          `Clarification Requested: ${booking.bookingCode}`,
+          `${actor.fullName} asked about Rev ${estimate.revisionNumber}: "${comment.slice(0, 120)}"`,
+          booking.cityId
+        );
+      }
+    }
+
+    return { booking, estimate };
+  }
+
+  markJobUnresolved(actor: SafeUser, bookingId: number, reason: string): BookingRecord {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new Error('Booking not found.');
+    if (actor.role !== 'partner' || booking.assignedPartnerId !== actor.id) {
+      throw new Error('Forbidden: Only the assigned provider can report this job as unresolved.');
+    }
+    if (booking.status === 'Completed' || booking.status === 'Cancelled') {
+      throw new Error(`Cannot close a ${booking.status} booking as unresolved.`);
+    }
+    const cleanReason = String(reason || '').trim().slice(0, 500);
+    if (cleanReason.length < 5) {
+      throw new Error('Please explain why the job cannot be completed safely under the original scope.');
+    }
+    const now = formatDateISO();
+    const prev = booking.status;
+    booking.status = 'Cancelled';
+    booking.unresolvedReason = cleanReason;
+    booking.updatedAt = now;
+    booking.history.push({
+      id: this.nextId.history++,
+      bookingId: booking.id,
+      fromStatus: prev,
+      toStatus: 'Cancelled',
+      changedByName: actor.fullName,
+      changedByRole: actor.role,
+      note: `Unresolved / Cancelled after inspection: ${cleanReason}`,
+      changedAt: now,
+    });
+    this.pushEstimateHistory(
+      booking,
+      actor,
+      'job_marked_unresolved',
+      cleanReason,
+      null,
+      { previousStatus: prev }
+    );
+    this.pushNotification(
+      booking.customerId,
+      `Job Closed Unresolved: ${booking.bookingCode}`,
+      `${actor.fullName} could not safely complete the original scope without declined repair: ${cleanReason}`,
+      booking.cityId
+    );
+    return booking;
   }
 }

@@ -47,6 +47,8 @@ async function main() {
     user: MYSQL_CONFIG.user,
     password: MYSQL_CONFIG.password,
     database: MYSQL_CONFIG.database,
+    charset: 'utf8mb4',
+    timezone: 'Z',
     ...(MYSQL_CONFIG.ssl ? { ssl: { rejectUnauthorized: true } } : {}),
   });
 

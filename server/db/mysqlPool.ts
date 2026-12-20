@@ -5,8 +5,13 @@ import type {
   AdminActivityLogRecord,
   AdminOverviewStats,
   AdminReviewRecord,
+  AuthProviderType,
   BookingAssignmentEntry,
+  BookingCompletionOtpSummary,
   BookingCorrectionEntry,
+  BookingEstimateHistoryEntry,
+  BookingEstimateItem,
+  BookingEstimateRecord,
   BookingMediaEntry,
   BookingRecord,
   BookingStatus,
@@ -20,6 +25,9 @@ import type {
   CommissionScope,
   ComplaintRecord,
   ComplaintStatus,
+  CompletionOtpAuditEntry,
+  CompletionOtpStatus,
+  CustomerCompletionOtpPayload,
   FinanceDashboardOverview,
   InspectionCondition,
   InspectionReportRecord,
@@ -30,6 +38,7 @@ import type {
   NotificationRecord,
   PartnerApprovalStatus,
   PartnerCommissionRecord,
+  PartsExpectation,
   PaymentMethod,
   PayoutMethod,
   PayoutRequestStatus,
@@ -41,12 +50,14 @@ import type {
   ProviderCashCollectionRecord,
   ProviderCashLiabilityRecord,
   ProviderEarningRecord,
+  ProviderPrepStatus,
   ProviderFinancialSummary,
   ProviderFullProfileDetail,
   ProviderPayoutRecord,
   ProviderPayoutRequestRecord,
   ProviderSuggestion,
   PublicProviderCard,
+  PublicProviderProfile,
   ReviewModerationHistoryEntry,
   ReviewModerationStatus,
   SafeUser,
@@ -60,7 +71,23 @@ import type {
   SubscriptionStatus,
   UserRole,
 } from '../../src/shared/types.ts';
-import { ADMIN_ENV, BCRYPT_ROUNDS, MYSQL_CONFIG, formatDateOnly } from '../config.ts';
+import { ADMIN_ENV, BCRYPT_ROUNDS, MYSQL_CONFIG, OTP_CONFIG, formatDateOnly } from '../config.ts';
+import { AppError } from '../utils/errors.ts';
+import {
+  decryptCustomerOtp,
+  encryptCustomerOtp,
+  generateCompletionOtp,
+  hashCompletionOtp,
+  maskIdentifier,
+  normalizeIndianPhoneDigits,
+  verifyCompletionOtpHash,
+} from '../services/completionOtp.ts';
+import {
+  calculateEstimateTotals,
+  calculateFlexibleCommission,
+  getLatestApprovedEstimate,
+  type EstimateItemInput,
+} from '../../src/shared/pricing.ts';
 import { resolveCommissionRule, slugify } from './marketplaceData.ts';
 
 function roundCurrency(value: number): number {
@@ -71,7 +98,11 @@ interface UserRow extends RowDataPacket {
   id: number;
   full_name: string;
   email: string;
+  firebase_uid?: string | null;
   phone: string;
+  phone_verified?: number | null;
+  phone_verified_at?: Date | null;
+  auth_provider?: AuthProviderType | null;
   password_hash: string;
   role: UserRole;
   is_active: number;
@@ -128,6 +159,10 @@ export class MySQLDataStore {
       waitForConnections: true,
       connectionLimit: 10,
       queueLimit: 0,
+      connectTimeout: 10_000,
+      enableKeepAlive: true,
+      keepAliveInitialDelay: 10_000,
+      charset: 'utf8mb4',
       timezone: 'Z',
       ...(MYSQL_CONFIG.ssl ? { ssl: { rejectUnauthorized: true } } : {}),
     });
@@ -135,6 +170,14 @@ export class MySQLDataStore {
 
   async healthPing(): Promise<void> {
     await this.pool.query('SELECT 1');
+  }
+
+  getPool(): Pool {
+    return this.pool;
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
   }
 
   async pruneExpiredSessions(): Promise<void> {
@@ -167,6 +210,10 @@ export class MySQLDataStore {
       role: row.role,
       isActive: Boolean(row.is_active),
       createdAt: new Date(row.created_at).toISOString(),
+      firebaseUid: row.firebase_uid || null,
+      phoneVerified: Boolean(Number(row.phone_verified || 0)),
+      phoneVerifiedAt: row.phone_verified_at ? new Date(row.phone_verified_at).toISOString() : null,
+      authProvider: (row.auth_provider || 'password') as AuthProviderType,
     };
     if (row.role === 'customer') {
       user.customerProfile = {
@@ -227,7 +274,8 @@ export class MySQLDataStore {
   }
 
   private readonly userSelectSQL = `
-    SELECT u.id, u.full_name, u.email, u.phone, u.password_hash, u.role, u.is_active, u.created_at,
+    SELECT u.id, u.full_name, u.email, u.firebase_uid, u.phone, u.phone_verified, u.phone_verified_at, u.auth_provider,
+           u.password_hash, u.role, u.is_active, u.created_at,
            cp.address_line AS cp_address_line, cp.city AS cp_city, cp.state AS cp_state, cp.pincode AS cp_pincode,
            cp.alternate_phone AS cp_alt_phone, cp.is_nri_or_outstation AS cp_nri, cp.emergency_contact AS cp_emergency,
            pp.primary_skill AS pp_skill, pp.business_name AS pp_business_name, pp.experience_years AS pp_exp, pp.service_area AS pp_area,
@@ -286,6 +334,125 @@ export class MySQLDataStore {
     );
     if (!rows.length) return null;
     return { ...this.mapUser(rows[0]), passwordHash: rows[0].password_hash };
+  }
+
+  async findUserByPhone(phone: string): Promise<(SafeUser & { passwordHash: string }) | null> {
+    const digits = normalizeIndianPhoneDigits(phone);
+    if (!digits) return null;
+    const [rows] = await this.pool.query<UserRow[]>(
+      `${this.userSelectSQL} WHERE COALESCE(u.phone_normalized, RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(u.phone, ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), 10)) = ? LIMIT 1`,
+      [digits]
+    );
+    if (!rows.length) return null;
+    return { ...this.mapUser(rows[0]), passwordHash: rows[0].password_hash };
+  }
+
+  async findUserByFirebaseUid(uid: string): Promise<(SafeUser & { passwordHash: string }) | null> {
+    const clean = String(uid || '').trim();
+    if (!clean) return null;
+    const [rows] = await this.pool.query<UserRow[]>(
+      `${this.userSelectSQL} WHERE u.firebase_uid = ? LIMIT 1`,
+      [clean]
+    );
+    if (!rows.length) return null;
+    return { ...this.mapUser(rows[0]), passwordHash: rows[0].password_hash };
+  }
+
+  async logAuthEvent(input: {
+    userId?: number | null;
+    actorRole?: string | null;
+    eventType: string;
+    identifier?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    outcome: 'success' | 'failure' | 'blocked';
+    reason?: string;
+  }): Promise<void> {
+    try {
+      await this.pool.query(
+        `INSERT INTO auth_audit_logs
+         (user_id, actor_role, event_type, identifier_masked, ip_address, user_agent, outcome, reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          input.userId ?? null,
+          input.actorRole ?? null,
+          input.eventType.slice(0, 64),
+          maskIdentifier(input.identifier || '') || null,
+          input.ipAddress ? String(input.ipAddress).slice(0, 64) : null,
+          input.userAgent ? String(input.userAgent).slice(0, 255) : null,
+          input.outcome,
+          input.reason ? String(input.reason).slice(0, 255) : null,
+        ]
+      );
+    } catch {
+      // Auth audit write failure must not lock out authentication routes.
+    }
+  }
+
+  async linkFirebaseIdentity(
+    userId: number,
+    input: {
+      firebaseUid: string;
+      phone?: string | null;
+      phoneVerified?: boolean;
+      authProvider: AuthProviderType;
+    }
+  ): Promise<SafeUser | null> {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [uidClash] = await conn.query<RowDataPacket[]>(
+        'SELECT id FROM users WHERE firebase_uid = ? AND id <> ? LIMIT 1',
+        [input.firebaseUid, userId]
+      );
+      if (uidClash.length) {
+        throw new AppError(409, 'This Firebase identity is already linked to another GharBondhu account.', 'FIREBASE_UID_CONFLICT');
+      }
+      let nextPhone: string | null = null;
+      let nextDigits: string | null = null;
+      if (input.phone) {
+        const digits = normalizeIndianPhoneDigits(input.phone);
+        if (digits) {
+          const [phoneClash] = await conn.query<RowDataPacket[]>(
+            `SELECT id FROM users
+             WHERE id <> ? AND COALESCE(phone_normalized, RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), 10)) = ?
+             LIMIT 1`,
+            [userId, digits]
+          );
+          if (phoneClash.length) {
+            throw new AppError(409, 'An account with this mobile number already exists.', 'DUPLICATE_PHONE');
+          }
+          nextPhone = input.phone;
+          nextDigits = digits;
+        }
+      }
+      await conn.query(
+        `UPDATE users
+         SET firebase_uid = ?,
+             auth_provider = ?,
+             phone = COALESCE(?, phone),
+             phone_normalized = COALESCE(?, phone_normalized),
+             phone_verified = CASE WHEN ? = 1 THEN 1 ELSE phone_verified END,
+             phone_verified_at = CASE WHEN ? = 1 AND phone_verified_at IS NULL THEN NOW() ELSE phone_verified_at END
+         WHERE id = ?`,
+        [
+          input.firebaseUid,
+          input.authProvider,
+          nextPhone,
+          nextDigits,
+          input.phoneVerified ? 1 : 0,
+          input.phoneVerified ? 1 : 0,
+          userId,
+        ]
+      );
+      await conn.commit();
+      return await this.getUserById(userId);
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   private async attachPartnerServiceAreas(users: SafeUser[]): Promise<void> {
@@ -359,23 +526,56 @@ export class MySQLDataStore {
 
   async registerCustomer(input: {
     fullName: string;
-    email: string;
+    email?: string;
     phone: string;
-    password: string;
+    password?: string;
     city?: string;
     isNriOrOutstation?: boolean;
+    firebaseUid?: string | null;
+    phoneVerified?: boolean;
+    authProvider?: AuthProviderType;
   }): Promise<SafeUser> {
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
+      const digits = normalizeIndianPhoneDigits(input.phone);
+      if (!digits) throw new AppError(400, 'Please enter a valid 10-digit mobile number.', 'INVALID_PHONE');
+      const [phoneExists] = await conn.query<RowDataPacket[]>(
+        "SELECT id FROM users WHERE COALESCE(phone_normalized, RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), 10)) = ? LIMIT 1",
+        [digits]
+      );
+      if (phoneExists.length) throw new AppError(409, 'An account with this mobile number already exists.', 'DUPLICATE_PHONE');
+      if (input.firebaseUid) {
+        const [uidExists] = await conn.query<RowDataPacket[]>(
+          'SELECT id FROM users WHERE firebase_uid = ? LIMIT 1',
+          [input.firebaseUid]
+        );
+        if (uidExists.length) throw new AppError(409, 'This Firebase account is already registered.', 'FIREBASE_UID_CONFLICT');
+      }
+      const normalizedEmail = input.email?.trim()
+        ? input.email.trim().toLowerCase()
+        : `phone-${digits}@phone.gharbondhu.invalid`;
       const [exists] = await conn.query<RowDataPacket[]>('SELECT id FROM users WHERE email = ? LIMIT 1', [
-        input.email.trim().toLowerCase(),
+        normalizedEmail,
       ]);
-      if (exists.length) throw new Error('An account with this email already exists.');
-      const hash = await bcrypt.hash(input.password, BCRYPT_ROUNDS);
+      if (exists.length) throw new AppError(409, 'An account with this email already exists.', 'DUPLICATE_EMAIL');
+      const rawPassword = input.password || crypto.randomBytes(32).toString('hex');
+      const hash = await bcrypt.hash(rawPassword, BCRYPT_ROUNDS);
       const [res] = await conn.query<ResultSetHeader>(
-        "INSERT INTO users (full_name, email, phone, password_hash, role, is_active) VALUES (?, ?, ?, ?, 'customer', 1)",
-        [input.fullName, input.email.trim().toLowerCase(), input.phone, hash]
+        `INSERT INTO users
+         (full_name, email, firebase_uid, phone, phone_normalized, phone_verified, phone_verified_at, auth_provider, password_hash, role, is_active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'customer', 1)`,
+        [
+          input.fullName,
+          normalizedEmail,
+          input.firebaseUid || null,
+          input.phone,
+          digits,
+          input.phoneVerified ? 1 : 0,
+          input.phoneVerified ? new Date() : null,
+          input.authProvider || 'password',
+          hash,
+        ]
       );
       await conn.query(
         'INSERT INTO customer_profiles (user_id, city, state, is_nri_or_outstation) VALUES (?, ?, ?, ?)',
@@ -399,7 +599,7 @@ export class MySQLDataStore {
     fullName: string;
     email: string;
     phone: string;
-    password: string;
+    password?: string;
     primarySkill: string;
     businessName?: string;
     experienceYears: number;
@@ -414,18 +614,48 @@ export class MySQLDataStore {
     ifscCode?: string;
     upiId?: string;
     workingHours?: string;
+    firebaseUid?: string | null;
+    phoneVerified?: boolean;
+    authProvider?: AuthProviderType;
   }): Promise<SafeUser> {
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
+      const digits = normalizeIndianPhoneDigits(input.phone);
+      if (!digits) throw new AppError(400, 'Please enter a valid 10-digit mobile number.', 'INVALID_PHONE');
+      const [phoneExists] = await conn.query<RowDataPacket[]>(
+        "SELECT id FROM users WHERE COALESCE(phone_normalized, RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), 10)) = ? LIMIT 1",
+        [digits]
+      );
+      if (phoneExists.length) throw new AppError(409, 'An account with this mobile number already exists.', 'DUPLICATE_PHONE');
+      if (input.firebaseUid) {
+        const [uidExists] = await conn.query<RowDataPacket[]>(
+          'SELECT id FROM users WHERE firebase_uid = ? LIMIT 1',
+          [input.firebaseUid]
+        );
+        if (uidExists.length) throw new AppError(409, 'This Firebase account is already registered.', 'FIREBASE_UID_CONFLICT');
+      }
       const [exists] = await conn.query<RowDataPacket[]>('SELECT id FROM users WHERE email = ? LIMIT 1', [
         input.email.trim().toLowerCase(),
       ]);
-      if (exists.length) throw new Error('An account with this email already exists.');
-      const hash = await bcrypt.hash(input.password, BCRYPT_ROUNDS);
+      if (exists.length) throw new AppError(409, 'An account with this email already exists.', 'DUPLICATE_EMAIL');
+      const rawPassword = input.password || crypto.randomBytes(32).toString('hex');
+      const hash = await bcrypt.hash(rawPassword, BCRYPT_ROUNDS);
       const [res] = await conn.query<ResultSetHeader>(
-        "INSERT INTO users (full_name, email, phone, password_hash, role, is_active) VALUES (?, ?, ?, ?, 'partner', 1)",
-        [input.fullName, input.email.trim().toLowerCase(), input.phone, hash]
+        `INSERT INTO users
+         (full_name, email, firebase_uid, phone, phone_normalized, phone_verified, phone_verified_at, auth_provider, password_hash, role, is_active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'partner', 1)`,
+        [
+          input.fullName,
+          input.email.trim().toLowerCase(),
+          input.firebaseUid || null,
+          input.phone,
+          digits,
+          input.phoneVerified ? 1 : 0,
+          input.phoneVerified ? new Date() : null,
+          input.authProvider || 'password',
+          hash,
+        ]
       );
       await conn.query(
         `INSERT INTO partner_profiles
@@ -1066,7 +1296,7 @@ export class MySQLDataStore {
     );
     if (!rows.length) return [];
     const ids = rows.map((r) => Number(r.id));
-    const [histRows, revRows, assignRows, mediaRows, corrRows] = await Promise.all([
+    const [histRows, revRows, assignRows, mediaRows, corrRows, estRows, estItemRows, estHistRows, otpRows] = await Promise.all([
       this.pool.query<RowDataPacket[]>(
         `SELECT h.*, u.full_name AS changed_by_name, u.role AS changed_by_role
          FROM booking_status_history h INNER JOIN users u ON u.id = h.changed_by
@@ -1096,10 +1326,116 @@ export class MySQLDataStore {
          WHERE bc.booking_id IN (?) ORDER BY bc.created_at DESC`,
         [ids]
       ).then(([r]) => r),
+      this.pool.query<RowDataPacket[]>(
+        `SELECT be.*, su.full_name AS submitted_by_name, ru.full_name AS responded_by_name
+         FROM booking_estimates be
+         LEFT JOIN users su ON su.id = be.submitted_by
+         LEFT JOIN users ru ON ru.id = be.responded_by
+         WHERE be.booking_id IN (?) ORDER BY be.revision_number ASC`,
+        [ids]
+      ).then(([r]) => r),
+      this.pool.query<RowDataPacket[]>(
+        `SELECT bei.*, be.booking_id
+         FROM booking_estimate_items bei
+         INNER JOIN booking_estimates be ON be.id = bei.estimate_id
+         WHERE be.booking_id IN (?) ORDER BY bei.id ASC`,
+        [ids]
+      ).then(([r]) => r),
+      this.pool.query<RowDataPacket[]>(
+        `SELECT beh.*
+         FROM booking_estimate_history beh
+         WHERE beh.booking_id IN (?) ORDER BY beh.created_at DESC`,
+        [ids]
+      ).then(([r]) => r),
+      this.pool.query<RowDataPacket[]>(
+        `SELECT id, booking_id, delivery_channel, status, attempts_used, max_attempts, expires_at, locked_until, requested_at, verified_at
+         FROM booking_completion_otps
+         WHERE booking_id IN (?)
+         ORDER BY id DESC`,
+        [ids]
+      ).then(([r]) => r).catch(() => [] as RowDataPacket[]),
     ]);
     return rows.map((r) => {
       const id = Number(r.id);
       const rev = revRows.find((x) => Number(x.booking_id) === id);
+      const otpRow = otpRows.find((o) => Number(o.booking_id) === id);
+      const otpSummary: BookingCompletionOtpSummary | null = otpRow
+        ? {
+            status:
+              otpRow.status === 'active' && Date.now() >= new Date(otpRow.expires_at).getTime()
+                ? 'expired'
+                : (otpRow.status as CompletionOtpStatus),
+            deliveryChannel: 'in_app',
+            expiresAt: otpRow.expires_at ? new Date(otpRow.expires_at).toISOString() : null,
+            attemptsUsed: Number(otpRow.attempts_used || 0),
+            maxAttempts: Number(otpRow.max_attempts || OTP_CONFIG.maxAttempts),
+            requestedAt: otpRow.requested_at ? new Date(otpRow.requested_at).toISOString() : null,
+            verifiedAt: otpRow.verified_at ? new Date(otpRow.verified_at).toISOString() : null,
+            lockedUntil: otpRow.locked_until ? new Date(otpRow.locked_until).toISOString() : null,
+          }
+        : null;
+      const estimates: BookingEstimateRecord[] = estRows
+        .filter((e) => Number(e.booking_id) === id)
+        .map((e) => ({
+          id: Number(e.id),
+          bookingId: id,
+          revisionNumber: Number(e.revision_number),
+          submittedBy: Number(e.submitted_by),
+          submittedByName: e.submitted_by_name || undefined,
+          baseServiceAmount: Number(e.base_service_amount),
+          additionalLabourAmount: Number(e.additional_labour_amount),
+          additionalServiceAmount: Number(e.additional_service_amount),
+          partsAmount: Number(e.parts_amount),
+          materialsAmount: Number(e.materials_amount),
+          proposedTotal: Number(e.proposed_total),
+          status: e.status,
+          inspectionSummary: String(e.inspection_summary || ''),
+          providerNotes: String(e.provider_notes || ''),
+          originalScopeSafe:
+            e.original_scope_safe === null || e.original_scope_safe === undefined
+              ? null
+              : Boolean(Number(e.original_scope_safe)),
+          customerComment: String(e.customer_comment || ''),
+          respondedBy: e.responded_by ? Number(e.responded_by) : null,
+          respondedByName: e.responded_by_name || null,
+          respondedAt: e.responded_at ? new Date(e.responded_at).toISOString() : null,
+          createdAt: new Date(e.created_at).toISOString(),
+          updatedAt: new Date(e.updated_at).toISOString(),
+          items: estItemRows
+            .filter((it) => Number(it.estimate_id) === Number(e.id))
+            .map((it): BookingEstimateItem => ({
+              id: Number(it.id),
+              estimateId: Number(it.estimate_id),
+              chargeType: it.charge_type,
+              description: String(it.description),
+              quantity: Number(it.quantity),
+              unitPrice: Number(it.unit_price),
+              totalAmount: Number(it.total_amount),
+              reason: String(it.reason || ''),
+              isUnavailable: Boolean(Number(it.is_unavailable)),
+              isUnused: Boolean(Number(it.is_unused)),
+              createdAt: new Date(it.created_at).toISOString(),
+            })),
+        }));
+      const estimateHistory: BookingEstimateHistoryEntry[] = estHistRows
+        .filter((h) => Number(h.booking_id) === id)
+        .map((h) => ({
+          id: Number(h.id),
+          bookingId: id,
+          estimateId: h.estimate_id ? Number(h.estimate_id) : null,
+          actorId: Number(h.actor_id),
+          actorName: String(h.actor_name),
+          actorRole: String(h.actor_role),
+          action: String(h.action),
+          comment: String(h.comment || ''),
+          snapshot: h.snapshot_json
+            ? typeof h.snapshot_json === 'string'
+              ? JSON.parse(h.snapshot_json)
+              : h.snapshot_json
+            : null,
+          createdAt: new Date(h.created_at).toISOString(),
+        }));
+
       return {
         id,
         bookingCode: r.booking_code,
@@ -1123,12 +1459,28 @@ export class MySQLDataStore {
         preferredSlot: r.preferred_slot,
         status: r.status as BookingStatus,
         quotedAmount: Number(r.quoted_amount),
+        baseAmount: r.base_amount !== null && r.base_amount !== undefined ? Number(r.base_amount) : Number(r.quoted_amount),
+        approvedAdditionalAmount: Number(r.approved_additional_amount || 0),
         pricingType: (r.pricing_type || r.service_pricing_type || 'fixed') as PricingType,
         needsLocationReview: Boolean(r.needs_location_review),
         customerNotes: r.customer_notes || '',
+        problemDescription: r.problem_description || '',
+        partsExpectation: (r.parts_expectation || 'unsure') as PartsExpectation,
+        knownPartName: r.known_part_name || null,
+        requirementPhotoUrl: r.requirement_photo_url || null,
+        providerPrepStatus: (r.provider_prep_status || 'inspection_required') as ProviderPrepStatus,
+        providerPrepNotes: r.provider_prep_notes || '',
+        providerPrepUpdatedAt: r.provider_prep_updated_at ? new Date(r.provider_prep_updated_at).toISOString() : null,
+        activeEstimateStatus: r.active_estimate_status || 'none',
+        originalScopeSafe:
+          r.original_scope_safe === null || r.original_scope_safe === undefined
+            ? null
+            : Boolean(Number(r.original_scope_safe)),
+        unresolvedReason: r.unresolved_reason || null,
         completionNotes: r.completion_notes || '',
         beforePhotoUrl: r.before_photo_url || null,
         afterPhotoUrl: r.after_photo_url || null,
+        completionOtp: otpSummary,
         createdAt: new Date(r.created_at).toISOString(),
         updatedAt: new Date(r.updated_at).toISOString(),
         history: histRows
@@ -1181,6 +1533,8 @@ export class MySQLDataStore {
             reason: String(c.reason || ''),
             createdAt: new Date(c.created_at).toISOString(),
           })),
+        estimates,
+        estimateHistory,
         review: rev
           ? {
               rating: Number(rev.rating),
@@ -1202,6 +1556,10 @@ export class MySQLDataStore {
       preferredSlot: string;
       customerNotes: string;
       preferredProviderId?: number | null;
+      problemDescription?: string;
+      partsExpectation?: PartsExpectation;
+      knownPartName?: string | null;
+      requirementPhotoUrl?: string | null;
     }
   ): Promise<BookingRecord> {
     const conn = await this.pool.getConnection();
@@ -1246,18 +1604,39 @@ export class MySQLDataStore {
       if (input.preferredProviderId) {
         const [provRows] = await conn.query<RowDataPacket[]>(
           `SELECT u.full_name, pp.city_id FROM users u INNER JOIN partner_profiles pp ON pp.user_id = u.id
-           WHERE u.id = ? AND u.role = 'partner' AND pp.approval_status = 'approved' LIMIT 1`,
+           WHERE u.id = ? AND u.role = 'partner' AND pp.approval_status = 'approved' LIMIT 1 FOR UPDATE`,
           [input.preferredProviderId]
         );
         if (!provRows.length) throw new Error('Preferred provider is unavailable.');
         if (prop.city_id && provRows[0].city_id && Number(provRows[0].city_id) !== Number(prop.city_id)) {
           throw new Error('Selected provider does not operate in the property city.');
         }
+        const [conflictRows] = await conn.query<RowDataPacket[]>(
+          `SELECT id FROM bookings
+           WHERE assigned_partner_id = ? AND preferred_date = ? AND preferred_slot = ?
+             AND status NOT IN ('Cancelled', 'Rejected', 'Completed')
+           LIMIT 1 FOR UPDATE`,
+          [input.preferredProviderId, input.preferredDate, input.preferredSlot]
+        );
+        if (conflictRows.length) {
+          throw new AppError(
+            409,
+            `Selected time slot (${input.preferredSlot}) on ${input.preferredDate} is already booked for this provider.`,
+            'SLOT_CONFLICT'
+          );
+        }
         preferredProviderNote = ` (Preferred: ${provRows[0].full_name})`;
       }
+      const partsExpectation: PartsExpectation = input.partsExpectation || 'unsure';
+      const initialPrep: ProviderPrepStatus =
+        partsExpectation === 'no'
+          ? 'no_parts_expected'
+          : partsExpectation === 'yes'
+            ? 'parts_may_be_required'
+            : 'inspection_required';
       const [res] = await conn.query<ResultSetHeader>(
-        `INSERT INTO bookings (booking_code, customer_id, property_id, city_id, service_area_id, service_id, preferred_date, preferred_slot, status, quoted_amount, pricing_type, customer_notes, needs_location_review)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?)`,
+        `INSERT INTO bookings (booking_code, customer_id, property_id, city_id, service_area_id, service_id, preferred_date, preferred_slot, status, quoted_amount, base_amount, approved_additional_amount, pricing_type, customer_notes, problem_description, parts_expectation, known_part_name, requirement_photo_url, provider_prep_status, active_estimate_status, needs_location_review)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'none', ?)`,
         [
           code,
           customer.id,
@@ -1268,8 +1647,14 @@ export class MySQLDataStore {
           input.preferredDate,
           input.preferredSlot,
           amount,
+          amount,
           pricingType,
           `${input.customerNotes}${preferredProviderNote}`.trim(),
+          String(input.problemDescription || '').trim() || null,
+          partsExpectation,
+          input.knownPartName ? String(input.knownPartName).trim().slice(0, 200) : null,
+          input.requirementPhotoUrl ? String(input.requirementPhotoUrl).trim().slice(0, 500) : null,
+          initialPrep,
           prop.city_id ? 0 : 1,
         ]
       );
@@ -1394,6 +1779,16 @@ export class MySQLDataStore {
         ) {
           throw new Error('Forbidden: Unauthorized partner booking status update.');
         }
+        const allowedNextByPrev: Partial<Record<BookingStatus, BookingStatus>> = {
+          'Partner Assigned': 'Accepted',
+          Accepted: 'In Progress',
+          'In Progress': 'Completed',
+        };
+        if (allowedNextByPrev[prevStatus] !== nextStatus) {
+          throw new Error(
+            `Cannot transition booking from "${prevStatus}" to "${nextStatus}". Required provider flow: Partner Assigned → Accepted → In Progress → Completed.`
+          );
+        }
       } else if (actor.role === 'city_admin') {
         const assignedCityId = actor.cityAdminProfile?.cityId ?? -1;
         if (b.city_id === null || b.city_id === undefined || Number(b.city_id) !== assignedCityId) {
@@ -1407,6 +1802,24 @@ export class MySQLDataStore {
       const afterUrl = extra?.afterPhotoUrl?.trim() || (b.after_photo_url ? String(b.after_photo_url) : null);
 
       if (nextStatus === 'Completed') {
+        if (
+          b.active_estimate_status === 'pending_approval' ||
+          b.active_estimate_status === 'clarification_requested'
+        ) {
+          throw new Error(
+            'Cannot complete this job while an additional-work estimate is awaiting customer approval or clarification.'
+          );
+        }
+        if (
+          b.active_estimate_status === 'rejected' &&
+          b.original_scope_safe !== null &&
+          b.original_scope_safe !== undefined &&
+          !Boolean(Number(b.original_scope_safe))
+        ) {
+          throw new Error(
+            'Customer declined the required additional repair and this job was marked unsafe to complete under the original scope. Use the unresolved/cancellation flow instead.'
+          );
+        }
         if (!beforeUrl || !afterUrl) {
           throw new Error('Both Before and After photos are required before completing a job.');
         }
@@ -1505,16 +1918,45 @@ export class MySQLDataStore {
             createdAt: new Date(r.created_at).toISOString(),
           }));
 
+          const [approvedEstRows] = await conn.query<RowDataPacket[]>(
+            `SELECT * FROM booking_estimates
+             WHERE booking_id = ? AND status = 'approved'
+             ORDER BY revision_number DESC LIMIT 1`,
+            [bookingId]
+          );
+          const approvedEst = approvedEstRows.length
+            ? {
+                status: 'approved' as const,
+                additionalLabourAmount: Number(approvedEstRows[0].additional_labour_amount),
+                additionalServiceAmount: Number(approvedEstRows[0].additional_service_amount),
+                partsAmount: Number(approvedEstRows[0].parts_amount),
+                materialsAmount: Number(approvedEstRows[0].materials_amount),
+                proposedTotal: Number(approvedEstRows[0].proposed_total),
+                baseServiceAmount: Number(approvedEstRows[0].base_service_amount),
+              }
+            : null;
+
           const bookingCityId = b.city_id ? Number(b.city_id) : null;
           const resolved = resolveCommissionRule(rules, {
             providerId: Number(b.assigned_partner_id),
             cityId: bookingCityId,
             category: b.service_category || null,
           });
-          const gross = roundCurrency(Number(b.quoted_amount));
-          const platformPercent = roundCurrency(resolved.platformPercent);
-          const platformCommission = roundCurrency((gross * platformPercent) / 100);
-          const providerEarning = roundCurrency(gross - platformCommission);
+          const baseServiceAmount = approvedEst
+            ? approvedEst.baseServiceAmount
+            : roundCurrency(Number(b.base_amount ?? b.quoted_amount));
+          const commissionCalc = calculateFlexibleCommission({
+            baseServiceAmount,
+            approvedEstimate: approvedEst,
+            platformPercent: resolved.platformPercent,
+            providerPercent: resolved.providerPercent,
+          });
+          const gross = approvedEst
+            ? roundCurrency(approvedEst.proposedTotal)
+            : roundCurrency(Number(b.quoted_amount));
+          const platformPercent = commissionCalc.platformPercent;
+          const platformCommission = commissionCalc.platformCommission;
+          const providerEarning = commissionCalc.providerTotalEarning;
 
           const [paidInvRows] = await conn.query<RowDataPacket[]>(
             `SELECT p.method, p.verified_at
@@ -1545,17 +1987,20 @@ export class MySQLDataStore {
 
           const [earnRes] = await conn.query<ResultSetHeader>(
             `INSERT INTO provider_earnings
-             (booking_id, provider_id, city_id, gross_amount, platform_percent, platform_commission, provider_earning, commission_rule_desc, customer_payment_mode, platform_fee_status, platform_fee_settled_at, payment_status, commission_status, payout_id, settled_amount)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Accrued', NULL, ?)`,
+             (booking_id, provider_id, city_id, gross_amount, commissionable_amount, pass_through_parts_amount, platform_percent, platform_commission, provider_earning, commission_rule_desc, commission_breakdown_json, customer_payment_mode, platform_fee_status, platform_fee_settled_at, payment_status, commission_status, payout_id, settled_amount)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Accrued', NULL, ?)`,
             [
               bookingId,
               Number(b.assigned_partner_id),
               bookingCityId,
               gross,
+              commissionCalc.commissionableAmount,
+              commissionCalc.passThroughPartsAmount,
               platformPercent,
               platformCommission,
               providerEarning,
               (resolved.description || 'Default 80/20 Marketplace Split').slice(0, 180),
+              JSON.stringify(commissionCalc),
               customerPaymentMode,
               platformFeeStatus,
               platformFeeSettledAt,
@@ -1597,6 +2042,564 @@ export class MySQLDataStore {
     } finally {
       conn.release();
     }
+  }
+
+  private async validateCompletionPreconditionsTx(
+    conn: PoolConnection,
+    actor: SafeUser,
+    b: RowDataPacket,
+    beforeUrl: string | null,
+    afterUrl: string | null
+  ) {
+    const bookingId = Number(b.id);
+    if (!b.assigned_partner_id) {
+      throw new AppError(409, 'Booking must have an assigned provider before completion.', 'PROVIDER_NOT_ASSIGNED');
+    }
+    if (String(b.status) === 'Completed') {
+      throw new AppError(
+        409,
+        'Completed bookings are locked. Only Super Admin may perform an exceptional audited correction.',
+        'BOOKING_ALREADY_COMPLETED'
+      );
+    }
+    if (
+      b.active_estimate_status === 'pending_approval' ||
+      b.active_estimate_status === 'clarification_requested'
+    ) {
+      throw new AppError(
+        409,
+        'Cannot complete this job while an additional-work estimate is awaiting customer approval or clarification.',
+        'ESTIMATE_PENDING'
+      );
+    }
+    if (
+      b.active_estimate_status === 'rejected' &&
+      b.original_scope_safe !== null &&
+      b.original_scope_safe !== undefined &&
+      !Boolean(Number(b.original_scope_safe))
+    ) {
+      throw new AppError(
+        409,
+        'Customer declined the required additional repair and this job was marked unsafe to complete under the original scope. Use the unresolved/cancellation flow instead.',
+        'ESTIMATE_UNSAFE'
+      );
+    }
+    if (!beforeUrl || !afterUrl) {
+      throw new AppError(400, 'Both Before and After photos are required before completing a job.', 'PHOTOS_REQUIRED');
+    }
+    const [reused] = await conn.query<RowDataPacket[]>(
+      `SELECT id FROM bookings WHERE id <> ? AND (before_photo_url IN (?, ?) OR after_photo_url IN (?, ?))
+       UNION
+       SELECT booking_id AS id FROM booking_media WHERE booking_id <> ? AND photo_url IN (?, ?)
+       LIMIT 1`,
+      [bookingId, beforeUrl, afterUrl, beforeUrl, afterUrl, bookingId, beforeUrl, afterUrl]
+    );
+    if (reused.length > 0) {
+      throw new AppError(
+        400,
+        'Before/After photos from another booking cannot be reused. Please upload fresh photos for this job.',
+        'PHOTO_REUSED'
+      );
+    }
+    const ownerAllowId = actor.role === 'customer' ? Number(b.assigned_partner_id || 0) : actor.id;
+    for (const photoUrl of [beforeUrl, afterUrl]) {
+      if (photoUrl.startsWith('/api/uploads/')) {
+        const [ufRows] = await conn.query<RowDataPacket[]>(
+          'SELECT uploaded_by FROM uploaded_files WHERE upload_url = ? LIMIT 1',
+          [photoUrl]
+        );
+        if (ufRows.length > 0 && Number(ufRows[0].uploaded_by) !== ownerAllowId && actor.role !== 'admin') {
+          throw new AppError(403, 'Forbidden: You can only attach job photos uploaded by your own account.', 'FORBIDDEN_UPLOAD');
+        }
+      }
+    }
+  }
+
+  async requestBookingCompletionOtp(
+    actor: SafeUser,
+    bookingId: number,
+    opts?: {
+      beforePhotoUrl?: string | null;
+      afterPhotoUrl?: string | null;
+      completionNotes?: string;
+      ipAddress?: string | null;
+    }
+  ): Promise<{ booking: BookingRecord; otpSummary: BookingCompletionOtpSummary }> {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<RowDataPacket[]>(
+        `SELECT b.*, s.category AS service_category
+         FROM bookings b
+         INNER JOIN services s ON s.id = b.service_id
+         WHERE b.id = ? LIMIT 1 FOR UPDATE`,
+        [bookingId]
+      );
+      if (!rows.length) throw new AppError(404, 'Booking not found.', 'BOOKING_NOT_FOUND');
+      const b = rows[0];
+      if (actor.role !== 'partner' || Number(b.assigned_partner_id) !== actor.id) {
+        throw new AppError(403, 'Forbidden: Only the assigned service provider can request completion OTP.', 'FORBIDDEN');
+      }
+      if (actor.partnerProfile?.approvalStatus !== 'approved') {
+        throw new AppError(403, 'Provider account must be approved first.', 'PARTNER_NOT_APPROVED');
+      }
+      if (String(b.status) !== 'In Progress') {
+        throw new AppError(
+          409,
+          `Completion OTP can only be requested while the job is In Progress (current status: ${b.status}).`,
+          'INVALID_BOOKING_STATUS'
+        );
+      }
+
+      const beforeUrl = opts?.beforePhotoUrl?.trim() || (b.before_photo_url ? String(b.before_photo_url) : null);
+      const afterUrl = opts?.afterPhotoUrl?.trim() || (b.after_photo_url ? String(b.after_photo_url) : null);
+      await this.validateCompletionPreconditionsTx(conn, actor, b, beforeUrl, afterUrl);
+
+      const [otpRows] = await conn.query<RowDataPacket[]>(
+        'SELECT * FROM booking_completion_otps WHERE booking_id = ? ORDER BY id DESC LIMIT 1 FOR UPDATE',
+        [bookingId]
+      );
+      const latest = otpRows[0];
+      if (latest?.status === 'locked' && latest.locked_until && new Date(latest.locked_until).getTime() > Date.now()) {
+        await conn.query(
+          `INSERT INTO booking_completion_otp_audit
+           (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+           VALUES (?, ?, ?, ?, 'blocked', 'OTP generation blocked while lockout period is active.', ?)`,
+          [bookingId, Number(latest.id), actor.id, actor.role, opts?.ipAddress || null]
+        );
+        await conn.commit();
+        throw new AppError(
+          429,
+          `Too many failed OTP attempts. Wait until ${new Date(latest.locked_until).toLocaleTimeString('en-IN')} before requesting a new code.`,
+          'OTP_LOCKED'
+        );
+      }
+
+      await conn.query(
+        `UPDATE bookings
+         SET completion_notes = COALESCE(?, completion_notes),
+             before_photo_url = COALESCE(?, before_photo_url),
+             after_photo_url = COALESCE(?, after_photo_url)
+         WHERE id = ?`,
+        [opts?.completionNotes ?? null, beforeUrl, afterUrl, bookingId]
+      );
+      if (opts?.beforePhotoUrl?.trim()) {
+        await conn.query(
+          `INSERT INTO booking_media (booking_id, media_type, photo_url, uploaded_by, notes)
+           SELECT ?, 'before', ?, ?, 'Before work photo' FROM DUAL
+           WHERE NOT EXISTS (SELECT 1 FROM booking_media WHERE booking_id = ? AND media_type = 'before' AND photo_url = ?)`,
+          [bookingId, opts.beforePhotoUrl.trim(), actor.id, bookingId, opts.beforePhotoUrl.trim()]
+        );
+      }
+      if (opts?.afterPhotoUrl?.trim()) {
+        await conn.query(
+          `INSERT INTO booking_media (booking_id, media_type, photo_url, uploaded_by, notes)
+           SELECT ?, 'after', ?, ?, 'After work photo' FROM DUAL
+           WHERE NOT EXISTS (SELECT 1 FROM booking_media WHERE booking_id = ? AND media_type = 'after' AND photo_url = ?)`,
+          [bookingId, opts.afterPhotoUrl.trim(), actor.id, bookingId, opts.afterPhotoUrl.trim()]
+        );
+      }
+
+      const regenerated = Boolean(latest);
+      if (latest && latest.status === 'active') {
+        await conn.query(
+          `UPDATE booking_completion_otps
+           SET status = 'invalidated', customer_otp_encrypted = NULL, invalidated_at = NOW()
+           WHERE id = ?`,
+          [Number(latest.id)]
+        );
+        await conn.query(
+          `INSERT INTO booking_completion_otp_audit
+           (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+           VALUES (?, ?, ?, ?, 'invalidated', 'Superseded by new completion OTP request.', ?)`,
+          [bookingId, Number(latest.id), actor.id, actor.role, opts?.ipAddress || null]
+        );
+      }
+
+      const rawOtp = generateCompletionOtp();
+      const otpHash = hashCompletionOtp(bookingId, rawOtp);
+      const encryptedOtp = encryptCustomerOtp(bookingId, rawOtp);
+      const expiresAt = new Date(Date.now() + OTP_CONFIG.ttlMinutes * 60_000);
+      const [otpInsert] = await conn.query<ResultSetHeader>(
+        `INSERT INTO booking_completion_otps
+         (booking_id, otp_hash, customer_otp_encrypted, delivery_channel, status, attempts_used, max_attempts, expires_at, requested_by)
+         VALUES (?, ?, ?, 'in_app', 'active', 0, ?, ?, ?)`,
+        [bookingId, otpHash, encryptedOtp, OTP_CONFIG.maxAttempts, expiresAt, actor.id]
+      );
+
+      await conn.query(
+        `INSERT INTO booking_completion_otp_audit
+         (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          bookingId,
+          otpInsert.insertId,
+          actor.id,
+          actor.role,
+          regenerated ? 'regenerated' : 'generated',
+          `6-digit in-app completion OTP generated (valid for ${OTP_CONFIG.ttlMinutes} minutes).`,
+          opts?.ipAddress || null,
+        ]
+      );
+
+      await conn.query(
+        'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
+        [
+          Number(b.customer_id),
+          b.city_id ?? null,
+          `Completion Verification for ${b.booking_code}`,
+          `${actor.fullName} uploaded Before & After photos. Inspect the work and view your 6-digit completion OTP in your Bookings tab.`,
+        ]
+      );
+
+      await conn.commit();
+      const updated = (await this.listBookings({ bookingId }))[0]!;
+      return { booking: updated, otpSummary: updated.completionOtp! };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async getCustomerCompletionOtp(
+    actor: SafeUser,
+    bookingId: number,
+    opts?: { ipAddress?: string | null }
+  ): Promise<CustomerCompletionOtpPayload> {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [bRows] = await conn.query<RowDataPacket[]>(
+        'SELECT id, booking_code, customer_id FROM bookings WHERE id = ? LIMIT 1',
+        [bookingId]
+      );
+      if (!bRows.length) throw new AppError(404, 'Booking not found.', 'BOOKING_NOT_FOUND');
+      const b = bRows[0];
+      if (actor.role !== 'customer' || Number(b.customer_id) !== actor.id) {
+        throw new AppError(403, 'Forbidden: Only the booking customer can view this completion OTP.', 'FORBIDDEN');
+      }
+
+      const [otpRows] = await conn.query<RowDataPacket[]>(
+        'SELECT * FROM booking_completion_otps WHERE booking_id = ? ORDER BY id DESC LIMIT 1 FOR UPDATE',
+        [bookingId]
+      );
+      const latest = otpRows[0];
+      if (!latest) {
+        await conn.commit();
+        return {
+          bookingId,
+          bookingCode: String(b.booking_code),
+          status: 'none',
+          deliveryChannel: 'in_app',
+          otpCode: null,
+          expiresAt: null,
+          attemptsUsed: 0,
+          maxAttempts: OTP_CONFIG.maxAttempts,
+          verifiedAt: null,
+          lockedUntil: null,
+          note: 'Completion verification has not been requested by the provider yet.',
+        };
+      }
+
+      let status = String(latest.status) as CompletionOtpStatus;
+      if (status === 'active' && new Date(latest.expires_at).getTime() <= Date.now()) {
+        status = 'expired';
+        await conn.query(
+          "UPDATE booking_completion_otps SET status = 'expired', customer_otp_encrypted = NULL WHERE id = ?",
+          [Number(latest.id)]
+        );
+        await conn.query(
+          `INSERT INTO booking_completion_otp_audit
+           (booking_id, otp_id, actor_id, actor_role, event_type, reason)
+           VALUES (?, ?, NULL, 'system', 'expired', 'Completion OTP expired after configured window.')`,
+          [bookingId, Number(latest.id)]
+        );
+      }
+
+      const otpCode =
+        status === 'active'
+          ? decryptCustomerOtp(bookingId, latest.customer_otp_encrypted ? String(latest.customer_otp_encrypted) : null)
+          : null;
+
+      if (otpCode) {
+        await conn.query(
+          `INSERT INTO booking_completion_otp_audit
+           (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+           VALUES (?, ?, ?, ?, 'viewed_by_customer', 'Customer viewed active in-app completion OTP.', ?)`,
+          [bookingId, Number(latest.id), actor.id, actor.role, opts?.ipAddress || null]
+        );
+      }
+      await conn.commit();
+
+      return {
+        bookingId,
+        bookingCode: String(b.booking_code),
+        status,
+        deliveryChannel: 'in_app',
+        otpCode,
+        expiresAt: latest.expires_at ? new Date(latest.expires_at).toISOString() : null,
+        attemptsUsed: Number(latest.attempts_used || 0),
+        maxAttempts: Number(latest.max_attempts || OTP_CONFIG.maxAttempts),
+        verifiedAt: latest.verified_at ? new Date(latest.verified_at).toISOString() : null,
+        lockedUntil: latest.locked_until ? new Date(latest.locked_until).toISOString() : null,
+        note:
+          status === 'active'
+            ? 'In-app authenticated verification (SMS delivery is not configured on this server). Share this 6-digit code with your provider or confirm completion only after inspecting work.'
+            : status === 'verified'
+              ? 'Completion OTP verified and invalidated.'
+              : status === 'locked'
+                ? 'OTP locked temporarily due to incorrect verification attempts.'
+                : 'This OTP is no longer active. Ask your provider to request a fresh verification code.',
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async verifyAndCompleteBookingWithOtp(
+    actor: SafeUser,
+    bookingId: number,
+    otpCode: string,
+    opts?: {
+      completionNotes?: string;
+      beforePhotoUrl?: string | null;
+      afterPhotoUrl?: string | null;
+      ipAddress?: string | null;
+    }
+  ): Promise<{ booking: BookingRecord; otpSummary: BookingCompletionOtpSummary }> {
+    const conn = await this.pool.getConnection();
+    let shouldRollbackOnCatch = true;
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<RowDataPacket[]>(
+        `SELECT b.*, s.category AS service_category
+         FROM bookings b
+         INNER JOIN services s ON s.id = b.service_id
+         WHERE b.id = ? LIMIT 1 FOR UPDATE`,
+        [bookingId]
+      );
+      if (!rows.length) throw new AppError(404, 'Booking not found.', 'BOOKING_NOT_FOUND');
+      const b = rows[0];
+
+      const isAssignedPartner = actor.role === 'partner' && Number(b.assigned_partner_id) === actor.id;
+      const isOwningCustomer = actor.role === 'customer' && Number(b.customer_id) === actor.id;
+      if (!isAssignedPartner && !isOwningCustomer) {
+        throw new AppError(403, 'Forbidden: You are not authorized to complete this booking.', 'FORBIDDEN');
+      }
+      if (isAssignedPartner && actor.partnerProfile?.approvalStatus !== 'approved') {
+        throw new AppError(403, 'Provider account must be approved first.', 'PARTNER_NOT_APPROVED');
+      }
+      if (String(b.status) === 'Completed') {
+        throw new AppError(409, 'Booking is already completed.', 'BOOKING_ALREADY_COMPLETED');
+      }
+      if (String(b.status) !== 'In Progress') {
+        throw new AppError(
+          409,
+          `Booking must be In Progress before OTP completion (current status: ${b.status}).`,
+          'INVALID_BOOKING_STATUS'
+        );
+      }
+      const [existingEarningCheck] = await conn.query<RowDataPacket[]>(
+        'SELECT id FROM provider_earnings WHERE booking_id = ? LIMIT 1 FOR UPDATE',
+        [bookingId]
+      );
+      if (existingEarningCheck.length > 0) {
+        throw new AppError(409, 'Financial ledger entry already exists for this booking.', 'DUPLICATE_EARNING_BLOCKED');
+      }
+
+      const beforeUrl = opts?.beforePhotoUrl?.trim() || (b.before_photo_url ? String(b.before_photo_url) : null);
+      const afterUrl = opts?.afterPhotoUrl?.trim() || (b.after_photo_url ? String(b.after_photo_url) : null);
+      await this.validateCompletionPreconditionsTx(conn, actor, b, beforeUrl, afterUrl);
+
+      const [otpRows] = await conn.query<RowDataPacket[]>(
+        'SELECT * FROM booking_completion_otps WHERE booking_id = ? ORDER BY id DESC LIMIT 1 FOR UPDATE',
+        [bookingId]
+      );
+      const latest = otpRows[0];
+      if (!latest) {
+        await conn.query(
+          `INSERT INTO booking_completion_otp_audit
+           (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+           VALUES (?, NULL, ?, ?, 'blocked', 'Attempted OTP verification without an active completion OTP request.', ?)`,
+          [bookingId, actor.id, actor.role, opts?.ipAddress || null]
+        );
+        await conn.commit();
+        shouldRollbackOnCatch = false;
+        throw new AppError(400, 'Provider must request a completion verification OTP before completing this job.', 'OTP_NOT_REQUESTED');
+      }
+
+      if (latest.status === 'verified' || latest.status === 'invalidated') {
+        await conn.query(
+          `INSERT INTO booking_completion_otp_audit
+           (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+           VALUES (?, ?, ?, ?, 'blocked', ?, ?)`,
+          [bookingId, Number(latest.id), actor.id, actor.role, `Rejected attempt against already ${latest.status} OTP.`, opts?.ipAddress || null]
+        );
+        await conn.commit();
+        shouldRollbackOnCatch = false;
+        throw new AppError(409, 'This completion OTP has already been used or invalidated. Request a new code.', 'OTP_ALREADY_USED');
+      }
+
+      if (latest.status === 'locked' && latest.locked_until && new Date(latest.locked_until).getTime() > Date.now()) {
+        await conn.query(
+          `INSERT INTO booking_completion_otp_audit
+           (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+           VALUES (?, ?, ?, ?, 'blocked', 'Rejected verification while OTP is locked.', ?)`,
+          [bookingId, Number(latest.id), actor.id, actor.role, opts?.ipAddress || null]
+        );
+        await conn.commit();
+        shouldRollbackOnCatch = false;
+        throw new AppError(429, 'Too many incorrect OTP attempts. Verification is temporarily locked.', 'OTP_LOCKED');
+      }
+
+      if (latest.status === 'expired' || Date.now() >= new Date(latest.expires_at).getTime()) {
+        await conn.query(
+          "UPDATE booking_completion_otps SET status = 'expired', customer_otp_encrypted = NULL WHERE id = ?",
+          [Number(latest.id)]
+        );
+        await conn.query(
+          `INSERT INTO booking_completion_otp_audit
+           (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+           VALUES (?, ?, ?, ?, 'expired', 'OTP verification rejected because the code expired.', ?)`,
+          [bookingId, Number(latest.id), actor.id, actor.role, opts?.ipAddress || null]
+        );
+        await conn.commit();
+        shouldRollbackOnCatch = false;
+        throw new AppError(410, 'Completion OTP has expired. Ask the provider to request a new code.', 'OTP_EXPIRED');
+      }
+
+      const matched = verifyCompletionOtpHash(bookingId, otpCode, String(latest.otp_hash));
+      if (!matched) {
+        const nextAttempts = Number(latest.attempts_used || 0) + 1;
+        const maxAttempts = Number(latest.max_attempts || OTP_CONFIG.maxAttempts);
+        if (nextAttempts >= maxAttempts) {
+          const lockedUntil = new Date(Date.now() + OTP_CONFIG.lockMinutes * 60_000);
+          await conn.query(
+            "UPDATE booking_completion_otps SET attempts_used = ?, status = 'locked', locked_until = ?, customer_otp_encrypted = NULL WHERE id = ?",
+            [nextAttempts, lockedUntil, Number(latest.id)]
+          );
+          await conn.query(
+            `INSERT INTO booking_completion_otp_audit
+             (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+             VALUES (?, ?, ?, ?, 'locked', ?, ?)`,
+            [bookingId, Number(latest.id), actor.id, actor.role, `Maximum ${maxAttempts} incorrect OTP attempts reached.`, opts?.ipAddress || null]
+          );
+          await conn.commit();
+          shouldRollbackOnCatch = false;
+          throw new AppError(
+            429,
+            `Maximum incorrect OTP attempts (${maxAttempts}) exceeded. Locked for ${OTP_CONFIG.lockMinutes} minutes.`,
+            'OTP_LOCKED'
+          );
+        }
+        await conn.query('UPDATE booking_completion_otps SET attempts_used = ? WHERE id = ?', [
+          nextAttempts,
+          Number(latest.id),
+        ]);
+        const remaining = maxAttempts - nextAttempts;
+        await conn.query(
+          `INSERT INTO booking_completion_otp_audit
+           (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+           VALUES (?, ?, ?, ?, 'verify_failed', ?, ?)`,
+          [
+            bookingId,
+            Number(latest.id),
+            actor.id,
+            actor.role,
+            `Incorrect OTP entered (${remaining} attempt${remaining === 1 ? '' : 's'} remaining).`,
+            opts?.ipAddress || null,
+          ]
+        );
+        await conn.commit();
+        shouldRollbackOnCatch = false;
+        throw new AppError(
+          400,
+          `Incorrect completion OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`,
+          'OTP_INVALID'
+        );
+      }
+
+      // Mark OTP verified & scrub encrypted display value immediately
+      await conn.query(
+        `UPDATE booking_completion_otps
+         SET status = 'verified', verified_at = NOW(), verified_by = ?, customer_otp_encrypted = NULL
+         WHERE id = ?`,
+        [actor.id, Number(latest.id)]
+      );
+      await conn.query(
+        `INSERT INTO booking_completion_otp_audit
+         (booking_id, otp_id, actor_id, actor_role, event_type, reason, ip_address)
+         VALUES (?, ?, ?, ?, 'verify_success', ?, ?)`,
+        [bookingId, Number(latest.id), actor.id, actor.role, `Completion OTP verified by ${actor.role}.`, opts?.ipAddress || null]
+      );
+
+      // Finalize booking as Completed inside the exact same transaction & release lock
+      await conn.commit();
+      shouldRollbackOnCatch = false;
+    } catch (err) {
+      if (shouldRollbackOnCatch) {
+        await conn.rollback();
+      }
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    const note =
+      actor.role === 'customer'
+        ? 'Job completed with customer-confirmed in-app OTP verification'
+        : 'Job completed with verified customer completion OTP';
+    const partnerActor =
+      actor.role === 'customer'
+        ? (await this.listBookings({ bookingId }))[0]?.assignedPartnerId
+          ? (await this.getUserById((await this.listBookings({ bookingId }))[0]!.assignedPartnerId!)) || actor
+          : actor
+        : actor;
+    const completed = await this.updateBookingStatus(partnerActor, bookingId, 'Completed', note, {
+      completionNotes: opts?.completionNotes,
+      beforePhotoUrl: opts?.beforePhotoUrl,
+      afterPhotoUrl: opts?.afterPhotoUrl,
+    });
+    return { booking: completed, otpSummary: completed.completionOtp! };
+  }
+
+  async getCompletionOtpAuditTrail(actor: SafeUser, bookingId: number): Promise<CompletionOtpAuditEntry[]> {
+    const [bRows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT id, customer_id, assigned_partner_id, city_id FROM bookings WHERE id = ? LIMIT 1',
+      [bookingId]
+    );
+    if (!bRows.length) throw new AppError(404, 'Booking not found.', 'BOOKING_NOT_FOUND');
+    const b = bRows[0];
+    const allowed =
+      actor.role === 'admin' ||
+      (actor.role === 'city_admin' && b.city_id && Number(b.city_id) === actor.cityAdminProfile?.cityId) ||
+      (actor.role === 'partner' && Number(b.assigned_partner_id) === actor.id) ||
+      (actor.role === 'customer' && Number(b.customer_id) === actor.id);
+    if (!allowed) {
+      throw new AppError(403, 'Forbidden: You do not have access to this completion audit trail.', 'FORBIDDEN');
+    }
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT id, booking_id, otp_id, actor_id, actor_role, event_type, reason, created_at
+       FROM booking_completion_otp_audit
+       WHERE booking_id = ?
+       ORDER BY created_at DESC, id DESC`,
+      [bookingId]
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      bookingId: Number(r.booking_id),
+      otpId: r.otp_id ? Number(r.otp_id) : null,
+      actorId: r.actor_id ? Number(r.actor_id) : null,
+      actorRole: String(r.actor_role),
+      eventType: r.event_type,
+      reason: String(r.reason || ''),
+      createdAt: new Date(r.created_at).toISOString(),
+    }));
   }
 
   async rejectPartnerJob(partner: SafeUser, bookingId: number, reason: string): Promise<BookingRecord> {
@@ -2043,14 +3046,27 @@ export class MySQLDataStore {
   }
 
   async submitPayment(customer: SafeUser, invoiceId: number, method: PaymentMethod, utrOrReference: string, notes: string): Promise<InvoiceRecord> {
-    const [invs] = await this.pool.query<RowDataPacket[]>('SELECT * FROM invoices WHERE id = ? AND customer_id = ? LIMIT 1', [invoiceId, customer.id]);
-    if (!invs.length) throw new Error('Invoice not found.');
-    if (invs[0].status === 'Paid') throw new Error('Invoice is already paid.');
-    await this.pool.query(
-      "INSERT INTO payments (invoice_id, customer_id, amount, method, utr_or_reference, verification_status, notes) VALUES (?, ?, ?, ?, ?, 'Pending Verification', ?)",
-      [invoiceId, customer.id, invs[0].total_amount, method, utrOrReference, notes]
-    );
-    await this.pool.query("UPDATE invoices SET status = 'Verification Pending' WHERE id = ?", [invoiceId]);
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [invs] = await conn.query<RowDataPacket[]>(
+        'SELECT * FROM invoices WHERE id = ? AND customer_id = ? LIMIT 1 FOR UPDATE',
+        [invoiceId, customer.id]
+      );
+      if (!invs.length) throw new Error('Invoice not found.');
+      if (invs[0].status === 'Paid') throw new Error('Invoice is already paid.');
+      await conn.query(
+        "INSERT INTO payments (invoice_id, customer_id, amount, method, utr_or_reference, verification_status, notes) VALUES (?, ?, ?, ?, ?, 'Pending Verification', ?)",
+        [invoiceId, customer.id, invs[0].total_amount, method, utrOrReference, notes]
+      );
+      await conn.query("UPDATE invoices SET status = 'Verification Pending' WHERE id = ?", [invoiceId]);
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
     const list = await this.listInvoices(customer.id);
     return list.find((i) => i.id === invoiceId)!;
   }
@@ -2082,11 +3098,22 @@ export class MySQLDataStore {
         throw new Error('Forbidden');
       }
       const [pRows] = await conn.query<RowDataPacket[]>(
-        'SELECT method FROM payments WHERE id = ? AND invoice_id = ? LIMIT 1 FOR UPDATE',
+        'SELECT method, verification_status FROM payments WHERE id = ? AND invoice_id = ? LIMIT 1 FOR UPDATE',
         [paymentId, invoiceId]
       );
       if (!pRows.length) throw new Error('Payment record not found.');
       const payMethod = String(pRows[0].method) as PaymentMethod;
+      const currentPayStatus = String(pRows[0].verification_status || '');
+
+      if (currentPayStatus === 'Verified') {
+        throw new Error('This payment has already been verified and cannot be verified or reversed again here.');
+      }
+      if (currentPayStatus === 'Rejected') {
+        throw new Error('This payment has already been rejected. Please submit a new payment record.');
+      }
+      if (String(inv.status) === 'Paid') {
+        throw new Error('This invoice is already paid and cannot be modified without an audited reversal.');
+      }
 
       await conn.query(
         'UPDATE payments SET verification_status = ?, verified_by = ?, verified_at = NOW(), notes = COALESCE(?, notes) WHERE id = ? AND invoice_id = ?',
@@ -2104,6 +3131,9 @@ export class MySQLDataStore {
           );
           if (earnRows.length > 0) {
             const e = earnRows[0];
+            if (e.customer_payment_mode && e.customer_payment_mode !== 'unsettled') {
+              throw new Error('Booking earning payment mode is already settled and cannot be overwritten.');
+            }
             if (payMethod === 'upi_manual') {
               await conn.query(
                 `UPDATE provider_earnings
@@ -2115,6 +3145,9 @@ export class MySQLDataStore {
               );
               await this.accrueManagerCommissionIfEligibleTx(conn, Number(e.id));
             } else if (payMethod === 'cash') {
+              if (e.payment_status === 'Paid' || Number(e.settled_amount ?? 0) > 0) {
+                throw new Error('Cannot mark booking as cash-collected after provider payout settlement has already begun.');
+              }
               const providerEarning = Number(e.provider_earning);
               const platformComm = Number(e.platform_commission);
               await conn.query(
@@ -2217,10 +3250,40 @@ export class MySQLDataStore {
   }
 
   async markCommissionPaid(admin: SafeUser, id: number): Promise<PartnerCommissionRecord | null> {
-    await this.pool.query("UPDATE partner_commissions SET payout_status = 'Paid', paid_at = NOW() WHERE id = ?", [id]);
-    await this.addLog(admin.id, admin.fullName, 'COMMISSION_PAID', 'partner_commission', id, `Marked commission #${id} paid`);
-    const list = await this.listCommissions();
-    return list.find((c) => c.id === id) || null;
+    if (admin.role !== 'admin') {
+      throw new Error('Forbidden: Only Super Admin can mark legacy commissions paid.');
+    }
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<RowDataPacket[]>(
+        'SELECT id, payout_status, booking_id FROM partner_commissions WHERE id = ? LIMIT 1 FOR UPDATE',
+        [id]
+      );
+      if (!rows.length) {
+        await conn.rollback();
+        return null;
+      }
+      if (String(rows[0].payout_status) === 'Paid') {
+        throw new Error('This commission record is already marked Paid.');
+      }
+      await conn.query(
+        "UPDATE partner_commissions SET payout_status = 'Paid', paid_at = NOW() WHERE id = ?",
+        [id]
+      );
+      await conn.query(
+        "INSERT INTO admin_activity_logs (admin_id, action, entity_type, entity_id, details) VALUES (?, 'COMMISSION_PAID', 'partner_commission', ?, ?)",
+        [admin.id, id, `Marked commission #${id} paid`]
+      );
+      await conn.commit();
+      const list = await this.listCommissions();
+      return list.find((c) => c.id === id) || null;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   async listComplaints(customerId?: number, scopedCityId?: number | null): Promise<ComplaintRecord[]> {
@@ -2350,7 +3413,15 @@ export class MySQLDataStore {
     );
     if (!b.length) throw new Error('Only completed bookings can be reviewed.');
     await this.pool.query(
-      "INSERT INTO reviews (booking_id, customer_id, partner_id, rating, comment, moderation_status) VALUES (?, ?, ?, ?, ?, 'pending') ON DUPLICATE KEY UPDATE rating = VALUES(rating), comment = VALUES(comment)",
+      `INSERT INTO reviews (booking_id, customer_id, partner_id, rating, comment, moderation_status)
+       VALUES (?, ?, ?, ?, ?, 'pending')
+       ON DUPLICATE KEY UPDATE
+         rating = VALUES(rating),
+         comment = VALUES(comment),
+         moderation_status = 'pending',
+         admin_remarks = NULL,
+         moderated_by = NULL,
+         moderated_at = NULL`,
       [bookingId, customer.id, b[0].assigned_partner_id || null, rating, comment]
     );
   }
@@ -3017,6 +4088,112 @@ export class MySQLDataStore {
     }));
   }
 
+  async getPublicProviderProfile(providerId: number): Promise<PublicProviderProfile | null> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT u.id, u.full_name, pp.profile_photo_url, pp.primary_skill, pp.experience_years, pp.bio,
+              pp.city_id, c.name AS city_name, pp.working_hours, pp.availability_status,
+              (SELECT COUNT(*) FROM bookings b WHERE b.assigned_partner_id = u.id AND b.status = 'Completed') AS completed_jobs
+       FROM users u
+       JOIN partner_profiles pp ON pp.user_id = u.id
+       LEFT JOIN cities c ON c.id = pp.city_id
+       WHERE u.id = ? AND u.role = 'partner' AND u.is_active = 1 AND pp.approval_status = 'approved'
+       LIMIT 1`,
+      [providerId]
+    );
+    if (!rows.length) return null;
+    const r = rows[0];
+    const [areaRows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT sa.name
+       FROM provider_service_areas psa
+       INNER JOIN service_areas sa ON sa.id = psa.service_area_id
+       WHERE psa.provider_id = ? AND psa.approval_status = 'approved'
+       ORDER BY sa.name ASC`,
+      [providerId]
+    );
+    const [svcRows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT ps.service_id, s.name AS service_name, s.category, s.price_unit, s.base_price,
+              COALESCE(ps.custom_price, csp.starting_price, s.base_price) AS resolved_price,
+              COALESCE(ps.pricing_type, csp.pricing_type, s.pricing_type) AS resolved_pricing_type
+       FROM provider_services ps
+       INNER JOIN services s ON s.id = ps.service_id
+       LEFT JOIN city_service_pricing csp ON csp.city_id = ? AND csp.service_id = ps.service_id
+       WHERE ps.provider_id = ? AND ps.is_active = 1 AND s.is_active = 1
+       ORDER BY s.sort_order ASC, s.name ASC`,
+      [r.city_id || 0, providerId]
+    );
+    const [slotRows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT day_of_week, start_time, end_time, is_available
+       FROM provider_availability_slots
+       WHERE provider_id = ?
+       ORDER BY day_of_week ASC`,
+      [providerId]
+    );
+    const [revRows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT rv.id, u.full_name AS customer_name, c.name AS city_name, s.name AS service_name,
+              rv.rating, rv.comment, rv.created_at
+       FROM reviews rv
+       INNER JOIN bookings b ON b.id = rv.booking_id AND b.status = 'Completed'
+       INNER JOIN users u ON u.id = rv.customer_id
+       LEFT JOIN services s ON s.id = b.service_id
+       LEFT JOIN cities c ON c.id = b.city_id
+       WHERE rv.partner_id = ? AND rv.moderation_status = 'approved' AND rv.rating BETWEEN 1 AND 5
+       ORDER BY rv.created_at DESC
+       LIMIT 20`,
+      [providerId]
+    );
+
+    const servicesOffered = svcRows.map((sr) => ({
+      serviceId: Number(sr.service_id),
+      serviceName: String(sr.service_name),
+      category: String(sr.category),
+      price: Number(sr.resolved_price || 0),
+      pricingType: (sr.resolved_pricing_type || 'fixed') as PricingType,
+      priceUnit: String(sr.price_unit || 'per visit'),
+    }));
+    const reviews = revRows.map((rv) => ({
+      id: Number(rv.id),
+      customerName: String(rv.customer_name || 'Customer').split(' ')[0],
+      cityName: String(rv.city_name || r.city_name || 'Assam'),
+      serviceName: String(rv.service_name || 'Home Service'),
+      rating: Number(rv.rating),
+      comment: String(rv.comment || ''),
+      createdAt: rv.created_at instanceof Date ? rv.created_at.toISOString() : String(rv.created_at || ''),
+    }));
+    const ratingCount = reviews.length;
+    const ratingAvg = ratingCount > 0 ? Number((reviews.reduce((sum, x) => sum + x.rating, 0) / ratingCount).toFixed(1)) : 0;
+    const firstOffer = servicesOffered[0];
+
+    return {
+      id: Number(r.id),
+      fullName: String(r.full_name),
+      profilePhotoUrl: r.profile_photo_url || null,
+      primarySkill: String(r.primary_skill || ''),
+      experienceYears: Number(r.experience_years || 0),
+      bio: String(r.bio || ''),
+      cityId: Number(r.city_id || 0),
+      cityName: String(r.city_name || 'Assam'),
+      approvedAreaNames: areaRows.map((ar) => String(ar.name)),
+      serviceIds: servicesOffered.map((s) => s.serviceId),
+      serviceNames: servicesOffered.map((s) => s.serviceName),
+      startingPrice: firstOffer?.price ?? 0,
+      pricingType: firstOffer?.pricingType ?? 'fixed',
+      workingHours: String(r.working_hours || '08:00 - 19:00'),
+      availabilityStatus: (r.availability_status || 'available') as ProviderAvailabilityStatus,
+      ratingAvg,
+      ratingCount,
+      completedJobs: Number(r.completed_jobs || 0),
+      isVerified: true,
+      servicesOffered,
+      availabilitySlots: slotRows.map((sl) => ({
+        dayOfWeek: Number(sl.day_of_week),
+        startTime: String(sl.start_time),
+        endTime: String(sl.end_time),
+        isAvailable: Boolean(sl.is_available),
+      })),
+      reviews,
+    };
+  }
+
   async listCommissionRules(): Promise<CommissionRuleRecord[]> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
       `SELECT r.*, c.name AS city_name, u.full_name AS provider_name
@@ -3172,10 +4349,29 @@ export class MySQLDataStore {
     if (superAdmin.role !== 'admin') throw new Error('Only Super Admin can record provider payouts.');
     const ref = input.paymentReference.trim();
     if (ref.length < 4) throw new Error('A valid payment confirmation reference is required.');
+    const cleanReceipt = (input.receiptUrl || '').trim();
+    if (!cleanReceipt) {
+      throw new Error('Uploaded payment proof / receipt is required to record a provider payout.');
+    }
     const uniqueIds = Array.from(new Set(input.earningIds));
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
+      // Serialize all balance-changing operations for this provider
+      const [uRows] = await conn.query<RowDataPacket[]>(
+        "SELECT id FROM users WHERE id = ? AND role = 'partner' LIMIT 1 FOR UPDATE",
+        [input.providerId]
+      );
+      if (!uRows.length) throw new Error('Provider not found.');
+
+      const [dupRef] = await conn.query<RowDataPacket[]>(
+        'SELECT id FROM provider_payouts WHERE LOWER(TRIM(payment_reference)) = LOWER(TRIM(?)) LIMIT 1 FOR UPDATE',
+        [ref]
+      );
+      if (dupRef.length > 0) {
+        throw new Error('Duplicate payment reference: a provider payout with this reference already exists.');
+      }
+
       const [rows] = await conn.query<RowDataPacket[]>(
         "SELECT * FROM provider_earnings WHERE provider_id = ? AND id IN (?) AND payment_status = 'Pending' AND customer_payment_mode = 'upi_platform' FOR UPDATE",
         [input.providerId, uniqueIds]
@@ -3195,7 +4391,7 @@ export class MySQLDataStore {
       const cityId = rows[0].city_id ? Number(rows[0].city_id) : null;
       const [res] = await conn.query<ResultSetHeader>(
         'INSERT INTO provider_payouts (provider_id, city_id, amount, payment_method, payment_reference, receipt_url, confirmed_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        [input.providerId, cityId, amount, input.paymentMethod, ref, input.receiptUrl || null, superAdmin.id, input.notes.trim()]
+        [input.providerId, cityId, amount, input.paymentMethod, ref, cleanReceipt, superAdmin.id, input.notes.trim()]
       );
       await conn.query(
         "UPDATE provider_earnings SET payment_status = 'Paid', commission_status = 'Settled', settled_amount = provider_earning, payout_id = ? WHERE id IN (?)",
@@ -3210,6 +4406,10 @@ export class MySQLDataStore {
       return list.find((p) => p.id === res.insertId)!;
     } catch (err) {
       await conn.rollback();
+      const code = (err as { code?: string })?.code;
+      if (code === 'ER_DUP_ENTRY') {
+        throw new Error('Duplicate payment reference: a provider payout with this reference already exists.');
+      }
       throw err;
     } finally {
       conn.release();
@@ -3537,17 +4737,17 @@ export class MySQLDataStore {
       }
     }
 
-    // 3. Booking before/after & media gallery photos
+    // 3. Booking before/after, requirement photo & media gallery photos
     const [bookingRows] = await this.pool.query<RowDataPacket[]>(
       `SELECT b.id, b.customer_id, b.assigned_partner_id, b.city_id
        FROM bookings b
-       WHERE b.before_photo_url = ? OR b.after_photo_url = ?
+       WHERE b.before_photo_url = ? OR b.after_photo_url = ? OR b.requirement_photo_url = ?
        UNION
        SELECT b.id, b.customer_id, b.assigned_partner_id, b.city_id
        FROM booking_media bm
        INNER JOIN bookings b ON b.id = bm.booking_id
        WHERE bm.photo_url = ?`,
-      [uploadUrl, uploadUrl, uploadUrl]
+      [uploadUrl, uploadUrl, uploadUrl, uploadUrl]
     );
     if (bookingRows.length > 0) {
       found = true;
@@ -3707,15 +4907,16 @@ export class MySQLDataStore {
         liabRows.some((l) => Number(l.amount_collected || 0) > 0) ||
         mgrRows.some((m) => Number(m.settled_amount || 0) > 0);
 
-      const prevSnapshot = {
+      const prevSnapshot: Record<string, unknown> = {
         status: b.status,
         quotedAmount: Number(b.quoted_amount),
         completionNotes: b.completion_notes || '',
         preferredDate: typeof b.preferred_date === 'string' ? b.preferred_date.slice(0, 10) : formatDateOnly(new Date(b.preferred_date)),
         preferredSlot: b.preferred_slot,
+        ...(mgrRows.length > 0 ? { managerCommission: Number(mgrRows[0].manager_commission), managerCommissionBase: Number(mgrRows[0].platform_commission_base) } : {}),
       };
 
-      const nextSnapshot = { ...prevSnapshot };
+      const nextSnapshot: Record<string, unknown> = { ...prevSnapshot };
 
       if (input.correctionType === 'status_reopen') {
         if (hasSettledFinancials) {
@@ -3755,6 +4956,17 @@ export class MySQLDataStore {
             'UPDATE provider_cash_liabilities SET gross_cash_received = ?, platform_commission_due = ? WHERE booking_id = ?',
             [nextAmt, commAmt, bookingId]
           );
+          for (const mgr of mgrRows) {
+            if (Number(mgr.settled_amount || 0) === 0) {
+              const nextMgrComm = roundCurrency((commAmt * Number(mgr.manager_percent)) / 100);
+              await conn.query(
+                'UPDATE manager_commission_ledger SET platform_commission_base = ?, manager_commission = ? WHERE id = ? AND settled_amount = 0',
+                [commAmt, nextMgrComm, mgr.id]
+              );
+              nextSnapshot.managerCommissionBase = commAmt;
+              nextSnapshot.managerCommission = nextMgrComm;
+            }
+          }
         }
         nextSnapshot.quotedAmount = nextAmt;
       } else if (input.correctionType === 'notes_correction') {
@@ -4019,7 +5231,11 @@ export class MySQLDataStore {
   }
 
   // ---------- Phase 6 & 7: Finance, Cash Collections, Payout Requests & Area Manager Commissions ----------
-  private async computeProviderFinancialSummaryTx(conn: PoolConnection, providerId: number): Promise<ProviderFinancialSummary> {
+  private async computeProviderFinancialSummaryTx(
+    conn: PoolConnection,
+    providerId: number,
+    options?: { excludeRequestId?: number }
+  ): Promise<ProviderFinancialSummary> {
     const [[provRow]] = await conn.query<RowDataPacket[]>(
       `SELECT u.full_name, pp.city_id, c.name AS city_name
        FROM users u
@@ -4036,10 +5252,15 @@ export class MySQLDataStore {
       'SELECT COALESCE(SUM(amount),0) AS s FROM provider_payouts WHERE provider_id = ?',
       [providerId]
     );
-    const [[reqAgg]] = await conn.query<RowDataPacket[]>(
-      "SELECT COALESCE(SUM(requested_amount),0) AS s FROM provider_payout_requests WHERE provider_id = ? AND status IN ('Pending','Approved','Processing')",
-      [providerId]
-    );
+    const [[reqAgg]] = options?.excludeRequestId
+      ? await conn.query<RowDataPacket[]>(
+          "SELECT COALESCE(SUM(requested_amount),0) AS s FROM provider_payout_requests WHERE provider_id = ? AND id <> ? AND status IN ('Pending','Approved','Processing')",
+          [providerId, options.excludeRequestId]
+        )
+      : await conn.query<RowDataPacket[]>(
+          "SELECT COALESCE(SUM(requested_amount),0) AS s FROM provider_payout_requests WHERE provider_id = ? AND status IN ('Pending','Approved','Processing')",
+          [providerId]
+        );
     const [[liabAgg]] = await conn.query<RowDataPacket[]>(
       "SELECT COALESCE(SUM(platform_commission_due - amount_collected),0) AS s FROM provider_cash_liabilities WHERE provider_id = ? AND status IN ('outstanding','partially_collected')",
       [providerId]
@@ -4293,15 +5514,18 @@ export class MySQLDataStore {
     }
   ): Promise<ProviderCashCollectionRecord> {
     const cleanAmount = roundCurrency(input.amount);
+    const cleanReceiptNo = input.receiptNumber.trim();
+    const cleanReceiptUrl = input.receiptUrl.trim();
     if (cleanAmount <= 0) throw new Error('Collection amount must be greater than zero.');
-    if (input.receiptNumber.trim().length < 3) throw new Error('Receipt / reference number is required.');
-    if (!input.receiptUrl.trim()) throw new Error('Uploaded payment receipt proof is required.');
+    if (cleanReceiptNo.length < 3) throw new Error('Receipt / reference number is required.');
+    if (!cleanReceiptUrl) throw new Error('Uploaded payment receipt proof is required.');
 
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
+      // Serialize concurrent balance/cash operations for this provider
       const [pRows] = await conn.query<RowDataPacket[]>(
-        "SELECT u.id, u.full_name, pp.city_id FROM users u INNER JOIN partner_profiles pp ON pp.user_id = u.id WHERE u.id = ? AND u.role = 'partner' LIMIT 1",
+        "SELECT u.id, u.full_name, pp.city_id FROM users u INNER JOIN partner_profiles pp ON pp.user_id = u.id WHERE u.id = ? AND u.role = 'partner' LIMIT 1 FOR UPDATE",
         [input.providerId]
       );
       if (!pRows.length) throw new Error('Provider not found.');
@@ -4310,11 +5534,30 @@ export class MySQLDataStore {
         throw new Error('Forbidden: Provider belongs to another city.');
       }
 
+      const [dupReceipt] = await conn.query<RowDataPacket[]>(
+        'SELECT id FROM provider_cash_collections WHERE LOWER(TRIM(receipt_number)) = LOWER(TRIM(?)) LIMIT 1 FOR UPDATE',
+        [cleanReceiptNo]
+      );
+      if (dupReceipt.length > 0) {
+        throw new Error('Duplicate receipt number: a cash collection with this receipt number already exists.');
+      }
+
       const [liabs] = await conn.query<RowDataPacket[]>(
         "SELECT * FROM provider_cash_liabilities WHERE provider_id = ? AND status IN ('outstanding','partially_collected') ORDER BY id ASC FOR UPDATE",
         [input.providerId]
       );
-      const selected = input.liabilityIds?.length ? liabs.filter((l) => input.liabilityIds!.includes(Number(l.id))) : liabs;
+
+      let selected = liabs;
+      if (input.liabilityIds && input.liabilityIds.length > 0) {
+        const uniqueLiabIds = Array.from(new Set(input.liabilityIds));
+        selected = liabs.filter((l) => uniqueLiabIds.includes(Number(l.id)));
+        if (selected.length !== uniqueLiabIds.length) {
+          throw new Error(
+            'One or more selected liability IDs are invalid, already settled, or belong to a different provider.'
+          );
+        }
+      }
+
       const totalDue = roundCurrency(selected.reduce((s, l) => s + Math.max(0, Number(l.platform_commission_due) - Number(l.amount_collected)), 0));
       if (totalDue <= 0) throw new Error('No outstanding cash commission liabilities found for this provider.');
       if (cleanAmount > totalDue + 0.01) {
@@ -4324,7 +5567,7 @@ export class MySQLDataStore {
       const [colRes] = await conn.query<ResultSetHeader>(
         `INSERT INTO provider_cash_collections (provider_id, city_id, collected_by, amount, payment_method, receipt_number, receipt_url, status, notes)
          VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmed', ?)`,
-        [input.providerId, providerCityId, actor.id, cleanAmount, input.paymentMethod, input.receiptNumber.trim(), input.receiptUrl.trim(), input.notes.trim()]
+        [input.providerId, providerCityId, actor.id, cleanAmount, input.paymentMethod, cleanReceiptNo, cleanReceiptUrl, input.notes.trim()]
       );
 
       let rem = cleanAmount;
@@ -4356,18 +5599,22 @@ export class MySQLDataStore {
           input.providerId,
           providerCityId,
           'Cash Commission Collection Recorded',
-          `₹${cleanAmount} platform commission collected (${input.paymentMethod.toUpperCase()}, Receipt: ${input.receiptNumber.trim()}).`.slice(0, 360),
+          `₹${cleanAmount} platform commission collected (${input.paymentMethod.toUpperCase()}, Receipt: ${cleanReceiptNo}).`.slice(0, 360),
         ]
       );
       await conn.query(
         "INSERT INTO admin_activity_logs (admin_id, action, entity_type, entity_id, details) VALUES (?, 'PROVIDER_CASH_COLLECTED', 'provider_cash_collection', ?, ?)",
-        [actor.id, colRes.insertId, `${pRows[0].full_name}: ₹${cleanAmount} (${input.receiptNumber.trim()})`.slice(0, 360)]
+        [actor.id, colRes.insertId, `${pRows[0].full_name}: ₹${cleanAmount} (${cleanReceiptNo})`.slice(0, 360)]
       );
       await conn.commit();
       const all = await this.listCashCollections({ providerId: input.providerId });
       return all.find((c) => c.id === colRes.insertId)!;
     } catch (err) {
       await conn.rollback();
+      const code = (err as { code?: string })?.code;
+      if (code === 'ER_DUP_ENTRY') {
+        throw new Error('Duplicate receipt number: a cash collection with this receipt number already exists.');
+      }
       throw err;
     } finally {
       conn.release();
@@ -4431,6 +5678,15 @@ export class MySQLDataStore {
       if (!caRows.length) throw new Error('Area Manager not found.');
       const ca = caRows[0];
 
+      const cleanRef = input.paymentReference.trim();
+      const [dupRef] = await conn.query<RowDataPacket[]>(
+        'SELECT id FROM manager_commission_settlements WHERE LOWER(TRIM(payment_reference)) = LOWER(TRIM(?)) LIMIT 1 FOR UPDATE',
+        [cleanRef]
+      );
+      if (dupRef.length > 0) {
+        throw new Error('Duplicate payment reference: a manager commission settlement with this reference already exists.');
+      }
+
       const [openRows] = await conn.query<RowDataPacket[]>(
         "SELECT * FROM manager_commission_ledger WHERE city_admin_id = ? AND status IN ('payable','partially_settled') ORDER BY id ASC FOR UPDATE",
         [input.cityAdminId]
@@ -4446,7 +5702,7 @@ export class MySQLDataStore {
       const [settleRes] = await conn.query<ResultSetHeader>(
         `INSERT INTO manager_commission_settlements (city_admin_id, manager_user_id, city_id, amount, payment_method, payment_reference, receipt_url, confirmed_by, notes)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [ca.id, ca.user_id, ca.city_id, amount, input.paymentMethod, input.paymentReference.trim(), input.receiptUrl.trim(), superAdmin.id, input.notes.trim()]
+        [ca.id, ca.user_id, ca.city_id, amount, input.paymentMethod, cleanRef, input.receiptUrl.trim(), superAdmin.id, input.notes.trim()]
       );
 
       let rem = amount;
@@ -4470,12 +5726,12 @@ export class MySQLDataStore {
           Number(ca.user_id),
           Number(ca.city_id),
           'Manager Commission Settled',
-          `₹${amount} Area Manager commission paid via ${input.paymentMethod.toUpperCase()} (Ref: ${input.paymentReference.trim()}).`.slice(0, 360),
+          `₹${amount} Area Manager commission paid via ${input.paymentMethod.toUpperCase()} (Ref: ${cleanRef}).`.slice(0, 360),
         ]
       );
       await conn.query(
         "INSERT INTO admin_activity_logs (admin_id, action, entity_type, entity_id, details) VALUES (?, 'MANAGER_COMMISSION_SETTLED', 'manager_commission_settlement', ?, ?)",
-        [superAdmin.id, settleRes.insertId, `${ca.full_name}: ₹${amount} (${input.paymentReference.trim()})`.slice(0, 360)]
+        [superAdmin.id, settleRes.insertId, `${ca.full_name}: ₹${amount} (${cleanRef})`.slice(0, 360)]
       );
       await conn.commit();
       return {
@@ -4487,7 +5743,7 @@ export class MySQLDataStore {
         cityName: String(ca.city_name),
         amount,
         paymentMethod: input.paymentMethod,
-        paymentReference: input.paymentReference.trim(),
+        paymentReference: cleanRef,
         receiptUrl: input.receiptUrl.trim(),
         confirmedById: superAdmin.id,
         confirmedByName: superAdmin.fullName,
@@ -4496,6 +5752,10 @@ export class MySQLDataStore {
       };
     } catch (err) {
       await conn.rollback();
+      const code = (err as { code?: string })?.code;
+      if (code === 'ER_DUP_ENTRY') {
+        throw new Error('Duplicate payment reference: a manager commission settlement with this reference already exists.');
+      }
       throw err;
     } finally {
       conn.release();
@@ -4552,7 +5812,19 @@ export class MySQLDataStore {
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
-      const [rows] = await conn.query<RowDataPacket[]>('SELECT * FROM provider_payout_requests WHERE id = ? LIMIT 1 FOR UPDATE', [requestId]);
+      // Acquire lock on provider row FIRST to prevent deadlocks and serialize all payout/balance operations
+      const [metaRows] = await conn.query<RowDataPacket[]>(
+        'SELECT provider_id FROM provider_payout_requests WHERE id = ? LIMIT 1',
+        [requestId]
+      );
+      if (!metaRows.length) throw new Error('Payout request not found.');
+      const lockedProviderId = Number(metaRows[0].provider_id);
+      await conn.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [lockedProviderId]);
+
+      const [rows] = await conn.query<RowDataPacket[]>(
+        'SELECT * FROM provider_payout_requests WHERE id = ? LIMIT 1 FOR UPDATE',
+        [requestId]
+      );
       if (!rows.length) throw new Error('Payout request not found.');
       const req = rows[0];
       const currentStatus = req.status as PayoutRequestStatus;
@@ -4597,10 +5869,22 @@ export class MySQLDataStore {
         if (cleanRef.length < 4) throw new Error('A valid payment transaction reference is required to mark a payout Paid.');
         if (!cleanReceipt) throw new Error('Uploaded payment proof / receipt is required to mark a payout Paid.');
 
-        const currentSummary = await this.computeProviderFinancialSummaryTx(conn, Number(req.provider_id));
-        const maxAllowed = roundCurrency(currentSummary.availableBalance + reqAmount);
-        if (reqAmount > maxAllowed + 0.01) {
-          throw new Error(`Cannot mark paid: ₹${reqAmount} exceeds eligible withdrawable balance ₹${maxAllowed}.`);
+        const [dupRef] = await conn.query<RowDataPacket[]>(
+          'SELECT id FROM provider_payouts WHERE LOWER(TRIM(payment_reference)) = LOWER(TRIM(?)) LIMIT 1 FOR UPDATE',
+          [cleanRef]
+        );
+        if (dupRef.length > 0) {
+          throw new Error('Duplicate payment reference: a provider payout with this reference already exists.');
+        }
+
+        // Compute true eligible balance EXCLUDING this request (never add reqAmount back to a clamped 0!)
+        const eligibleSummary = await this.computeProviderFinancialSummaryTx(conn, Number(req.provider_id), {
+          excludeRequestId: requestId,
+        });
+        if (reqAmount > eligibleSummary.availableBalance + 0.01) {
+          throw new Error(
+            `Cannot mark paid: ₹${reqAmount} exceeds eligible withdrawable balance ₹${eligibleSummary.availableBalance} (after deducting outstanding cash liabilities ₹${eligibleSummary.outstandingCashLiability} and other locked requests ₹${eligibleSummary.lockedInRequests}).`
+          );
         }
 
         const [payRes] = await conn.query<ResultSetHeader>(
@@ -4652,6 +5936,10 @@ export class MySQLDataStore {
       return list.find((r) => r.id === requestId)!;
     } catch (err) {
       await conn.rollback();
+      const code = (err as { code?: string })?.code;
+      if (code === 'ER_DUP_ENTRY') {
+        throw new Error('Duplicate payment reference: a provider payout with this reference already exists.');
+      }
       throw err;
     } finally {
       conn.release();
@@ -4934,5 +6222,499 @@ export class MySQLDataStore {
       managerLedger,
       managerSettlements,
     };
+  }
+
+  // ---------- Stage 3: Flexible Pricing, Provider Prep & Estimate Workflow ----------
+
+  async getBookingEstimateBundle(actor: SafeUser, bookingId: number) {
+    const [bRows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM bookings WHERE id = ? LIMIT 1',
+      [bookingId]
+    );
+    if (!bRows.length) throw new Error('Booking not found.');
+    const b = bRows[0];
+    if (actor.role === 'customer' && Number(b.customer_id) !== actor.id) {
+      throw new Error('Forbidden: You can only view estimates for your own bookings.');
+    }
+    if (actor.role === 'partner' && Number(b.assigned_partner_id) !== actor.id) {
+      throw new Error('Forbidden: You can only view estimates for jobs assigned to you.');
+    }
+    if (
+      actor.role === 'city_admin' &&
+      (b.city_id === null || b.city_id === undefined || Number(b.city_id) !== (actor.cityAdminProfile?.cityId ?? -1))
+    ) {
+      throw new Error('Forbidden: Booking belongs to another city.');
+    }
+    const list = await this.listBookings({ bookingId });
+    const booking = list[0];
+    if (!booking) throw new Error('Booking not found.');
+    return {
+      bookingId: booking.id,
+      bookingCode: booking.bookingCode,
+      pricingType: booking.pricingType,
+      baseAmount: booking.baseAmount ?? booking.quotedAmount,
+      approvedAdditionalAmount: booking.approvedAdditionalAmount ?? 0,
+      quotedAmount: booking.quotedAmount,
+      activeEstimateStatus: booking.activeEstimateStatus || 'none',
+      originalScopeSafe: booking.originalScopeSafe ?? null,
+      providerPrepStatus: booking.providerPrepStatus || 'inspection_required',
+      providerPrepNotes: booking.providerPrepNotes || '',
+      estimates: booking.estimates || [],
+      history: booking.estimateHistory || [],
+    };
+  }
+
+  async updateProviderPrepStatus(
+    actor: SafeUser,
+    bookingId: number,
+    input: { prepStatus: ProviderPrepStatus; prepNotes?: string }
+  ): Promise<BookingRecord> {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<RowDataPacket[]>(
+        'SELECT * FROM bookings WHERE id = ? LIMIT 1 FOR UPDATE',
+        [bookingId]
+      );
+      if (!rows.length) throw new Error('Booking not found.');
+      const b = rows[0];
+      if (actor.role !== 'partner' || Number(b.assigned_partner_id) !== actor.id) {
+        throw new Error('Forbidden: Only the assigned service provider can update preparation status.');
+      }
+      if (actor.partnerProfile?.approvalStatus !== 'approved') {
+        throw new Error('Provider account must be approved before updating job preparation status.');
+      }
+      if (b.status === 'Completed' || b.status === 'Cancelled') {
+        throw new Error(`Cannot update preparation status for a ${b.status} booking.`);
+      }
+      const notes = String(input.prepNotes || '').trim().slice(0, 500);
+      await conn.query(
+        `UPDATE bookings
+         SET provider_prep_status = ?, provider_prep_notes = ?, provider_prep_updated_at = NOW()
+         WHERE id = ?`,
+        [input.prepStatus, notes, bookingId]
+      );
+      await conn.query(
+        `INSERT INTO booking_estimate_history
+         (booking_id, estimate_id, actor_id, actor_name, actor_role, action, comment, snapshot_json)
+         VALUES (?, NULL, ?, ?, ?, 'prep_status_updated', ?, ?)`,
+        [
+          bookingId,
+          actor.id,
+          actor.fullName,
+          actor.role,
+          notes || `Preparation status set to ${input.prepStatus.replace(/_/g, ' ')}`,
+          JSON.stringify({ prepStatus: input.prepStatus, quotedAmountUnchanged: Number(b.quoted_amount) }),
+        ]
+      );
+      await conn.commit();
+      await this.addNotification(
+        Number(b.customer_id),
+        `Prep Update: ${b.booking_code}`,
+        `${actor.fullName} updated preparation status to "${input.prepStatus.replace(/_/g, ' ')}". Your booking price has not changed.`,
+        b.city_id ? Number(b.city_id) : null
+      );
+      const list = await this.listBookings({ bookingId });
+      return list[0]!;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async submitBookingEstimate(
+    actor: SafeUser,
+    bookingId: number,
+    input: {
+      inspectionSummary: string;
+      providerNotes?: string;
+      originalScopeSafe?: boolean | null;
+      items: EstimateItemInput[];
+    }
+  ): Promise<{ booking: BookingRecord; estimate: BookingEstimateRecord }> {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<RowDataPacket[]>(
+        'SELECT * FROM bookings WHERE id = ? LIMIT 1 FOR UPDATE',
+        [bookingId]
+      );
+      if (!rows.length) throw new Error('Booking not found.');
+      const b = rows[0];
+      if (actor.role !== 'partner' || Number(b.assigned_partner_id) !== actor.id) {
+        throw new Error('Forbidden: Only the assigned provider may submit an inspection estimate.');
+      }
+      if (actor.partnerProfile?.approvalStatus !== 'approved') {
+        throw new Error('Provider account must be approved before submitting estimates.');
+      }
+      if (b.status === 'Completed' || b.status === 'Cancelled') {
+        throw new Error(`Cannot submit an estimate for a ${b.status} booking.`);
+      }
+      const [invRows] = await conn.query<RowDataPacket[]>(
+        'SELECT id, status FROM invoices WHERE booking_id = ? LIMIT 1 FOR UPDATE',
+        [bookingId]
+      );
+      if (invRows.length > 0 && invRows[0].status === 'Paid') {
+        throw new Error('Cannot revise an estimate because the booking invoice is already paid.');
+      }
+      const inspectionSummary = String(input.inspectionSummary || '').trim();
+      if (inspectionSummary.length < 5) {
+        throw new Error('Please provide a clear on-site inspection summary (at least 5 characters).');
+      }
+      const baseServiceAmount = b.base_amount !== null && b.base_amount !== undefined
+        ? Number(b.base_amount)
+        : Number(b.quoted_amount);
+      const totals = calculateEstimateTotals(baseServiceAmount, input.items);
+
+      const [maxRows] = await conn.query<RowDataPacket[]>(
+        'SELECT COALESCE(MAX(revision_number), 0) AS max_rev FROM booking_estimates WHERE booking_id = ? FOR UPDATE',
+        [bookingId]
+      );
+      const revisionNumber = Number(maxRows[0]?.max_rev || 0) + 1;
+
+      await conn.query(
+        `UPDATE booking_estimates
+         SET status = 'superseded'
+         WHERE booking_id = ? AND status IN ('pending_approval', 'clarification_requested')`,
+        [bookingId]
+      );
+
+      const [estRes] = await conn.query<ResultSetHeader>(
+        `INSERT INTO booking_estimates
+         (booking_id, revision_number, submitted_by, base_service_amount, additional_labour_amount, additional_service_amount, parts_amount, materials_amount, proposed_total, status, inspection_summary, provider_notes, original_scope_safe)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?, ?)`,
+        [
+          bookingId,
+          revisionNumber,
+          actor.id,
+          totals.baseServiceAmount,
+          totals.additionalLabourAmount,
+          totals.additionalServiceAmount,
+          totals.partsAmount,
+          totals.materialsAmount,
+          totals.proposedTotal,
+          inspectionSummary,
+          String(input.providerNotes || '').trim().slice(0, 1000) || null,
+          input.originalScopeSafe === null || input.originalScopeSafe === undefined
+            ? null
+            : input.originalScopeSafe ? 1 : 0,
+        ]
+      );
+      const estimateId = Number(estRes.insertId);
+      for (const item of totals.normalizedItems) {
+        await conn.query(
+          `INSERT INTO booking_estimate_items
+           (estimate_id, charge_type, description, quantity, unit_price, total_amount, reason, is_unavailable, is_unused)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            estimateId,
+            item.chargeType,
+            item.description,
+            item.quantity,
+            item.unitPrice,
+            item.totalAmount,
+            item.reason || null,
+            item.isUnavailable ? 1 : 0,
+            item.isUnused ? 1 : 0,
+          ]
+        );
+      }
+
+      await conn.query(
+        `UPDATE bookings SET active_estimate_status = 'pending_approval', original_scope_safe = ? WHERE id = ?`,
+        [
+          input.originalScopeSafe === null || input.originalScopeSafe === undefined
+            ? null
+            : input.originalScopeSafe ? 1 : 0,
+          bookingId,
+        ]
+      );
+      await conn.query(
+        `INSERT INTO booking_estimate_history
+         (booking_id, estimate_id, actor_id, actor_name, actor_role, action, comment, snapshot_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          bookingId,
+          estimateId,
+          actor.id,
+          actor.fullName,
+          actor.role,
+          revisionNumber === 1 ? 'estimate_submitted' : 'estimate_revised',
+          inspectionSummary,
+          JSON.stringify({
+            revisionNumber,
+            baseServiceAmount: totals.baseServiceAmount,
+            proposedTotal: totals.proposedTotal,
+            itemCount: totals.normalizedItems.length,
+          }),
+        ]
+      );
+      await conn.commit();
+      await this.addNotification(
+        Number(b.customer_id),
+        `Approval Needed: ${b.booking_code} (Rev ${revisionNumber})`,
+        `${actor.fullName} submitted an itemized estimate of ₹${Math.round(totals.proposedTotal).toLocaleString('en-IN')}. Review before extra work begins.`,
+        b.city_id ? Number(b.city_id) : null
+      );
+      const list = await this.listBookings({ bookingId });
+      const booking = list[0]!;
+      const estimate = (booking.estimates || []).find((e) => e.id === estimateId)!;
+      return { booking, estimate };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async respondToBookingEstimate(
+    actor: SafeUser,
+    bookingId: number,
+    estimateId: number,
+    input: { decision: 'approve' | 'reject' | 'clarify'; comment?: string }
+  ): Promise<{ booking: BookingRecord; estimate: BookingEstimateRecord }> {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [bRows] = await conn.query<RowDataPacket[]>(
+        'SELECT * FROM bookings WHERE id = ? LIMIT 1 FOR UPDATE',
+        [bookingId]
+      );
+      if (!bRows.length) throw new Error('Booking not found.');
+      const b = bRows[0];
+      if (actor.role !== 'customer' || Number(b.customer_id) !== actor.id) {
+        throw new Error('Forbidden: Only the customer who placed this booking can approve or reject estimates.');
+      }
+      if (b.status === 'Completed' || b.status === 'Cancelled') {
+        throw new Error(`Cannot respond to an estimate on a ${b.status} booking.`);
+      }
+      const [estRows] = await conn.query<RowDataPacket[]>(
+        'SELECT * FROM booking_estimates WHERE id = ? AND booking_id = ? LIMIT 1 FOR UPDATE',
+        [estimateId, bookingId]
+      );
+      if (!estRows.length) throw new Error('Estimate revision not found.');
+      const est = estRows[0];
+      if (est.status !== 'pending_approval' && est.status !== 'clarification_requested') {
+        throw new Error(`This estimate revision is already "${String(est.status).replace(/_/g, ' ')}" and cannot be modified.`);
+      }
+
+      const comment = String(input.comment || '').trim().slice(0, 1000);
+      if (input.decision === 'clarify' && comment.length < 3) {
+        throw new Error('Please add a brief question or comment when requesting clarification.');
+      }
+
+      const proposedTotal = roundCurrency(Number(est.proposed_total));
+      const baseServiceAmount = roundCurrency(Number(est.base_service_amount));
+      const approvedAdd = roundCurrency(
+        Number(est.additional_labour_amount) +
+          Number(est.additional_service_amount) +
+          Number(est.parts_amount) +
+          Number(est.materials_amount)
+      );
+
+      if (input.decision === 'approve') {
+        const [invRows] = await conn.query<RowDataPacket[]>(
+          'SELECT id, status, tax_amount FROM invoices WHERE booking_id = ? LIMIT 1 FOR UPDATE',
+          [bookingId]
+        );
+        if (invRows.length > 0 && invRows[0].status === 'Paid') {
+          throw new Error('Invoice is already paid; contact support before approving additional charges.');
+        }
+
+        await conn.query(
+          `UPDATE booking_estimates SET status = 'superseded'
+           WHERE booking_id = ? AND id <> ? AND status = 'approved'`,
+          [bookingId, estimateId]
+        );
+        await conn.query(
+          `UPDATE booking_estimates
+           SET status = 'approved', customer_comment = ?, responded_by = ?, responded_at = NOW()
+           WHERE id = ?`,
+          [comment || null, actor.id, estimateId]
+        );
+        await conn.query(
+          `UPDATE bookings
+           SET base_amount = ?, approved_additional_amount = ?, quoted_amount = ?, active_estimate_status = 'approved', original_scope_safe = 1
+           WHERE id = ?`,
+          [baseServiceAmount, approvedAdd, proposedTotal, bookingId]
+        );
+        if (invRows.length > 0 && (invRows[0].status === 'Unpaid' || invRows[0].status === 'Verification Pending')) {
+          const tax = roundCurrency(Number(invRows[0].tax_amount || 0));
+          await conn.query(
+            'UPDATE invoices SET subtotal = ?, total_amount = ? WHERE id = ?',
+            [proposedTotal, roundCurrency(proposedTotal + tax), Number(invRows[0].id)]
+          );
+        }
+        await conn.query(
+          `INSERT INTO booking_estimate_history
+           (booking_id, estimate_id, actor_id, actor_name, actor_role, action, comment, snapshot_json)
+           VALUES (?, ?, ?, ?, ?, 'estimate_approved', ?, ?)`,
+          [
+            bookingId,
+            estimateId,
+            actor.id,
+            actor.fullName,
+            actor.role,
+            comment || `Approved revision ${est.revision_number} (₹${proposedTotal})`,
+            JSON.stringify({ revisionNumber: Number(est.revision_number), approvedTotal: proposedTotal }),
+          ]
+        );
+      } else if (input.decision === 'reject') {
+        await conn.query(
+          `UPDATE booking_estimates
+           SET status = 'rejected', customer_comment = ?, responded_by = ?, responded_at = NOW()
+           WHERE id = ?`,
+          [comment || null, actor.id, estimateId]
+        );
+        const [priorApproved] = await conn.query<RowDataPacket[]>(
+          `SELECT id FROM booking_estimates WHERE booking_id = ? AND status = 'approved' LIMIT 1`,
+          [bookingId]
+        );
+        if (!priorApproved.length) {
+          const base = roundCurrency(Number(b.base_amount ?? b.quoted_amount));
+          await conn.query(
+            `UPDATE bookings
+             SET approved_additional_amount = 0, quoted_amount = ?, active_estimate_status = 'rejected', original_scope_safe = ?
+             WHERE id = ?`,
+            [base, est.original_scope_safe ?? null, bookingId]
+          );
+          const [invRows] = await conn.query<RowDataPacket[]>(
+            "SELECT id, tax_amount FROM invoices WHERE booking_id = ? AND status = 'Unpaid' LIMIT 1 FOR UPDATE",
+            [bookingId]
+          );
+          if (invRows.length > 0) {
+            const tax = roundCurrency(Number(invRows[0].tax_amount || 0));
+            await conn.query(
+              'UPDATE invoices SET subtotal = ?, total_amount = ? WHERE id = ?',
+              [base, roundCurrency(base + tax), Number(invRows[0].id)]
+            );
+          }
+        } else {
+          await conn.query(
+            `UPDATE bookings SET active_estimate_status = 'rejected', original_scope_safe = ? WHERE id = ?`,
+            [est.original_scope_safe ?? null, bookingId]
+          );
+        }
+        await conn.query(
+          `INSERT INTO booking_estimate_history
+           (booking_id, estimate_id, actor_id, actor_name, actor_role, action, comment, snapshot_json)
+           VALUES (?, ?, ?, ?, ?, 'estimate_rejected', ?, ?)`,
+          [
+            bookingId,
+            estimateId,
+            actor.id,
+            actor.fullName,
+            actor.role,
+            comment || `Rejected revision ${est.revision_number}. Original scope preserved.`,
+            JSON.stringify({ revisionNumber: Number(est.revision_number) }),
+          ]
+        );
+      } else {
+        await conn.query(
+          `UPDATE booking_estimates
+           SET status = 'clarification_requested', customer_comment = ?, responded_by = ?, responded_at = NOW()
+           WHERE id = ?`,
+          [comment, actor.id, estimateId]
+        );
+        await conn.query(
+          `UPDATE bookings SET active_estimate_status = 'clarification_requested' WHERE id = ?`,
+          [bookingId]
+        );
+        await conn.query(
+          `INSERT INTO booking_estimate_history
+           (booking_id, estimate_id, actor_id, actor_name, actor_role, action, comment, snapshot_json)
+           VALUES (?, ?, ?, ?, ?, 'estimate_clarification_requested', ?, ?)`,
+          [
+            bookingId,
+            estimateId,
+            actor.id,
+            actor.fullName,
+            actor.role,
+            comment,
+            JSON.stringify({ revisionNumber: Number(est.revision_number) }),
+          ]
+        );
+      }
+
+      await conn.commit();
+      if (b.assigned_partner_id) {
+        const verb = input.decision === 'approve' ? 'Approved' : input.decision === 'reject' ? 'Rejected' : 'Clarification Requested';
+        await this.addNotification(
+          Number(b.assigned_partner_id),
+          `Estimate ${verb}: ${b.booking_code}`,
+          input.decision === 'approve'
+            ? `${actor.fullName} approved Rev ${est.revision_number} (₹${Math.round(proposedTotal).toLocaleString('en-IN')}). You may proceed.`
+            : input.decision === 'reject'
+              ? `${actor.fullName} declined Rev ${est.revision_number}. Do NOT perform extra work.`
+              : `${actor.fullName} asked for clarification on Rev ${est.revision_number}: "${comment.slice(0, 120)}"`,
+          b.city_id ? Number(b.city_id) : null
+        );
+      }
+      const list = await this.listBookings({ bookingId });
+      const booking = list[0]!;
+      const estimate = (booking.estimates || []).find((e) => e.id === estimateId)!;
+      return { booking, estimate };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async markJobUnresolved(actor: SafeUser, bookingId: number, reason: string): Promise<BookingRecord> {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<RowDataPacket[]>(
+        'SELECT * FROM bookings WHERE id = ? LIMIT 1 FOR UPDATE',
+        [bookingId]
+      );
+      if (!rows.length) throw new Error('Booking not found.');
+      const b = rows[0];
+      if (actor.role !== 'partner' || Number(b.assigned_partner_id) !== actor.id) {
+        throw new Error('Forbidden: Only the assigned provider can report this job as unresolved.');
+      }
+      if (b.status === 'Completed' || b.status === 'Cancelled') {
+        throw new Error(`Cannot close a ${b.status} booking as unresolved.`);
+      }
+      const cleanReason = String(reason || '').trim().slice(0, 500);
+      if (cleanReason.length < 5) {
+        throw new Error('Please explain why the job cannot be completed safely under the original scope.');
+      }
+      const prev = String(b.status);
+      await conn.query(
+        `UPDATE bookings SET status = 'Cancelled', unresolved_reason = ? WHERE id = ?`,
+        [cleanReason, bookingId]
+      );
+      await conn.query(
+        `INSERT INTO booking_status_history (booking_id, from_status, to_status, changed_by, note)
+         VALUES (?, ?, 'Cancelled', ?, ?)`,
+        [bookingId, prev, actor.id, `Unresolved / Cancelled after inspection: ${cleanReason}`.slice(0, 255)]
+      );
+      await conn.query(
+        `INSERT INTO booking_estimate_history
+         (booking_id, estimate_id, actor_id, actor_name, actor_role, action, comment, snapshot_json)
+         VALUES (?, NULL, ?, ?, ?, 'job_marked_unresolved', ?, ?)`,
+        [bookingId, actor.id, actor.fullName, actor.role, cleanReason, JSON.stringify({ previousStatus: prev })]
+      );
+      await conn.commit();
+      await this.addNotification(
+        Number(b.customer_id),
+        `Job Closed Unresolved: ${b.booking_code}`,
+        `${actor.fullName} could not safely complete the original scope without the declined repair: ${cleanReason}`,
+        b.city_id ? Number(b.city_id) : null
+      );
+      const list = await this.listBookings({ bookingId });
+      return list[0]!;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 }

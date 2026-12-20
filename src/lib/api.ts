@@ -2,6 +2,17 @@ const BASE_HEADERS: Record<string, string> = {
   'X-Requested-With': 'GharBondhu',
 };
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const isFormData = options.body instanceof FormData;
   const headers: Record<string, string> = {
@@ -31,7 +42,11 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
       data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `Request failed (${res.status})`;
-    throw new Error(errMsg);
+    const errCode =
+      data && typeof data === 'object' && 'code' in data && typeof (data as { code: unknown }).code === 'string'
+        ? (data as { code: string }).code
+        : undefined;
+    throw new ApiError(errMsg, res.status, errCode);
   }
 
   return data as T;

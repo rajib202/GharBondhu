@@ -18,7 +18,16 @@ import {
   type ServiceRecord,
 } from '../../shared/types.ts';
 import { formatDateShort, formatINR } from '../../lib/api.ts';
-import { EmptyState, StatusLabel } from '../ui/Primitives.tsx';
+import {
+  Button,
+  DataTableShell,
+  EmptyState,
+  KpiMetricCard,
+  StatusLabel,
+  SurfaceCard,
+  inputClassName,
+  selectClassName,
+} from '../ui/index.ts';
 import { AdminBookingDetailModal } from './AdminBookingDetailModal.tsx';
 
 type SortField = 'createdAt' | 'preferredDate' | 'quotedAmount' | 'status';
@@ -130,43 +139,32 @@ export const AdminBookingsTab: React.FC<{
   };
 
   return (
-    <div className="space-y-4">
-      {/* Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Filtered Bookings</p>
-          <p className="mt-1 font-display text-xl font-bold text-[#0F2342] tabular-nums">{summary.total}</p>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Active / In-Flight</p>
-          <p className="mt-1 font-display text-xl font-bold text-[#EA580C] tabular-nums">{summary.activeCount}</p>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Completed Jobs</p>
-          <p className="mt-1 font-display text-xl font-bold text-emerald-700 tabular-nums">{summary.completedCount}</p>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Completed Value</p>
-          <p className="mt-1 font-mono text-xl font-bold text-[#0F2342] tabular-nums">{formatINR(summary.completedValue)}</p>
-        </div>
+    <div className="space-y-5">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <KpiMetricCard label="Filtered Bookings" value={summary.total} />
+        <KpiMetricCard label="Active / In-Flight" value={summary.activeCount} helper="Awaiting completion" />
+        <KpiMetricCard label="Completed Jobs" value={summary.completedCount} />
+        <KpiMetricCard label="Completed Value" value={formatINR(summary.completedValue)} />
       </div>
 
-      {/* Filter Bar */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+      <SurfaceCard className="p-4 sm:p-5 space-y-3">
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
           <div className="md:col-span-4 relative">
-            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
+            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" aria-hidden="true" />
             <input
+              type="search"
               value={search}
               onChange={(e) => { setSearch(e.target.value); setPage(1); }}
-              placeholder="Search Booking ID, customer, phone, provider..."
-              className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-xs"
+              placeholder="Search Booking ID, customer, phone, provider…"
+              aria-label="Search bookings"
+              className={`${inputClassName} pl-9 py-2 text-xs`}
             />
           </div>
           <select
             value={statusFilter}
             onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
-            className="md:col-span-2 rounded-lg border border-slate-300 px-2.5 py-2 text-xs"
+            aria-label="Filter by status"
+            className={`md:col-span-2 ${selectClassName} py-2 text-xs`}
           >
             <option value="All">All Statuses</option>
             {BOOKING_STATUS_FLOW.map((s) => <option key={s} value={s}>{s}</option>)}
@@ -174,7 +172,8 @@ export const AdminBookingsTab: React.FC<{
           <select
             value={cityFilter}
             onChange={(e) => { setCityFilter(e.target.value); setAreaFilter('All'); setPage(1); }}
-            className="md:col-span-2 rounded-lg border border-slate-300 px-2.5 py-2 text-xs"
+            aria-label="Filter by city"
+            className={`md:col-span-2 ${selectClassName} py-2 text-xs`}
           >
             <option value="All">All Cities</option>
             {cities.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
@@ -182,7 +181,8 @@ export const AdminBookingsTab: React.FC<{
           <select
             value={areaFilter}
             onChange={(e) => { setAreaFilter(e.target.value); setPage(1); }}
-            className="md:col-span-2 rounded-lg border border-slate-300 px-2.5 py-2 text-xs"
+            aria-label="Filter by service area"
+            className={`md:col-span-2 ${selectClassName} py-2 text-xs`}
           >
             <option value="All">All Areas</option>
             {areaOptions.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
@@ -190,7 +190,8 @@ export const AdminBookingsTab: React.FC<{
           <select
             value={serviceFilter}
             onChange={(e) => { setServiceFilter(e.target.value); setPage(1); }}
-            className="md:col-span-2 rounded-lg border border-slate-300 px-2.5 py-2 text-xs"
+            aria-label="Filter by service"
+            className={`md:col-span-2 ${selectClassName} py-2 text-xs`}
           >
             <option value="All">All Services</option>
             {services.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
@@ -201,50 +202,88 @@ export const AdminBookingsTab: React.FC<{
           <select
             value={providerFilter}
             onChange={(e) => { setProviderFilter(e.target.value); setPage(1); }}
-            className="rounded-lg border border-slate-300 px-2.5 py-1.5"
+            aria-label="Filter by provider"
+            className={`${selectClassName} py-1.5 text-xs w-auto`}
           >
             <option value="All">All Providers</option>
             <option value="Unassigned">Unassigned only</option>
             {partners.map((p) => <option key={p.id} value={p.id}>{p.fullName}</option>)}
           </select>
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">From:</span>
-            <input type="date" value={dateFrom} onChange={(e) => { setDateFrom(e.target.value); setPage(1); }} className="rounded-lg border border-slate-300 px-2 py-1" />
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">To:</span>
-            <input type="date" value={dateTo} onChange={(e) => { setDateTo(e.target.value); setPage(1); }} className="rounded-lg border border-slate-300 px-2 py-1" />
-          </div>
-          <button type="button" onClick={resetFilters} className="ml-auto text-xs font-semibold text-[#EA580C] hover:underline">
+          <label className="flex items-center gap-1.5 text-slate-500">
+            From:
+            <input
+              type="date"
+              value={dateFrom}
+              onChange={(e) => { setDateFrom(e.target.value); setPage(1); }}
+              className={`${inputClassName} py-1 px-2 text-xs w-auto`}
+            />
+          </label>
+          <label className="flex items-center gap-1.5 text-slate-500">
+            To:
+            <input
+              type="date"
+              value={dateTo}
+              onChange={(e) => { setDateTo(e.target.value); setPage(1); }}
+              className={`${inputClassName} py-1 px-2 text-xs w-auto`}
+            />
+          </label>
+          <button
+            type="button"
+            onClick={resetFilters}
+            className="ml-auto text-xs font-semibold text-[#EA580C] hover:underline"
+          >
             Clear Filters
           </button>
         </div>
-      </div>
+      </SurfaceCard>
 
-      {/* SaaS Data Table */}
       {pageRows.length === 0 ? (
-        <EmptyState title="No bookings match your filters" description="Adjust search terms, date window, or status filters." />
+        <EmptyState
+          title="No bookings match your filters"
+          description="Adjust search terms, date window, or status filters."
+          actionLabel="Clear Filters"
+          onAction={resetFilters}
+        />
       ) : (
-        <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
+        <DataTableShell
+          footer={
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="tabular-nums">
+                Showing {(safePage - 1) * pageSize + 1}–{Math.min(safePage * pageSize, filtered.length)} of {filtered.length} booking(s)
+              </span>
+              <div className="flex items-center gap-2">
+                <Button variant="secondary" size="sm" disabled={safePage <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
+                  <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                  Prev
+                </Button>
+                <span className="font-mono text-xs tabular-nums">Page {safePage} / {totalPages}</span>
+                <Button variant="secondary" size="sm" disabled={safePage >= totalPages} onClick={() => setPage((p) => Math.min(totalPages, p + 1))}>
+                  Next
+                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </Button>
+              </div>
+            </div>
+          }
+        >
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
               <tr>
                 <th className="px-4 py-3 font-semibold">
                   <button type="button" onClick={() => toggleSort('preferredDate')} className="inline-flex items-center gap-1 hover:text-[#0F2342]">
-                    Booking / Schedule <ArrowUpDown className="h-3 w-3" />
+                    Booking / Schedule <ArrowUpDown className="h-3 w-3" aria-hidden="true" />
                   </button>
                 </th>
                 <th className="px-4 py-3 font-semibold">Customer &amp; Property</th>
                 <th className="px-4 py-3 font-semibold">Service</th>
-                <th className="px-4 py-3 font-semibold">
+                <th className="px-4 py-3 font-semibold text-right">
                   <button type="button" onClick={() => toggleSort('quotedAmount')} className="inline-flex items-center gap-1 hover:text-[#0F2342]">
-                    Amount <ArrowUpDown className="h-3 w-3" />
+                    Amount <ArrowUpDown className="h-3 w-3" aria-hidden="true" />
                   </button>
                 </th>
                 <th className="px-4 py-3 font-semibold">Provider</th>
                 <th className="px-4 py-3 font-semibold">
                   <button type="button" onClick={() => toggleSort('status')} className="inline-flex items-center gap-1 hover:text-[#0F2342]">
-                    Status <ArrowUpDown className="h-3 w-3" />
+                    Status <ArrowUpDown className="h-3 w-3" aria-hidden="true" />
                   </button>
                 </th>
                 <th className="px-4 py-3 font-semibold text-right">Actions</th>
@@ -254,7 +293,7 @@ export const AdminBookingsTab: React.FC<{
               {pageRows.map((b) => {
                 const isCompleted = b.status === 'Completed';
                 return (
-                  <tr key={b.id} className="hover:bg-slate-50/70">
+                  <tr key={b.id} className="hover:bg-slate-50/70 transition-colors">
                     <td className="px-4 py-3 whitespace-nowrap">
                       <button
                         type="button"
@@ -263,7 +302,7 @@ export const AdminBookingsTab: React.FC<{
                       >
                         {b.bookingCode}
                       </button>
-                      <div className="text-[11px] text-slate-500 font-mono">
+                      <div className="text-[11px] text-slate-500 font-mono tabular-nums">
                         {formatDateShort(b.preferredDate)} · {b.preferredSlot}
                       </div>
                     </td>
@@ -279,43 +318,37 @@ export const AdminBookingsTab: React.FC<{
                       <div className="font-medium text-slate-800">{b.serviceName}</div>
                       <div className="text-[11px] text-slate-400">{b.serviceCategory}</div>
                     </td>
-                    <td className="px-4 py-3 font-mono font-semibold text-[#0F2342] tabular-nums whitespace-nowrap">
+                    <td className="px-4 py-3 font-mono font-semibold text-[#0F2342] tabular-nums text-right whitespace-nowrap">
                       {b.pricingType === 'quotation' && b.quotedAmount === 0 ? 'On Quote' : formatINR(b.quotedAmount)}
                     </td>
-                    <td className="px-4 py-3 text-slate-700">
+                    <td className="px-4 py-3 text-slate-700 whitespace-nowrap">
                       {b.assignedPartnerName || <span className="text-amber-700 font-medium">Unassigned</span>}
                     </td>
-                    <td className="px-4 py-3">
+                    <td className="px-4 py-3 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
                         <StatusLabel status={b.status} />
-                        {isCompleted && <Lock className="h-3 w-3 text-slate-400" aria-label="Locked" />}
+                        {isCompleted && <Lock className="h-3 w-3 text-slate-400" aria-label="Completed and locked" />}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setDetailBookingId(b.id)}
-                          className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-semibold text-[#0F2342] hover:bg-slate-100"
-                        >
-                          <Eye className="h-3 w-3" /> Details
-                        </button>
+                        <Button variant="secondary" size="sm" onClick={() => setDetailBookingId(b.id)}>
+                          <Eye className="h-3 w-3" aria-hidden="true" />
+                          Details
+                        </Button>
                         {!isCompleted && (
                           <>
-                            <button
-                              type="button"
-                              onClick={() => onOpenAssign(b)}
-                              className="inline-flex items-center gap-1 rounded bg-[#0F2342] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#17325C]"
-                            >
-                              <UserPlus className="h-3 w-3" /> Assign
-                            </button>
+                            <Button variant="navy" size="sm" onClick={() => onOpenAssign(b)}>
+                              <UserPlus className="h-3 w-3" aria-hidden="true" />
+                              Assign
+                            </Button>
                             <select
                               value={b.status}
                               onChange={(e) => onChangeStatus(b.id, e.target.value as BookingStatus)}
-                              className="rounded border border-slate-300 px-2 py-1 text-[11px]"
-                              aria-label="Update status"
+                              className={`${selectClassName} py-1 px-2 text-[11px] w-auto min-h-[34px]`}
+                              aria-label={`Update status for ${b.bookingCode}`}
                             >
-                              {BOOKING_STATUS_FLOW.filter((s) => s !== 'Completed' || Boolean(b.beforePhotoUrl && b.afterPhotoUrl)).map((s) => (
+                              {BOOKING_STATUS_FLOW.filter((s) => s !== 'Completed').map((s) => (
                                 <option key={s} value={s}>{s}</option>
                               ))}
                             </select>
@@ -328,33 +361,7 @@ export const AdminBookingsTab: React.FC<{
               })}
             </tbody>
           </table>
-
-          {/* Pagination Footer */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-4 py-3 text-xs text-slate-600">
-            <span>
-              Showing {(safePage - 1) * pageSize + 1}–{Math.min(safePage * pageSize, filtered.length)} of {filtered.length} booking(s)
-            </span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={safePage <= 1}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 disabled:opacity-40"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" /> Prev
-              </button>
-              <span className="font-mono">Page {safePage} / {totalPages}</span>
-              <button
-                type="button"
-                disabled={safePage >= totalPages}
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 disabled:opacity-40"
-              >
-                Next <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        </div>
+        </DataTableShell>
       )}
 
       <AdminBookingDetailModal

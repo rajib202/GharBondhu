@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Bell,
   Briefcase,
   Building2,
   ClipboardCheck,
@@ -11,13 +12,16 @@ import {
   LayoutDashboard,
   LogOut,
   MapPin,
+  MessageSquareCode,
+  Palette,
   Percent,
   Plus,
   Receipt,
+  RefreshCw,
   Repeat,
+  Search,
   ShieldCheck,
   Star,
-  Trash2,
   UserCog,
   Users,
   Wrench,
@@ -37,8 +41,10 @@ import {
   type CommissionScope,
   type ComplaintRecord,
   type ComplaintStatus,
+  type FinanceDashboardOverview,
   type InspectionReportRecord,
   type InvoiceRecord,
+  type NotificationRecord,
   type PartnerApprovalStatus,
   type PartnerCommissionRecord,
   type PricingType,
@@ -54,14 +60,40 @@ import {
   type SubscriptionRecord,
   type SubscriptionStatus,
 } from '../shared/types.ts';
-import { apiFetch, formatDateShort, formatDateTimeShort, formatINR } from '../lib/api.ts';
+import { apiFetch, formatDateTimeShort, formatINR } from '../lib/api.ts';
 import { PWAInstallButton } from '../lib/pwa.tsx';
 import { CreateInspectionForm, InspectionReportCard } from './InspectionReportView.tsx';
 import { AdminBookingsTab } from './admin/AdminBookingsTab.tsx';
+import { AdminCityAdminsTab } from './admin/AdminCityAdminsTab.tsx';
+import {
+  AdminComplaintsTab,
+  AdminCustomersTab,
+  AdminInvoicesTab,
+  AdminLogsTab,
+  AdminPropertiesTab,
+} from './admin/AdminDirectoryTabs.tsx';
 import { AdminFinanceTab } from './admin/AdminFinanceTab.tsx';
+import { AdminOverviewSection } from './admin/AdminOverviewSection.tsx';
 import { AdminProvidersTab } from './admin/AdminProvidersTab.tsx';
 import { AdminReviewsTab } from './admin/AdminReviewsTab.tsx';
-import { BrandMark, DemoModeNotice, EmptyState, Modal, StatusLabel } from './ui/Primitives.tsx';
+import { AdminWebsiteTab } from './admin/AdminWebsiteTab.tsx';
+import { AdminOtpSettingsTab } from './admin/AdminOtpSettingsTab.tsx';
+import { AdminPhase3Panel } from './phase3/AdminPhase3Panel.tsx';
+import {
+  Button,
+  DashboardShell,
+  DataTableShell,
+  EmptyState,
+  ErrorBanner,
+  FormField,
+  Modal,
+  NoticeBanner,
+  StatusLabel,
+  SurfaceCard,
+  inputClassName,
+  selectClassName,
+  textareaClassName,
+} from './ui/index.ts';
 
 type AdminTab =
   | 'overview'
@@ -81,6 +113,9 @@ type AdminTab =
   | 'finance'
   | 'area_requests'
   | 'complaints'
+  | 'website'
+  | 'otp_sms'
+  | 'operations'
   | 'logs';
 
 interface AdminOverviewPayload {
@@ -123,6 +158,23 @@ export const AdminDashboard: React.FC<{
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
 
+  // Shell UI state: quick search, notifications, profile menu (sidebar collapse & drawer handled by DashboardShell)
+  const [globalSearch, setGlobalSearch] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [notifLoading, setNotifLoading] = useState(false);
+
+  // Overview finance data (from existing /api/admin/finance endpoint)
+  const [financeOverview, setFinanceOverview] = useState<FinanceDashboardOverview | null>(null);
+  const [financeLoading, setFinanceLoading] = useState(false);
+  const [financeError, setFinanceError] = useState('');
+
+  const searchRef = useRef<HTMLDivElement | null>(null);
+  const notifRef = useRef<HTMLDivElement | null>(null);
+  const profileRef = useRef<HTMLDivElement | null>(null);
+
   // Booking assignment
   const [assigningBooking, setAssigningBooking] = useState<BookingRecord | null>(null);
   const [selectedPartnerId, setSelectedPartnerId] = useState('');
@@ -145,16 +197,6 @@ export const AdminDashboard: React.FC<{
   const [selectedCityForArea, setSelectedCityForArea] = useState<number>(1);
   const [newAreaName, setNewAreaName] = useState('');
   const [newAreaPincodes, setNewAreaPincodes] = useState('');
-
-  // City Admin creation form
-  const [caName, setCaName] = useState('');
-  const [caEmail, setCaEmail] = useState('');
-  const [caPhone, setCaPhone] = useState('');
-  const [caPassword, setCaPassword] = useState('');
-  const [caCityId, setCaCityId] = useState<string>('2');
-  const [caApprove, setCaApprove] = useState(true);
-  const [caPricing, setCaPricing] = useState(false);
-  const [caComplaints, setCaComplaints] = useState(true);
 
   // City pricing filter
   const [pricingCityId, setPricingCityId] = useState<string>('');
@@ -185,6 +227,45 @@ export const AdminDashboard: React.FC<{
 
   const handleErrorMsg = useCallback((msg: string) => {
     setError(msg);
+  }, []);
+
+  const loadFinanceOverview = useCallback(async () => {
+    setFinanceLoading(true);
+    setFinanceError('');
+    try {
+      const res = await apiFetch<{ finance: FinanceDashboardOverview }>('/api/admin/finance');
+      setFinanceOverview(res.finance);
+    } catch (err) {
+      setFinanceError(err instanceof Error ? err.message : 'Unable to load finance summary.');
+    } finally {
+      setFinanceLoading(false);
+    }
+  }, []);
+
+  const loadNotifications = useCallback(async () => {
+    setNotifLoading(true);
+    try {
+      const res = await apiFetch<{ notifications: NotificationRecord[] }>('/api/notifications');
+      setNotifications(res.notifications || []);
+    } catch {
+      // Keep non-blocking
+    } finally {
+      setNotifLoading(false);
+    }
+  }, []);
+
+  const handleMarkNotificationsRead = useCallback(async (id?: number) => {
+    try {
+      await apiFetch('/api/notifications/mark-read', {
+        method: 'POST',
+        body: JSON.stringify(id ? { id } : {}),
+      });
+      setNotifications((prev) =>
+        prev.map((n) => (!id || n.id === id ? { ...n, isRead: true } : n))
+      );
+    } catch {
+      // Non-blocking
+    }
   }, []);
 
   const loadData = useCallback(async () => {
@@ -230,7 +311,32 @@ export const AdminDashboard: React.FC<{
 
   useEffect(() => {
     loadData();
-  }, [loadData]);
+    loadFinanceOverview();
+    loadNotifications();
+  }, [loadData, loadFinanceOverview, loadNotifications]);
+
+  // Close top bar popovers on outside click or Escape
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (searchRef.current && !searchRef.current.contains(target)) setSearchOpen(false);
+      if (notifRef.current && !notifRef.current.contains(target)) setNotifOpen(false);
+      if (profileRef.current && !profileRef.current.contains(target)) setProfileOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSearchOpen(false);
+        setNotifOpen(false);
+        setProfileOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
 
   const approvedPartners = (data?.partners || []).filter(
     (p) => p.partnerProfile?.approvalStatus === 'approved'
@@ -395,58 +501,6 @@ export const AdminDashboard: React.FC<{
     }
   };
 
-  const handleCreateCityAdmin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch('/api/admin/city-admins', {
-        method: 'POST',
-        body: JSON.stringify({
-          fullName: caName,
-          email: caEmail,
-          phone: caPhone,
-          password: caPassword,
-          cityId: Number(caCityId),
-          permissions: {
-            canApproveProviders: caApprove,
-            canManagePricing: caPricing,
-            canManageComplaints: caComplaints,
-          },
-        }),
-      });
-      setCaName('');
-      setCaEmail('');
-      setCaPhone('');
-      setCaPassword('');
-      showNotice('City Admin created and scoped to city.');
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not create City Admin.');
-    }
-  };
-
-  const handleToggleCityAdmin = async (ca: CityAdminRecord) => {
-    try {
-      await apiFetch(`/api/admin/city-admins/${ca.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ isActive: !ca.isActive }),
-      });
-      showNotice(`City Admin ${ca.isActive ? 'deactivated' : 'activated'}.`);
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update City Admin.');
-    }
-  };
-
-  const handleDeleteCityAdmin = async (id: number) => {
-    try {
-      await apiFetch(`/api/admin/city-admins/${id}`, { method: 'DELETE' });
-      showNotice('City Admin removed.');
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete City Admin.');
-    }
-  };
-
   const handleSaveCityPricing = async (cityId: number, serviceId: number) => {
     const draft = pricingDrafts[`${cityId}:${serviceId}`];
     if (!draft) return;
@@ -600,32 +654,164 @@ export const AdminDashboard: React.FC<{
   };
 
   const navItems = useMemo(() => {
-    const items: { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-      { id: 'overview', label: 'Overview & Revenue', icon: LayoutDashboard },
+    const items: {
+      id: AdminTab;
+      label: string;
+      group: 'Workspace' | 'Operations' | 'Marketplace' | 'Finance';
+      icon: React.ComponentType<{ className?: string }>;
+      badge?: number;
+    }[] = [
+      { id: 'overview', label: 'Overview', group: 'Workspace', icon: LayoutDashboard },
+      { id: 'bookings', label: 'Bookings', group: 'Operations', icon: FileText, badge: data?.stats.pendingBookings || undefined },
+      { id: 'partners', label: 'Local Providers', group: 'Operations', icon: ShieldCheck, badge: data?.stats.pendingPartnerApprovals || undefined },
+      { id: 'customers', label: 'Customers', group: 'Operations', icon: Users },
+      { id: 'properties', label: 'Properties', group: 'Operations', icon: Building2 },
+      { id: 'area_requests', label: 'Area Requests', group: 'Operations', icon: MapPin, badge: data?.stats.openAreaRequests || undefined },
+      { id: 'complaints', label: 'Complaints', group: 'Operations', icon: HelpCircle, badge: data?.stats.openComplaints || undefined },
       ...(isSuperAdmin
         ? [
-            { id: 'cities' as const, label: 'Cities & Areas', icon: Globe },
-            { id: 'city_admins' as const, label: 'City Admins', icon: UserCog },
+            { id: 'cities' as const, label: 'Cities & Areas', group: 'Marketplace' as const, icon: Globe },
+            { id: 'city_admins' as const, label: 'City Admins', group: 'Marketplace' as const, icon: UserCog },
+            { id: 'services' as const, label: 'Services & Plans', group: 'Marketplace' as const, icon: Wrench },
           ]
         : []),
-      { id: 'bookings', label: 'Bookings', icon: FileText },
-      { id: 'partners', label: 'Local Providers', icon: ShieldCheck },
-      { id: 'customers', label: 'Customers', icon: Users },
-      { id: 'properties', label: 'Properties', icon: Building2 },
-      ...(isSuperAdmin ? [{ id: 'services' as const, label: 'Services & Plans', icon: Wrench }] : []),
-      ...(canManagePricing ? [{ id: 'city_pricing' as const, label: 'City Pricing', icon: MapPin }] : []),
-      { id: 'subscriptions', label: 'Subscriptions', icon: Repeat },
-      { id: 'inspections', label: 'Inspections', icon: ClipboardCheck },
-      { id: 'reviews', label: 'Reviews', icon: Star },
-      { id: 'invoices', label: 'Invoices & Payments', icon: Receipt },
-      ...(isSuperAdmin ? [{ id: 'commissions' as const, label: 'Commission Rules', icon: Percent }] : []),
-      { id: 'finance', label: 'Finance & Payouts', icon: IndianRupee },
-      { id: 'area_requests', label: 'Area Requests', icon: MapPin },
-      { id: 'complaints', label: 'Complaints', icon: HelpCircle },
-      { id: 'logs', label: 'Activity Logs', icon: Activity },
+      ...(canManagePricing ? [{ id: 'city_pricing' as const, label: 'City Pricing', group: 'Marketplace' as const, icon: MapPin }] : []),
+      { id: 'subscriptions', label: 'Subscriptions', group: 'Marketplace', icon: Repeat },
+      { id: 'inspections', label: 'Inspections', group: 'Marketplace', icon: ClipboardCheck },
+      { id: 'reviews', label: 'Reviews', group: 'Marketplace', icon: Star, badge: data?.stats.pendingReviews || undefined },
+      { id: 'finance', label: 'Finance & Payouts', group: 'Finance', icon: IndianRupee, badge: data?.stats.pendingPayoutRequests || undefined },
+      { id: 'invoices', label: 'Invoices & Payments', group: 'Finance', icon: Receipt, badge: data?.stats.pendingPayments || undefined },
+      ...(isSuperAdmin
+        ? [
+            { id: 'commissions' as const, label: 'Commission Rules', group: 'Finance' as const, icon: Percent },
+            { id: 'website' as const, label: 'Website & Themes', group: 'Marketplace' as const, icon: Palette },
+            { id: 'otp_sms' as const, label: 'OTP & SMS Settings', group: 'Finance' as const, icon: MessageSquareCode },
+          ]
+        : []),
+      { id: 'operations', label: 'Operations & Disputes', group: 'Finance', icon: ShieldCheck },
+      { id: 'logs', label: 'Activity Logs', group: 'Finance', icon: Activity },
     ];
     return items;
-  }, [isSuperAdmin, canManagePricing]);
+  }, [isSuperAdmin, canManagePricing, data?.stats]);
+
+  const unreadCount = useMemo(
+    () => notifications.filter((n) => !n.isRead).length,
+    [notifications]
+  );
+
+  const userInitials = useMemo(
+    () =>
+      user.fullName
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((p) => p[0]?.toUpperCase() || '')
+        .join('') || 'A',
+    [user.fullName]
+  );
+
+  // Client-side global quick search across real loaded entities and sections
+  const quickSearchResults = useMemo(() => {
+    const q = globalSearch.trim().toLowerCase();
+    if (!q) return [];
+    const results: {
+      id: string;
+      kind: string;
+      title: string;
+      subtitle: string;
+      onSelect: () => void;
+    }[] = [];
+
+    navItems
+      .filter((item) => item.label.toLowerCase().includes(q))
+      .slice(0, 3)
+      .forEach((item) => {
+        results.push({
+          id: `nav-${item.id}`,
+          kind: 'Section',
+          title: item.label,
+          subtitle: `${item.group} workspace`,
+          onSelect: () => {
+            setTab(item.id);
+            setGlobalSearch('');
+            setSearchOpen(false);
+          },
+        });
+      });
+
+    if (data) {
+      data.bookings
+        .filter(
+          (b) =>
+            b.bookingCode.toLowerCase().includes(q) ||
+            b.customerName.toLowerCase().includes(q) ||
+            b.serviceName.toLowerCase().includes(q) ||
+            (b.cityName || '').toLowerCase().includes(q)
+        )
+        .slice(0, 4)
+        .forEach((b) => {
+          results.push({
+            id: `bk-${b.id}`,
+            kind: 'Booking',
+            title: `${b.bookingCode} · ${b.serviceName}`,
+            subtitle: `${b.customerName} · ${b.cityName || 'Assam'} · ${b.status}`,
+            onSelect: () => {
+              setTab('bookings');
+              setGlobalSearch('');
+              setSearchOpen(false);
+            },
+          });
+        });
+
+      data.partners
+        .filter(
+          (p) =>
+            p.fullName.toLowerCase().includes(q) ||
+            p.email.toLowerCase().includes(q) ||
+            (p.partnerProfile?.primarySkill || '').toLowerCase().includes(q)
+        )
+        .slice(0, 3)
+        .forEach((p) => {
+          results.push({
+            id: `pt-${p.id}`,
+            kind: 'Provider',
+            title: p.fullName,
+            subtitle: `${p.partnerProfile?.primarySkill || 'Provider'} · ${p.partnerProfile?.cityName || 'Assam'} · ${p.partnerProfile?.approvalStatus || ''}`,
+            onSelect: () => {
+              setTab('partners');
+              setGlobalSearch('');
+              setSearchOpen(false);
+            },
+          });
+        });
+
+      data.customers
+        .filter(
+          (c) =>
+            c.fullName.toLowerCase().includes(q) ||
+            c.email.toLowerCase().includes(q) ||
+            c.phone.toLowerCase().includes(q)
+        )
+        .slice(0, 3)
+        .forEach((c) => {
+          results.push({
+            id: `cu-${c.id}`,
+            kind: 'Customer',
+            title: c.fullName,
+            subtitle: `${c.email} · ${c.phone}`,
+            onSelect: () => {
+              setTab('customers');
+              setGlobalSearch('');
+              setSearchOpen(false);
+            },
+          });
+        });
+    }
+
+    return results.slice(0, 10);
+  }, [globalSearch, navItems, data]);
+
+  const activeTabLabel = navItems.find((i) => i.id === tab)?.label || 'Overview';
 
   const legacyProperties = (data?.properties || []).filter((p) => p.needsLocationReview || !p.cityId);
   const legacyBookings = (data?.bookings || []).filter((b) => b.needsLocationReview || !b.cityId);
@@ -638,244 +824,405 @@ export const AdminDashboard: React.FC<{
   const selectedCityObjForAreas = data?.cities.find((c) => c.id === selectedCityForArea) || null;
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] flex flex-col">
-      <DemoModeNotice dataMode={catalog.dataMode} />
-      <div className="flex flex-1">
-        <aside className="hidden lg:flex w-64 shrink-0 flex-col bg-[#0F2342] text-white sticky top-0 h-screen">
-          <div className="flex items-center justify-between px-5 h-16 border-b border-white/10">
-            <button type="button" onClick={onHome}><BrandMark tone="light" /></button>
-          </div>
-          <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-0.5">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setTab(item.id)}
-                  className={`w-full flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                    tab === item.id ? 'bg-[#EA580C] text-white' : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                  }`}
-                >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </button>
-              );
-            })}
-          </nav>
-          <div className="p-4 border-t border-white/10 space-y-3 text-xs">
-            <div>
-              <p className="font-semibold text-white truncate">{user.fullName}</p>
-              <p className="text-slate-400">
-                {isSuperAdmin ? 'Super Admin (All Cities)' : `City Admin · ${scopedCityName || 'Scoped'}`}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={onLogout}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-white/20 py-2 font-semibold hover:bg-white/10"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              Sign Out
-            </button>
-          </div>
-        </aside>
+    <DashboardShell<AdminTab>
+      dataMode={catalog.dataMode}
+      storageKey="gb_admin_sidebar_collapsed"
+      workspaceLabel={isSuperAdmin ? 'Super Admin' : scopedCityName || 'City Admin'}
+      pageTitle={activeTabLabel}
+      navAriaLabel="Admin navigation"
+      navItems={navItems}
+      navGroupOrder={['Workspace', 'Operations', 'Marketplace', 'Finance']}
+      activeTab={tab}
+      onSelectTab={setTab}
+      userName={user.fullName}
+      userSubtitle={isSuperAdmin ? 'Super Admin · All Cities' : `City Admin · ${scopedCityName || 'Scoped'}`}
+      onHome={onHome}
+      onLogout={onLogout}
+      mobileQuickItems={[
+        { id: 'overview', label: 'Home', icon: LayoutDashboard },
+        { id: 'bookings', label: 'Bookings', icon: Briefcase },
+        { id: 'partners', label: 'Providers', icon: ShieldCheck },
+        { id: 'invoices', label: 'Invoices', icon: Receipt },
+        { id: 'finance', label: 'Finance', icon: IndianRupee },
+      ]}
+      topBarRight={
+        <>
+              {/* Global Quick Search */}
+              <div ref={searchRef} className="relative hidden md:block">
+                <div className="relative flex items-center">
+                  <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  <input
+                    type="search"
+                    value={globalSearch}
+                    onFocus={() => setSearchOpen(true)}
+                    onChange={(e) => {
+                      setGlobalSearch(e.target.value);
+                      setSearchOpen(true);
+                    }}
+                    placeholder="Search bookings, pros, sections…"
+                    aria-label="Quick search"
+                    className="w-56 xl:w-72 rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 py-1.5 text-xs text-[#0F2342] placeholder:text-slate-400 focus:border-[#0F2342] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0F2342]/10 transition-colors"
+                  />
+                </div>
+                {searchOpen && globalSearch.trim().length > 0 && (
+                  <div className="absolute right-0 mt-2 w-80 rounded-xl border border-slate-200 bg-white shadow-lg overflow-hidden z-40">
+                    {quickSearchResults.length === 0 ? (
+                      <div className="px-4 py-5 text-center text-xs text-slate-500">
+                        No matches for &ldquo;{globalSearch.trim()}&rdquo;.
+                      </div>
+                    ) : (
+                      <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+                        {quickSearchResults.map((res) => (
+                          <button
+                            key={res.id}
+                            type="button"
+                            onClick={res.onSelect}
+                            className="w-full text-left px-4 py-2.5 hover:bg-slate-50 transition-colors"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-[#0F2342] truncate">{res.title}</span>
+                              <span className="text-[10px] font-medium text-slate-400 shrink-0">{res.kind}</span>
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-slate-500 truncate">{res.subtitle}</p>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
 
-        <div className="flex-1 flex flex-col min-w-0 pb-20 lg:pb-8">
-          <header className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 sm:px-6 h-16">
-            <div className="flex items-center gap-3 min-w-0">
-              <button type="button" onClick={onHome} className="lg:hidden shrink-0"><BrandMark /></button>
-              <h1 className="font-display text-base sm:text-lg font-bold text-[#0F2342] truncate">
-                {isSuperAdmin ? 'Super Admin' : `City Admin — ${scopedCityName || ''}`} / {navItems.find((i) => i.id === tab)?.label}
-              </h1>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <PWAInstallButton variant="light" />
-              <select
-                value={tab}
-                onChange={(e) => setTab(e.target.value as AdminTab)}
-                className="lg:hidden rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-medium text-[#0F2342]"
-                aria-label="Admin section"
+              <div className="hidden xl:block">
+                <PWAInstallButton variant="light" />
+              </div>
+
+              {/* Refresh Button */}
+              <button
+                type="button"
+                onClick={() => {
+                  loadData();
+                  loadFinanceOverview();
+                  loadNotifications();
+                }}
+                title="Refresh dashboard data"
+                aria-label="Refresh dashboard data"
+                className="rounded-lg border border-slate-200 p-2 text-slate-500 hover:bg-slate-100 hover:text-[#0F2342] transition-colors shrink-0"
               >
-                {navItems.map((i) => (
-                  <option key={i.id} value={i.id}>{i.label}</option>
-                ))}
-              </select>
-              <button type="button" onClick={onLogout} className="lg:hidden rounded-lg border border-slate-300 p-2" aria-label="Sign out">
-                <LogOut className="h-4 w-4" />
+                <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
               </button>
-            </div>
-          </header>
 
-          <main className="mx-auto w-full max-w-6xl p-4 sm:p-6 space-y-6">
+              {/* Notifications Dropdown */}
+              <div ref={notifRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotifOpen((prev) => !prev);
+                    setProfileOpen(false);
+                    if (!notifOpen) loadNotifications();
+                  }}
+                  title="Notifications"
+                  aria-label="Notifications"
+                  className="relative rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 hover:text-[#0F2342] transition-colors shrink-0"
+                >
+                  <Bell className="h-4 w-4" />
+                  {unreadCount > 0 && (
+                    <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#EA580C] px-1 font-mono text-[10px] font-semibold text-white tabular-nums">
+                      {unreadCount > 9 ? '9+' : unreadCount}
+                    </span>
+                  )}
+                </button>
+                {notifOpen && (
+                  <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-xl border border-slate-200 bg-white shadow-lg overflow-hidden z-40">
+                    <div className="flex items-center justify-between px-4 py-3 border-b border-slate-100">
+                      <p className="text-xs font-semibold text-[#0F2342]">
+                        Notifications {unreadCount > 0 ? `(${unreadCount} unread)` : ''}
+                      </p>
+                      {unreadCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleMarkNotificationsRead()}
+                          className="text-[11px] font-semibold text-[#EA580C] hover:underline"
+                        >
+                          Mark all read
+                        </button>
+                      )}
+                    </div>
+                    <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+                      {notifLoading && notifications.length === 0 ? (
+                        <div className="p-4 space-y-2">
+                          <div className="h-10 rounded bg-slate-100 animate-pulse" />
+                          <div className="h-10 rounded bg-slate-100 animate-pulse" />
+                        </div>
+                      ) : notifications.length === 0 ? (
+                        <div className="px-4 py-8 text-center text-xs text-slate-500">
+                          No notifications right now.
+                        </div>
+                      ) : (
+                        notifications.slice(0, 12).map((n) => (
+                          <button
+                            key={n.id}
+                            type="button"
+                            onClick={() => !n.isRead && handleMarkNotificationsRead(n.id)}
+                            className={`w-full text-left px-4 py-3 transition-colors hover:bg-slate-50 ${
+                              n.isRead ? 'bg-white' : 'bg-slate-50/80'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <p className={`text-xs ${n.isRead ? 'font-medium text-slate-700' : 'font-semibold text-[#0F2342]'}`}>
+                                {n.title}
+                              </p>
+                              {!n.isRead && (
+                                <span className="text-[10px] font-semibold text-[#EA580C] shrink-0">New</span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-slate-500 line-clamp-2">{n.message}</p>
+                            <p className="mt-1 font-mono text-[10px] text-slate-400 tabular-nums">
+                              {formatDateTimeShort(n.createdAt)}
+                            </p>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Admin Profile Menu */}
+              <div ref={profileRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileOpen((prev) => !prev);
+                    setNotifOpen(false);
+                  }}
+                  aria-label="Admin profile menu"
+                  className="flex items-center gap-2.5 rounded-lg border border-slate-200 bg-white pl-1.5 pr-2.5 py-1 hover:bg-slate-50 transition-colors shrink-0"
+                >
+                  <span className="flex h-7 w-7 items-center justify-center rounded-md bg-[#0F2342] text-[11px] font-bold text-white">
+                    {userInitials}
+                  </span>
+                  <span className="hidden sm:flex flex-col items-start leading-tight max-w-[130px]">
+                    <span className="text-xs font-semibold text-[#0F2342] truncate w-full">{user.fullName}</span>
+                    <span className="text-[10px] text-slate-500">
+                      {isSuperAdmin ? 'Super Admin' : 'City Admin'}
+                    </span>
+                  </span>
+                </button>
+                {profileOpen && (
+                  <div className="absolute right-0 mt-2 w-56 rounded-xl border border-slate-200 bg-white shadow-lg overflow-hidden z-40">
+                    <div className="px-4 py-3 border-b border-slate-100">
+                      <p className="text-xs font-semibold text-[#0F2342] truncate">{user.fullName}</p>
+                      <p className="text-[11px] text-slate-500 truncate">{user.email}</p>
+                    </div>
+                    <div className="p-1.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => { setTab('overview'); setProfileOpen(false); }}
+                        className="w-full text-left rounded-lg px-3 py-2 font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        Dashboard Overview
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setTab('logs'); setProfileOpen(false); }}
+                        className="w-full text-left rounded-lg px-3 py-2 font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        Activity Logs
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setProfileOpen(false); onHome(); }}
+                        className="w-full text-left rounded-lg px-3 py-2 font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        Public Marketplace
+                      </button>
+                    </div>
+                    <div className="border-t border-slate-100 p-1.5">
+                      <button
+                        type="button"
+                        onClick={onLogout}
+                        className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        Sign Out
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+        </>
+      }
+    >
             {!isSuperAdmin && scopedCityName && (
-              <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-900">
+              <NoticeBanner tone="info">
                 You are operating strictly within <strong>{scopedCityName}</strong>. Access to other cities, master catalog, commission rules, and global payouts is restricted by server-side RBAC.
-              </div>
+              </NoticeBanner>
             )}
 
-            {toast && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">{toast}</div>}
-            {error && (
-              <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex justify-between gap-4">
-                <span>{error}</span>
-                <button type="button" onClick={() => setError('')} className="underline text-xs shrink-0">Dismiss</button>
-              </div>
-            )}
+            {toast && <NoticeBanner tone="success">{toast}</NoticeBanner>}
+            {error && <ErrorBanner message={error} onDismiss={() => setError('')} />}
 
-            {loading || !data ? (
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                {[1, 2, 3, 4].map((i) => <div key={i} className="h-24 rounded-xl border border-slate-200 bg-white animate-pulse" />)}
+            {loading && !data ? (
+              <div className="space-y-6" aria-busy="true" aria-label="Loading dashboard">
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                  {[1, 2, 3, 4, 5, 6, 7, 8].map((i) => (
+                    <div key={i} className="h-[108px] rounded-xl border border-slate-200 bg-white animate-pulse" />
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+                  <div className="xl:col-span-7 h-[320px] rounded-xl border border-slate-200 bg-white animate-pulse" />
+                  <div className="xl:col-span-5 h-[320px] rounded-xl border border-slate-200 bg-white animate-pulse" />
+                </div>
               </div>
+            ) : !data ? (
+              <EmptyState
+                title="Unable to load admin data"
+                description={error || 'The dashboard overview could not be retrieved from the server.'}
+                actionLabel="Retry"
+                onAction={loadData}
+              />
             ) : (
               <>
                 {tab === 'overview' && (
                   <div className="space-y-6">
-                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                      {[
-                        { label: 'Active Cities', value: data.stats.activeCities },
-                        { label: 'Total Customers', value: data.stats.totalCustomers },
-                        { label: 'Local Providers', value: data.stats.totalProviders },
-                        { label: 'Total Bookings', value: data.stats.totalBookings },
-                        { label: 'Pending Bookings', value: data.stats.pendingBookings, accent: true },
-                        { label: 'Active Subscriptions', value: data.stats.activeSubscriptions },
-                        { label: 'Gross Revenue', value: formatINR(data.stats.monthlyRevenue), mono: true },
-                        { label: 'Platform Commission', value: formatINR(data.stats.totalPlatformCommission), mono: true, accent: true },
-                      ].map((kpi) => (
-                        <div key={kpi.label} className="rounded-xl border border-slate-200 bg-white p-5">
-                          <p className="text-xs text-slate-500">{kpi.label}</p>
-                          <p
-                            className={`mt-1.5 text-2xl font-bold tabular-nums ${
-                              kpi.mono ? 'font-mono' : 'font-display'
-                            } ${kpi.accent ? 'text-[#EA580C]' : 'text-[#0F2342]'}`}
-                          >
-                            {kpi.value}
-                          </p>
+                    {!isSuperAdmin && (
+                      <SurfaceCard className="p-5">
+                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+                          <div className="space-y-2 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h2 className="font-display text-sm sm:text-base font-bold text-[#0F2342]">
+                                Area Manager Scope — {scopedCityName || 'Assigned City'}
+                              </h2>
+                              <StatusLabel status="Active" />
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-1.5 text-xs">
+                              <p className="text-slate-600">
+                                <span className="font-semibold text-[#0F2342]">Enabled:</span>{' '}
+                                {[
+                                  'Bookings & Provider Assignment',
+                                  'Cash Commission Collection',
+                                  'Review Moderation',
+                                  user.cityAdminProfile?.permissions.canApproveProviders ? 'Approve City Providers' : null,
+                                  user.cityAdminProfile?.permissions.canManagePricing ? 'Edit City Pricing' : null,
+                                  user.cityAdminProfile?.permissions.canManageComplaints ? 'Handle Complaints' : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </p>
+                              <p className="text-slate-600">
+                                <span className="font-semibold text-slate-500">Super Admin Only:</span>{' '}
+                                Other Cities · Master Catalog · Commission Rules · Global Payouts · Area Manager Accounts
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-4 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-200 pt-4 lg:pt-0 lg:pl-5">
+                            {(() => {
+                              const mgr = financeOverview?.managerSummaries[0];
+                              return (
+                                <>
+                                  <div>
+                                    <p className="text-[11px] text-slate-500">Earned ({mgr ? `${mgr.effectiveRate}%` : '—'})</p>
+                                    <p className="font-mono text-sm font-bold text-[#0F2342] tabular-nums">
+                                      {mgr ? formatINR(mgr.totalEarned) : '—'}
+                                    </p>
+                                  </div>
+                                  <div>
+                                    <p className="text-[11px] text-slate-500">Settled</p>
+                                    <p className="font-mono text-sm font-bold text-emerald-700 tabular-nums">
+                                      {mgr ? formatINR(mgr.totalSettled) : '—'}
+                                    </p>
+                                  </div>
+                                  <div>
+                                    <p className="text-[11px] text-slate-500">Remaining Payable</p>
+                                    <p className="font-mono text-sm font-bold text-[#EA580C] tabular-nums">
+                                      {mgr ? formatINR(mgr.remainingPayable) : '—'}
+                                    </p>
+                                  </div>
+                                  <Button variant="secondary" size="sm" onClick={() => setTab('finance')}>
+                                    Open Ledger
+                                  </Button>
+                                </>
+                              );
+                            })()}
+                          </div>
                         </div>
-                      ))}
-                    </div>
+                      </SurfaceCard>
+                    )}
 
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                      <button type="button" onClick={() => setTab('partners')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
-                        <p className="text-xs text-slate-500">Provider Approvals</p>
-                        <p className="mt-1 font-display text-xl font-bold text-[#0F2342] tabular-nums">{data.stats.pendingPartnerApprovals}</p>
-                      </button>
-                      <button type="button" onClick={() => setTab('invoices')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
-                        <p className="text-xs text-slate-500">Payments to Verify</p>
-                        <p className="mt-1 font-display text-xl font-bold text-[#0F2342] tabular-nums">{data.stats.pendingPayments}</p>
-                      </button>
-                      <button type="button" onClick={() => setTab('reviews')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
-                        <p className="text-xs text-slate-500">Reviews Pending</p>
-                        <p className="mt-1 font-display text-xl font-bold text-[#EA580C] tabular-nums">{data.stats.pendingReviews ?? 0}</p>
-                      </button>
-                      <button type="button" onClick={() => setTab('finance')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
-                        <p className="text-xs text-slate-500">Payout Requests</p>
-                        <p className="mt-1 font-display text-xl font-bold text-[#0F2342] tabular-nums">{data.stats.pendingPayoutRequests ?? 0}</p>
-                      </button>
-                      <button type="button" onClick={() => setTab('finance')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
-                        <p className="text-xs text-slate-500">Cash Commission Due</p>
-                        <p className="mt-1 font-mono text-lg font-bold text-amber-700 tabular-nums">{formatINR(data.stats.outstandingCashCollection ?? 0)}</p>
-                      </button>
-                      <button type="button" onClick={() => setTab('area_requests')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
-                        <p className="text-xs text-slate-500">Open Area Requests</p>
-                        <p className="mt-1 font-display text-xl font-bold text-[#0F2342] tabular-nums">{data.stats.openAreaRequests}</p>
-                      </button>
-                      <button type="button" onClick={() => setTab('complaints')} className="text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-[#EA580C]">
-                        <p className="text-xs text-slate-500">Open Complaints</p>
-                        <p className="mt-1 font-display text-xl font-bold text-[#0F2342] tabular-nums">{data.stats.openComplaints}</p>
-                      </button>
-                    </div>
-
-                    {/* City-wise Revenue Summary */}
-                    <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                      <div className="px-5 py-3.5 border-b border-slate-200">
-                        <h2 className="font-display text-base font-bold text-[#0F2342]">City-Wise Marketplace Performance</h2>
-                      </div>
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-sm">
-                          <thead className="bg-slate-50 text-xs text-slate-500">
-                            <tr>
-                              <th className="px-5 py-3 font-semibold">City</th>
-                              <th className="px-5 py-3 font-semibold">Bookings</th>
-                              <th className="px-5 py-3 font-semibold">Completed</th>
-                              <th className="px-5 py-3 font-semibold">Active Pros</th>
-                              <th className="px-5 py-3 font-semibold">Gross Revenue</th>
-                              <th className="px-5 py-3 font-semibold">Platform Comm.</th>
-                              <th className="px-5 py-3 font-semibold">Provider Share</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {data.cityRevenue.map((row) => (
-                              <tr key={row.cityId}>
-                                <td className="px-5 py-3 font-semibold text-[#0F2342]">{row.cityName}</td>
-                                <td className="px-5 py-3 font-mono tabular-nums">{row.bookingsCount}</td>
-                                <td className="px-5 py-3 font-mono tabular-nums">{row.completedBookings}</td>
-                                <td className="px-5 py-3 font-mono tabular-nums">{row.activeProviders}</td>
-                                <td className="px-5 py-3 font-mono tabular-nums">{formatINR(row.grossRevenue)}</td>
-                                <td className="px-5 py-3 font-mono tabular-nums text-[#EA580C]">{formatINR(row.platformCommission)}</td>
-                                <td className="px-5 py-3 font-mono tabular-nums text-emerald-700">{formatINR(row.providerEarnings)}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
+                    <AdminOverviewSection
+                      stats={data.stats}
+                      bookings={data.bookings}
+                      customers={data.customers}
+                      partners={data.partners}
+                      invoices={data.invoices}
+                      providerPayouts={data.providerPayouts}
+                      cityRevenue={data.cityRevenue}
+                      finance={financeOverview}
+                      financeLoading={financeLoading}
+                      financeError={financeError}
+                      onRetryFinance={loadFinanceOverview}
+                      onNavigate={(target) => setTab(target)}
+                      onOpenAssign={openAssignModal}
+                      onPartnerApproval={handlePartnerApproval}
+                      isSuperAdmin={isSuperAdmin}
+                    />
                   </div>
                 )}
 
                 {tab === 'cities' && isSuperAdmin && (
                   <div className="space-y-6">
-                    <form onSubmit={handleAddCity} className="rounded-xl border border-slate-200 bg-white p-5 flex flex-wrap items-end gap-3">
-                      <div className="flex-1 min-w-[220px]">
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">Add New Launch City (Assam)</label>
-                        <input
-                          required
-                          value={newCityName}
-                          onChange={(e) => setNewCityName(e.target.value)}
-                          placeholder="e.g. Silchar, Bongaigaon, Lakhimpur"
-                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                        />
-                      </div>
-                      <button type="submit" className="inline-flex items-center gap-1.5 rounded-lg bg-[#EA580C] px-4 py-2 text-sm font-semibold text-white hover:bg-[#C2410C]">
-                        <Plus className="h-4 w-4" />
-                        Add City
-                      </button>
-                    </form>
+                    <SurfaceCard className="p-5">
+                      <form onSubmit={handleAddCity} className="flex flex-wrap items-end gap-3">
+                        <FormField label="Add New Launch City (Assam)" htmlFor="new-city-name" className="flex-1 min-w-[220px]">
+                          <input
+                            id="new-city-name"
+                            required
+                            value={newCityName}
+                            onChange={(e) => setNewCityName(e.target.value)}
+                            placeholder="e.g. Silchar, Bongaigaon, Lakhimpur"
+                            className={inputClassName}
+                          />
+                        </FormField>
+                        <Button type="submit" variant="primary">
+                          <Plus className="h-4 w-4" aria-hidden="true" />
+                          Add City
+                        </Button>
+                      </form>
+                    </SurfaceCard>
 
                     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                      <div className="lg:col-span-5 rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
+                      <SurfaceCard className="lg:col-span-5 divide-y divide-slate-100 overflow-hidden" padded={false}>
                         {data.cities.map((c) => (
                           <div
                             key={c.id}
-                            className={`p-4 flex items-center justify-between gap-3 cursor-pointer ${
-                              selectedCityForArea === c.id ? 'bg-orange-50/50' : 'hover:bg-slate-50'
+                            className={`p-4 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                              selectedCityForArea === c.id ? 'bg-slate-50' : 'hover:bg-slate-50/70'
                             }`}
                             onClick={() => setSelectedCityForArea(c.id)}
                           >
                             <div>
                               <p className="font-semibold text-[#0F2342]">{c.name}</p>
-                              <p className="text-xs text-slate-500">
+                              <p className="text-xs text-slate-500 tabular-nums">
                                 {c.areas.length} service areas · {c.activeProvidersCount ?? 0} pros
                               </p>
                             </div>
-                            <button
-                              type="button"
+                            <Button
+                              variant={c.isActive ? 'secondary' : 'ghost'}
+                              size="sm"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleToggleCity(c);
                               }}
-                              className={`rounded-md px-2.5 py-1 text-xs font-semibold border ${
-                                c.isActive
-                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                                  : 'border-slate-300 bg-slate-100 text-slate-600'
-                              }`}
+                              className={c.isActive ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100' : 'border border-slate-300 bg-slate-100 text-slate-600'}
                             >
                               {c.isActive ? 'Active' : 'Paused'}
-                            </button>
+                            </Button>
                           </div>
                         ))}
-                      </div>
+                      </SurfaceCard>
 
-                      <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+                      <SurfaceCard className="lg:col-span-7 space-y-4">
                         <h3 className="font-display text-base font-bold text-[#0F2342]">
                           Service Areas &amp; Pincodes — {selectedCityObjForAreas?.name || ''}
                         </h3>
@@ -885,108 +1232,41 @@ export const AdminDashboard: React.FC<{
                             value={newAreaName}
                             onChange={(e) => setNewAreaName(e.target.value)}
                             placeholder="Area / Neighborhood name"
-                            className="sm:col-span-5 rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                            aria-label="Service area name"
+                            className={`${inputClassName} sm:col-span-5`}
                           />
                           <input
                             value={newAreaPincodes}
                             onChange={(e) => setNewAreaPincodes(e.target.value)}
                             placeholder="Pincodes (comma-separated)"
-                            className="sm:col-span-4 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                            aria-label="Service area pincodes"
+                            className={`${inputClassName} sm:col-span-4 font-mono`}
                           />
-                          <button type="submit" className="sm:col-span-3 rounded-lg bg-[#0F2342] px-3 py-2 text-xs font-semibold text-white hover:bg-[#17325C]">
+                          <Button type="submit" variant="navy" className="sm:col-span-3">
                             Add Area
-                          </button>
+                          </Button>
                         </form>
                         <div className="divide-y divide-slate-100">
                           {(selectedCityObjForAreas?.areas || []).map((a) => (
                             <div key={a.id} className="py-2.5 flex items-center justify-between text-sm">
                               <span className="font-medium text-[#0F2342]">{a.name}</span>
-                              <span className="font-mono text-xs text-slate-500">PIN: {a.pincodes.join(', ') || '—'}</span>
+                              <span className="font-mono text-xs text-slate-500 tabular-nums">PIN: {a.pincodes.join(', ') || '—'}</span>
                             </div>
                           ))}
                         </div>
-                      </div>
+                      </SurfaceCard>
                     </div>
                   </div>
                 )}
 
                 {tab === 'city_admins' && isSuperAdmin && (
-                  <div className="space-y-6">
-                    <form onSubmit={handleCreateCityAdmin} className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-                      <h2 className="font-display text-base font-bold text-[#0F2342]">Create City Admin</h2>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                        <input required value={caName} onChange={(e) => setCaName(e.target.value)} placeholder="Full name" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-                        <input required type="email" value={caEmail} onChange={(e) => setCaEmail(e.target.value)} placeholder="Email address" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-                        <input required value={caPhone} onChange={(e) => setCaPhone(e.target.value)} placeholder="Phone number" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-                        <input required type="password" minLength={8} value={caPassword} onChange={(e) => setCaPassword(e.target.value)} placeholder="Password (min 8 chars)" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-                        <select value={caCityId} onChange={(e) => setCaCityId(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">
-                          {data.cities.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                        </select>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-5 text-xs text-slate-700">
-                        <label className="flex items-center gap-2"><input type="checkbox" checked={caApprove} onChange={(e) => setCaApprove(e.target.checked)} /> Approve city providers</label>
-                        <label className="flex items-center gap-2"><input type="checkbox" checked={caPricing} onChange={(e) => setCaPricing(e.target.checked)} /> Edit city pricing</label>
-                        <label className="flex items-center gap-2"><input type="checkbox" checked={caComplaints} onChange={(e) => setCaComplaints(e.target.checked)} /> Handle city complaints</label>
-                      </div>
-                      <button type="submit" className="rounded-lg bg-[#EA580C] px-5 py-2 text-sm font-semibold text-white hover:bg-[#C2410C]">
-                        Create City Admin
-                      </button>
-                    </form>
-
-                    <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                      <table className="w-full text-left text-sm">
-                        <thead className="bg-slate-50 text-xs text-slate-500">
-                          <tr>
-                            <th className="px-5 py-3 font-semibold">Admin</th>
-                            <th className="px-5 py-3 font-semibold">City Scope</th>
-                            <th className="px-5 py-3 font-semibold">Permissions</th>
-                            <th className="px-5 py-3 font-semibold">Mgr Comm.</th>
-                            <th className="px-5 py-3 font-semibold">Status</th>
-                            <th className="px-5 py-3 font-semibold text-right">Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {data.cityAdmins.map((ca) => (
-                            <tr key={ca.id}>
-                              <td className="px-5 py-3">
-                                <div className="font-semibold text-[#0F2342]">{ca.fullName}</div>
-                                <div className="text-xs text-slate-500">{ca.email} · {ca.phone}</div>
-                              </td>
-                              <td className="px-5 py-3 font-medium text-[#0F2342]">{ca.cityName}</td>
-                              <td className="px-5 py-3 text-xs text-slate-600">
-                                {[
-                                  ca.permissions.canApproveProviders && 'Providers',
-                                  ca.permissions.canManagePricing && 'Pricing',
-                                  ca.permissions.canManageComplaints && 'Complaints',
-                                ].filter(Boolean).join(', ') || 'View/Assign'}
-                              </td>
-                              <td className="px-5 py-3 font-mono text-xs text-[#0F2342]">
-                                {ca.effectiveCommissionRate ?? ca.commissionRate ?? 0}%
-                              </td>
-                              <td className="px-5 py-3"><StatusLabel status={ca.isActive ? 'Active' : 'Void'} /></td>
-                              <td className="px-5 py-3 text-right space-x-2 whitespace-nowrap">
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleCityAdmin(ca)}
-                                  className="rounded border border-slate-300 px-2.5 py-1 text-xs font-semibold hover:bg-slate-50"
-                                >
-                                  {ca.isActive ? 'Pause' : 'Enable'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteCityAdmin(ca.id)}
-                                  className="rounded border border-rose-200 p-1.5 text-rose-700 hover:bg-rose-50"
-                                  aria-label="Remove City Admin"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
+                  <AdminCityAdminsTab
+                    cityAdmins={data.cityAdmins}
+                    cities={data.cities}
+                    onRefresh={loadData}
+                    onNotify={showNotice}
+                    onError={handleErrorMsg}
+                  />
                 )}
 
                 {tab === 'bookings' && (
@@ -1017,95 +1297,47 @@ export const AdminDashboard: React.FC<{
                   />
                 )}
 
-                {tab === 'customers' && (
-                  <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead className="bg-slate-50 text-xs text-slate-500">
-                        <tr>
-                          <th className="px-5 py-3 font-semibold">Name</th>
-                          <th className="px-5 py-3 font-semibold">Contact</th>
-                          <th className="px-5 py-3 font-semibold">Location</th>
-                          <th className="px-5 py-3 font-semibold">Joined</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {data.customers.map((c) => (
-                          <tr key={c.id}>
-                            <td className="px-5 py-3 font-semibold text-[#0F2342]">{c.fullName}</td>
-                            <td className="px-5 py-3 text-xs text-slate-600">{c.email}<br />{c.phone}</td>
-                            <td className="px-5 py-3 text-xs text-slate-600">
-                              {c.customerProfile?.city || '—'}
-                              {c.customerProfile?.isNriOrOutstation ? ' · Outstation/NRI' : ''}
-                            </td>
-                            <td className="px-5 py-3 font-mono text-xs text-slate-500">{formatDateShort(c.createdAt)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                {tab === 'customers' && <AdminCustomersTab customers={data.customers} />}
 
                 {tab === 'properties' && (
-                  <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead className="bg-slate-50 text-xs text-slate-500">
-                        <tr>
-                          <th className="px-5 py-3 font-semibold">Property</th>
-                          <th className="px-5 py-3 font-semibold">Owner</th>
-                          <th className="px-5 py-3 font-semibold">Type &amp; Size</th>
-                          <th className="px-5 py-3 font-semibold">City &amp; Address</th>
-                          <th className="px-5 py-3 font-semibold">Occupancy</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {data.properties.map((p) => (
-                          <tr key={p.id}>
-                            <td className="px-5 py-3 font-semibold text-[#0F2342]">{p.label}</td>
-                            <td className="px-5 py-3 text-slate-700">{p.customerName}</td>
-                            <td className="px-5 py-3 text-xs text-slate-600">{p.propertyType.replace('_', ' ')} · {p.areaSqft} sq ft</td>
-                            <td className="px-5 py-3 text-xs text-slate-600">
-                              <strong>{p.city}</strong> · {p.addressLine}, {p.serviceAreaName || p.locality} ({p.pincode})
-                            </td>
-                            <td className="px-5 py-3 text-xs text-slate-700">{p.occupancyStatus.replace('_', ' ')}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <AdminPropertiesTab properties={data.properties} cities={data.cities} />
                 )}
 
                 {tab === 'services' && isSuperAdmin && (
                   <div className="space-y-6">
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setEditingService({
-                            name: '',
-                            category: MARKETPLACE_CATEGORIES[0],
-                            summary: '',
-                            description: '',
-                            basePrice: 599,
-                            priceUnit: 'starting',
-                            pricingType: 'fixed',
-                            durationLabel: '2 hrs',
-                            isActive: true,
-                            sortOrder: data.services.length + 1,
-                          })
-                        }
-                        className="inline-flex items-center gap-2 rounded-lg bg-[#EA580C] px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-[#C2410C]"
-                      >
-                        <Plus className="h-4 w-4" />
-                        Add Service
-                      </button>
-                    </div>
-                    <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                      <table className="w-full text-left text-sm">
-                        <thead className="bg-slate-50 text-xs text-slate-500">
+                    <DataTableShell
+                      title="Master Service Catalog"
+                      description={`${data.services.length} configured service(s)`}
+                      toolbar={
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() =>
+                            setEditingService({
+                              name: '',
+                              category: MARKETPLACE_CATEGORIES[0],
+                              summary: '',
+                              description: '',
+                              basePrice: 599,
+                              priceUnit: 'starting',
+                              pricingType: 'fixed',
+                              durationLabel: '2 hrs',
+                              isActive: true,
+                              sortOrder: data.services.length + 1,
+                            })
+                          }
+                        >
+                          <Plus className="h-4 w-4" aria-hidden="true" />
+                          Add Service
+                        </Button>
+                      }
+                    >
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
                           <tr>
                             <th className="px-5 py-3 font-semibold">Service</th>
                             <th className="px-5 py-3 font-semibold">Category</th>
-                            <th className="px-5 py-3 font-semibold">Base Price</th>
+                            <th className="px-5 py-3 font-semibold text-right">Base Price</th>
                             <th className="px-5 py-3 font-semibold">Type</th>
                             <th className="px-5 py-3 font-semibold">Status</th>
                             <th className="px-5 py-3 font-semibold text-right">Edit</th>
@@ -1113,53 +1345,46 @@ export const AdminDashboard: React.FC<{
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                           {data.services.map((s) => (
-                            <tr key={s.id}>
+                            <tr key={s.id} className="hover:bg-slate-50/70">
                               <td className="px-5 py-3 font-semibold text-[#0F2342]">{s.name}</td>
-                              <td className="px-5 py-3 text-xs text-slate-600">{s.category}</td>
-                              <td className="px-5 py-3 font-mono tabular-nums">
-                                {formatINR(s.basePrice)} <span className="font-sans text-xs text-slate-400">{s.priceUnit}</span>
+                              <td className="px-5 py-3 text-slate-600">{s.category}</td>
+                              <td className="px-5 py-3 font-mono tabular-nums text-right text-[#0F2342]">
+                                {formatINR(s.basePrice)} <span className="font-sans text-slate-400">{s.priceUnit}</span>
                               </td>
-                              <td className="px-5 py-3 text-xs capitalize text-slate-600">{s.pricingType}</td>
+                              <td className="px-5 py-3 capitalize text-slate-600">{s.pricingType}</td>
                               <td className="px-5 py-3"><StatusLabel status={s.isActive ? 'Active' : 'Void'} /></td>
                               <td className="px-5 py-3 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => setEditingService(s)}
-                                  className="text-xs font-semibold text-[#EA580C] hover:underline"
-                                >
+                                <Button variant="ghost" size="sm" onClick={() => setEditingService(s)} className="text-[#EA580C]">
                                   Edit
-                                </button>
+                                </Button>
                               </td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
-                    </div>
+                    </DataTableShell>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                       {data.plans.map((p) => {
                         const draft = planDrafts[p.id] || { min: String(p.priceMin), max: String(p.priceMax), def: String(p.defaultMonthlyPrice) };
                         return (
-                          <div key={p.id} className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+                          <SurfaceCard key={p.id} className="space-y-4">
                             <h3 className="font-display text-base font-bold text-[#0F2342]">{p.name} Pricing</h3>
-                            <div className="grid grid-cols-3 gap-3 text-xs">
-                              <div>
-                                <label className="block text-slate-500 mb-1">Min (₹)</label>
-                                <input type="number" value={draft.min} onChange={(e) => setPlanDrafts((prev) => ({ ...prev, [p.id]: { ...draft, min: e.target.value } }))} className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono" />
-                              </div>
-                              <div>
-                                <label className="block text-slate-500 mb-1">Max (₹)</label>
-                                <input type="number" value={draft.max} onChange={(e) => setPlanDrafts((prev) => ({ ...prev, [p.id]: { ...draft, max: e.target.value } }))} className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono" />
-                              </div>
-                              <div>
-                                <label className="block text-slate-500 mb-1">Active Rate (₹)</label>
-                                <input type="number" value={draft.def} onChange={(e) => setPlanDrafts((prev) => ({ ...prev, [p.id]: { ...draft, def: e.target.value } }))} className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono" />
-                              </div>
+                            <div className="grid grid-cols-3 gap-3">
+                              <FormField label="Min (₹)" htmlFor={`plan-min-${p.id}`}>
+                                <input id={`plan-min-${p.id}`} type="number" value={draft.min} onChange={(e) => setPlanDrafts((prev) => ({ ...prev, [p.id]: { ...draft, min: e.target.value } }))} className={`${inputClassName} font-mono tabular-nums text-xs py-1.5`} />
+                              </FormField>
+                              <FormField label="Max (₹)" htmlFor={`plan-max-${p.id}`}>
+                                <input id={`plan-max-${p.id}`} type="number" value={draft.max} onChange={(e) => setPlanDrafts((prev) => ({ ...prev, [p.id]: { ...draft, max: e.target.value } }))} className={`${inputClassName} font-mono tabular-nums text-xs py-1.5`} />
+                              </FormField>
+                              <FormField label="Active Rate (₹)" htmlFor={`plan-def-${p.id}`}>
+                                <input id={`plan-def-${p.id}`} type="number" value={draft.def} onChange={(e) => setPlanDrafts((prev) => ({ ...prev, [p.id]: { ...draft, def: e.target.value } }))} className={`${inputClassName} font-mono tabular-nums text-xs py-1.5`} />
+                              </FormField>
                             </div>
-                            <button type="button" onClick={() => handleSavePlanPrice(p.id)} className="rounded-lg bg-[#0F2342] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#17325C]">
+                            <Button variant="navy" size="sm" onClick={() => handleSavePlanPrice(p.id)}>
                               Update Plan Price
-                            </button>
-                          </div>
+                            </Button>
+                          </SurfaceCard>
                         );
                       })}
                     </div>
@@ -1167,128 +1392,130 @@ export const AdminDashboard: React.FC<{
                 )}
 
                 {tab === 'city_pricing' && canManagePricing && (
-                  <div className="space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <p className="text-sm text-slate-600">Configure city-specific starting prices, fixed/quotation mode, and availability.</p>
+                  <DataTableShell
+                    title="City Service Pricing & Availability"
+                    description="Configure city-specific starting prices, fixed/quotation mode, and availability."
+                    toolbar={
                       <select
                         value={pricingCityId}
                         onChange={(e) => setPricingCityId(e.target.value)}
-                        className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-[#0F2342]"
+                        aria-label="Select city for pricing"
+                        className={`${selectClassName} py-1.5 text-xs w-auto`}
                       >
                         {data.cities.map((c) => (
                           <option key={c.id} value={c.id}>{c.name}</option>
                         ))}
                       </select>
-                    </div>
-                    <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                      <table className="w-full text-left text-sm">
-                        <thead className="bg-slate-50 text-xs text-slate-500">
-                          <tr>
-                            <th className="px-4 py-3 font-semibold">Service</th>
-                            <th className="px-4 py-3 font-semibold">Available</th>
-                            <th className="px-4 py-3 font-semibold">Mode</th>
-                            <th className="px-4 py-3 font-semibold">Starting Price (₹)</th>
-                            <th className="px-4 py-3 font-semibold text-right">Save</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {cityPricingRows.map((row) => {
-                            const key = `${row.cityId}:${row.serviceId}`;
-                            const draft = pricingDrafts[key] || {
-                              isAvailable: row.isAvailable,
-                              startingPrice: String(row.startingPrice),
-                              pricingType: row.pricingType,
-                            };
-                            return (
-                              <tr key={key}>
-                                <td className="px-4 py-3">
-                                  <div className="font-semibold text-[#0F2342]">{row.serviceName}</div>
-                                  <div className="text-[11px] text-slate-500">{row.category}</div>
-                                </td>
-                                <td className="px-4 py-3">
-                                  <input
-                                    type="checkbox"
-                                    checked={draft.isAvailable}
-                                    onChange={(e) =>
-                                      setPricingDrafts((prev) => ({
-                                        ...prev,
-                                        [key]: { ...draft, isAvailable: e.target.checked },
-                                      }))
-                                    }
-                                    className="h-4 w-4 rounded"
-                                  />
-                                </td>
-                                <td className="px-4 py-3">
-                                  <select
-                                    value={draft.pricingType}
-                                    onChange={(e) =>
-                                      setPricingDrafts((prev) => ({
-                                        ...prev,
-                                        [key]: { ...draft, pricingType: e.target.value as PricingType },
-                                      }))
-                                    }
-                                    className="rounded border border-slate-300 px-2 py-1 text-xs"
-                                  >
-                                    <option value="fixed">Fixed</option>
-                                    <option value="quotation">Quotation</option>
-                                  </select>
-                                </td>
-                                <td className="px-4 py-3">
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    value={draft.startingPrice}
-                                    onChange={(e) =>
-                                      setPricingDrafts((prev) => ({
-                                        ...prev,
-                                        [key]: { ...draft, startingPrice: e.target.value },
-                                      }))
-                                    }
-                                    className="w-24 rounded border border-slate-300 px-2 py-1 text-xs font-mono"
-                                  />
-                                </td>
-                                <td className="px-4 py-3 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleSaveCityPricing(row.cityId, row.serviceId)}
-                                    className="rounded bg-[#0F2342] px-3 py-1 text-xs font-semibold text-white hover:bg-[#17325C]"
-                                  >
-                                    Save
-                                  </button>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
+                    }
+                  >
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                        <tr>
+                          <th className="px-4 py-3 font-semibold">Service</th>
+                          <th className="px-4 py-3 font-semibold">Available</th>
+                          <th className="px-4 py-3 font-semibold">Mode</th>
+                          <th className="px-4 py-3 font-semibold">Starting Price (₹)</th>
+                          <th className="px-4 py-3 font-semibold text-right">Save</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {cityPricingRows.map((row) => {
+                          const key = `${row.cityId}:${row.serviceId}`;
+                          const draft = pricingDrafts[key] || {
+                            isAvailable: row.isAvailable,
+                            startingPrice: String(row.startingPrice),
+                            pricingType: row.pricingType,
+                          };
+                          return (
+                            <tr key={key} className="hover:bg-slate-50/70">
+                              <td className="px-4 py-3">
+                                <div className="font-semibold text-[#0F2342]">{row.serviceName}</div>
+                                <div className="text-[11px] text-slate-500">{row.category}</div>
+                              </td>
+                              <td className="px-4 py-3">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Available in city for ${row.serviceName}`}
+                                  checked={draft.isAvailable}
+                                  onChange={(e) =>
+                                    setPricingDrafts((prev) => ({
+                                      ...prev,
+                                      [key]: { ...draft, isAvailable: e.target.checked },
+                                    }))
+                                  }
+                                  className="h-4 w-4 rounded"
+                                />
+                              </td>
+                              <td className="px-4 py-3">
+                                <select
+                                  value={draft.pricingType}
+                                  aria-label={`Pricing mode for ${row.serviceName}`}
+                                  onChange={(e) =>
+                                    setPricingDrafts((prev) => ({
+                                      ...prev,
+                                      [key]: { ...draft, pricingType: e.target.value as PricingType },
+                                    }))
+                                  }
+                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs"
+                                >
+                                  <option value="fixed">Fixed Price</option>
+                                  <option value="minimum">Minimum / Starting</option>
+                                  <option value="quotation">Quotation</option>
+                                </select>
+                              </td>
+                              <td className="px-4 py-3">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  aria-label={`Starting price for ${row.serviceName}`}
+                                  value={draft.startingPrice}
+                                  onChange={(e) =>
+                                    setPricingDrafts((prev) => ({
+                                      ...prev,
+                                      [key]: { ...draft, startingPrice: e.target.value },
+                                    }))
+                                  }
+                                  className="w-24 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-mono tabular-nums"
+                                />
+                              </td>
+                              <td className="px-4 py-3 text-right">
+                                <Button variant="navy" size="sm" onClick={() => handleSaveCityPricing(row.cityId, row.serviceId)}>
+                                  Save
+                                </Button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </DataTableShell>
                 )}
 
                 {tab === 'subscriptions' && (
-                  <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead className="bg-slate-50 text-xs text-slate-500">
+                  <DataTableShell title="Customer Care Subscriptions" description={`${data.subscriptions.length} subscription(s)`}>
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
                         <tr>
                           <th className="px-5 py-3 font-semibold">Customer</th>
                           <th className="px-5 py-3 font-semibold">Plan &amp; Property</th>
-                          <th className="px-5 py-3 font-semibold">Fee</th>
+                          <th className="px-5 py-3 font-semibold text-right">Fee</th>
                           <th className="px-5 py-3 font-semibold">Status</th>
                           <th className="px-5 py-3 font-semibold text-right">Change</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {data.subscriptions.map((s) => (
-                          <tr key={s.id}>
+                          <tr key={s.id} className="hover:bg-slate-50/70">
                             <td className="px-5 py-3 font-semibold text-[#0F2342]">{s.customerName}</td>
-                            <td className="px-5 py-3 text-xs text-slate-600">{s.planName} · {s.propertyLabel}</td>
-                            <td className="px-5 py-3 font-mono tabular-nums">{formatINR(s.monthlyFee)}</td>
+                            <td className="px-5 py-3 text-slate-600">{s.planName} · {s.propertyLabel}</td>
+                            <td className="px-5 py-3 font-mono tabular-nums text-right text-[#0F2342]">{formatINR(s.monthlyFee)}</td>
                             <td className="px-5 py-3"><StatusLabel status={s.status} /></td>
                             <td className="px-5 py-3 text-right">
                               <select
                                 value={s.status}
+                                aria-label={`Subscription status for ${s.customerName}`}
                                 onChange={(e) => handleSubStatus(s.id, e.target.value as SubscriptionStatus)}
-                                className="rounded border border-slate-300 px-2 py-1 text-xs"
+                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs"
                               >
                                 <option value="Pending Payment">Pending Payment</option>
                                 <option value="Active">Active</option>
@@ -1300,19 +1527,19 @@ export const AdminDashboard: React.FC<{
                         ))}
                       </tbody>
                     </table>
-                  </div>
+                  </DataTableShell>
                 )}
 
                 {tab === 'inspections' && (
                   <div className="space-y-6">
                     {data.properties.length > 0 && (
-                      <div className="rounded-xl border border-slate-200 bg-white p-6">
+                      <SurfaceCard>
                         <h2 className="font-display text-base font-bold text-[#0F2342] mb-4">Create Inspection Report</h2>
                         <CreateInspectionForm
                           properties={data.properties}
                           onCreated={() => { showNotice('Inspection report published.'); loadData(); }}
                         />
-                      </div>
+                      </SurfaceCard>
                     )}
                     <div className="space-y-4">
                       {data.inspections.map((r) => <InspectionReportCard key={r.id} report={r} />)}
@@ -1330,151 +1557,117 @@ export const AdminDashboard: React.FC<{
                 )}
 
                 {tab === 'invoices' && (
-                  <div className="space-y-4">
-                    {data.invoices.map((inv) => (
-                      <div key={inv.id} className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-                        <div className="flex flex-wrap items-start justify-between gap-4">
-                          <div>
-                            <p className="font-mono text-xs text-slate-500">{inv.invoiceNumber} · Due {formatDateShort(inv.dueDate)}</p>
-                            <h3 className="font-semibold text-[#0F2342]">{inv.description}</h3>
-                            <p className="text-xs text-slate-500">Customer: {inv.customerName}{inv.cityName ? ` · ${inv.cityName}` : ''}</p>
-                          </div>
-                          <div className="text-right">
-                            <StatusLabel status={inv.status} />
-                            <p className="font-mono text-base font-bold text-[#0F2342] tabular-nums">{formatINR(inv.totalAmount)}</p>
-                          </div>
-                        </div>
-
-                        {inv.payments.length > 0 && (
-                          <div className="border-t border-slate-100 pt-3 space-y-2">
-                            {inv.payments.map((pay) => (
-                              <div key={pay.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-slate-50 p-3 text-xs">
-                                <div>
-                                  <span className="font-semibold text-[#0F2342]">
-                                    {pay.method === 'upi_manual' ? 'UPI' : 'Cash'} · {formatINR(pay.amount)}
-                                  </span>
-                                  <span className="mx-2 text-slate-300">|</span>
-                                  <span className="font-mono text-slate-700">Ref: {pay.utrOrReference}</span>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                  <StatusLabel status={pay.verificationStatus} />
-                                  {pay.verificationStatus === 'Pending Verification' && (
-                                    <>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleVerifyPayment(inv.id, pay.id, true)}
-                                        className="rounded bg-emerald-700 px-2.5 py-1 text-white font-semibold hover:bg-emerald-800"
-                                      >
-                                        Verify
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleVerifyPayment(inv.id, pay.id, false)}
-                                        className="rounded border border-rose-200 px-2.5 py-1 text-rose-700 font-semibold hover:bg-rose-50"
-                                      >
-                                        Reject
-                                      </button>
-                                    </>
-                                  )}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
+                  <AdminInvoicesTab
+                    invoices={data.invoices}
+                    onVerifyPayment={handleVerifyPayment}
+                  />
                 )}
 
                 {tab === 'commissions' && isSuperAdmin && (
                   <div className="space-y-6">
-                    <form onSubmit={handleAddCommissionRule} className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-                      <div>
-                        <h2 className="font-display text-base font-bold text-[#0F2342]">Platform Commission Rules</h2>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          Precedence order: Provider override &gt; City + Category &gt; Category &gt; City &gt; Active Global rule (fallback 80% provider / 20% platform). All new booking earnings use these rules rather than the legacy partner profile rate; existing completed earnings and payouts remain preserved.
-                        </p>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                        <select value={ruleScope} onChange={(e) => setRuleScope(e.target.value as CommissionScope)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">
-                          <option value="global">Global</option>
-                          <option value="city">City</option>
-                          <option value="category">Category (opt. City)</option>
-                          <option value="provider">Specific Provider</option>
-                        </select>
-                        {(ruleScope === 'city' || ruleScope === 'category') && (
-                          <select value={ruleCityId} onChange={(e) => setRuleCityId(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">
-                            <option value="">All cities</option>
-                            {data.cities.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                          </select>
-                        )}
-                        {ruleScope === 'category' && (
-                          <select value={ruleCategory} onChange={(e) => setRuleCategory(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">
-                            {MARKETPLACE_CATEGORIES.map((cat) => <option key={cat} value={cat}>{cat}</option>)}
-                          </select>
-                        )}
-                        {ruleScope === 'provider' && (
-                          <select value={ruleProviderId} onChange={(e) => setRuleProviderId(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">
-                            <option value="">Select provider...</option>
-                            {data.partners.map((p) => <option key={p.id} value={p.id}>{p.fullName}</option>)}
-                          </select>
-                        )}
-                        <input
-                          type="number"
-                          min={0}
-                          max={60}
-                          required
-                          value={rulePercent}
-                          onChange={(e) => setRulePercent(e.target.value)}
-                          placeholder="Platform %"
-                          className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
-                        />
-                        <input
-                          value={ruleLabel}
-                          onChange={(e) => setRuleLabel(e.target.value)}
-                          placeholder="Rule label (optional)"
-                          className="rounded-lg border border-slate-300 px-3 py-2 text-sm sm:col-span-2"
-                        />
-                      </div>
-                      <button type="submit" className="rounded-lg bg-[#EA580C] px-5 py-2 text-sm font-semibold text-white hover:bg-[#C2410C]">
-                        Save Commission Rule
-                      </button>
-                    </form>
+                    <SurfaceCard>
+                      <form onSubmit={handleAddCommissionRule} className="space-y-4">
+                        <div>
+                          <h2 className="font-display text-base font-bold text-[#0F2342]">Platform Commission Rules</h2>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Precedence order: Provider override &gt; City + Category &gt; Category &gt; City &gt; Active Global rule (fallback 80% provider / 20% platform). All new booking earnings use these rules rather than the legacy partner profile rate; existing completed earnings and payouts remain preserved.
+                          </p>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                          <FormField label="Scope" htmlFor="comm-scope">
+                            <select id="comm-scope" value={ruleScope} onChange={(e) => setRuleScope(e.target.value as CommissionScope)} className={selectClassName}>
+                              <option value="global">Global</option>
+                              <option value="city">City</option>
+                              <option value="category">Category (opt. City)</option>
+                              <option value="provider">Specific Provider</option>
+                            </select>
+                          </FormField>
+                          {(ruleScope === 'city' || ruleScope === 'category') && (
+                            <FormField label="City" htmlFor="comm-city">
+                              <select id="comm-city" value={ruleCityId} onChange={(e) => setRuleCityId(e.target.value)} className={selectClassName}>
+                                <option value="">All cities</option>
+                                {data.cities.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                              </select>
+                            </FormField>
+                          )}
+                          {ruleScope === 'category' && (
+                            <FormField label="Category" htmlFor="comm-cat">
+                              <select id="comm-cat" value={ruleCategory} onChange={(e) => setRuleCategory(e.target.value)} className={selectClassName}>
+                                {MARKETPLACE_CATEGORIES.map((cat) => <option key={cat} value={cat}>{cat}</option>)}
+                              </select>
+                            </FormField>
+                          )}
+                          {ruleScope === 'provider' && (
+                            <FormField label="Provider" htmlFor="comm-provider">
+                              <select id="comm-provider" value={ruleProviderId} onChange={(e) => setRuleProviderId(e.target.value)} className={selectClassName}>
+                                <option value="">Select provider...</option>
+                                {data.partners.map((p) => <option key={p.id} value={p.id}>{p.fullName}</option>)}
+                              </select>
+                            </FormField>
+                          )}
+                          <FormField label="Platform %" htmlFor="comm-percent" required>
+                            <input
+                              id="comm-percent"
+                              type="number"
+                              min={0}
+                              max={60}
+                              required
+                              value={rulePercent}
+                              onChange={(e) => setRulePercent(e.target.value)}
+                              placeholder="20"
+                              className={`${inputClassName} font-mono tabular-nums`}
+                            />
+                          </FormField>
+                          <FormField label="Rule Label" htmlFor="comm-label" className="sm:col-span-2">
+                            <input
+                              id="comm-label"
+                              value={ruleLabel}
+                              onChange={(e) => setRuleLabel(e.target.value)}
+                              placeholder="Optional description"
+                              className={inputClassName}
+                            />
+                          </FormField>
+                        </div>
+                        <Button type="submit" variant="primary">
+                          Save Commission Rule
+                        </Button>
+                      </form>
+                    </SurfaceCard>
 
-                    <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                      <table className="w-full text-left text-sm">
-                        <thead className="bg-slate-50 text-xs text-slate-500">
+                    <DataTableShell title="Active Commission Rules" description={`${data.commissionRules.length} configured rule(s)`}>
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
                           <tr>
                             <th className="px-5 py-3 font-semibold">Scope</th>
                             <th className="px-5 py-3 font-semibold">Target</th>
-                            <th className="px-5 py-3 font-semibold">Split (Platform / Provider)</th>
+                            <th className="px-5 py-3 font-semibold text-right">Split (Platform / Provider)</th>
                             <th className="px-5 py-3 font-semibold">Label</th>
                             <th className="px-5 py-3 font-semibold text-right">Remove</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                           {data.commissionRules.map((r) => (
-                            <tr key={r.id}>
-                              <td className="px-5 py-3 font-semibold uppercase text-xs text-[#0F2342]">{r.scope}</td>
-                              <td className="px-5 py-3 text-xs text-slate-600">
+                            <tr key={r.id} className="hover:bg-slate-50/70">
+                              <td className="px-5 py-3 font-semibold uppercase text-[#0F2342]">{r.scope}</td>
+                              <td className="px-5 py-3 text-slate-600">
                                 {[r.cityName, r.category, r.providerName].filter(Boolean).join(' · ') || 'All orders'}
                               </td>
-                              <td className="px-5 py-3 font-mono font-semibold tabular-nums">
+                              <td className="px-5 py-3 font-mono font-semibold tabular-nums text-right">
                                 <span className="text-[#EA580C]">{r.platformPercent}%</span> / <span className="text-emerald-700">{r.providerPercent}%</span>
                               </td>
-                              <td className="px-5 py-3 text-xs text-slate-700">{r.label}</td>
+                              <td className="px-5 py-3 text-slate-700">{r.label}</td>
                               <td className="px-5 py-3 text-right">
                                 {r.scope !== 'global' && (
-                                  <button type="button" onClick={() => handleDeleteCommissionRule(r.id)} className="text-xs font-semibold text-rose-700 hover:underline">
+                                  <Button variant="ghost" size="sm" onClick={() => handleDeleteCommissionRule(r.id)} className="text-rose-700 hover:bg-rose-50 hover:text-rose-800">
                                     Delete
-                                  </button>
+                                  </Button>
                                 )}
                               </td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
-                    </div>
+                    </DataTableShell>
                   </div>
                 )}
 
@@ -1484,7 +1677,10 @@ export const AdminDashboard: React.FC<{
                     partners={data.partners}
                     providerEarnings={data.providerEarnings}
                     providerPayouts={data.providerPayouts}
-                    onRefreshOverview={loadData}
+                    onRefreshOverview={() => {
+                      loadData();
+                      loadFinanceOverview();
+                    }}
                     onNotify={showNotice}
                     onError={handleErrorMsg}
                   />
@@ -1492,15 +1688,12 @@ export const AdminDashboard: React.FC<{
 
                 {tab === 'area_requests' && (
                   <div className="space-y-6">
-                    <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                      <div className="px-5 py-3.5 border-b border-slate-200 font-display text-sm font-bold text-[#0F2342]">
-                        Customer Service Area Expansion Requests
-                      </div>
+                    <DataTableShell title="Customer Service Area Expansion Requests" description={`${data.areaRequests.length} request(s)`}>
                       {data.areaRequests.length === 0 ? (
-                        <p className="p-5 text-sm text-slate-500">No expansion requests yet.</p>
+                        <p className="p-5 text-xs text-slate-500">No expansion requests yet.</p>
                       ) : (
-                        <table className="w-full text-left text-sm">
-                          <thead className="bg-slate-50 text-xs text-slate-500">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
                             <tr>
                               <th className="px-4 py-3 font-semibold">Requester</th>
                               <th className="px-4 py-3 font-semibold">City / Area</th>
@@ -1511,19 +1704,20 @@ export const AdminDashboard: React.FC<{
                           </thead>
                           <tbody className="divide-y divide-slate-100">
                             {data.areaRequests.map((r) => (
-                              <tr key={r.id}>
+                              <tr key={r.id} className="hover:bg-slate-50/70">
                                 <td className="px-4 py-3">
                                   <div className="font-semibold text-[#0F2342]">{r.requesterName}</div>
-                                  <div className="text-xs text-slate-500">{r.requesterPhone}</div>
+                                  <div className="font-mono text-slate-500">{r.requesterPhone}</div>
                                 </td>
-                                <td className="px-4 py-3 text-xs">{r.cityName} — {r.areaName}</td>
-                                <td className="px-4 py-3 text-xs">{r.serviceName}</td>
+                                <td className="px-4 py-3 text-slate-700">{r.cityName} — {r.areaName}</td>
+                                <td className="px-4 py-3 text-slate-700">{r.serviceName}</td>
                                 <td className="px-4 py-3"><StatusLabel status={r.status} /></td>
                                 <td className="px-4 py-3 text-right">
                                   <select
                                     value={r.status}
+                                    aria-label={`Triage status for ${r.areaName}`}
                                     onChange={(e) => handleAreaRequestStatus(r.id, e.target.value as ServiceAreaRequestStatus)}
-                                    className="rounded border border-slate-300 px-2 py-1 text-xs"
+                                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs"
                                   >
                                     <option value="Open">Open</option>
                                     <option value="Reviewed">Reviewed</option>
@@ -1535,11 +1729,11 @@ export const AdminDashboard: React.FC<{
                           </tbody>
                         </table>
                       )}
-                    </div>
+                    </DataTableShell>
 
                     {isSuperAdmin && (legacyProperties.length > 0 || legacyBookings.length > 0 || legacyPartners.length > 0) && (
                       <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-5 space-y-4">
-                        <h3 className="font-display text-sm font-bold text-amber-900">
+                        <h3 className="font-display text-sm font-bold text-amber-950">
                           Legacy Records Requiring Location Assignment
                         </h3>
                         {([
@@ -1557,25 +1751,21 @@ export const AdminDashboard: React.FC<{
                                 <select
                                   value={draft.cityId}
                                   onChange={(e) => setLegacyDrafts((prev) => ({ ...prev, [key]: { cityId: e.target.value, areaId: '' } }))}
-                                  className="rounded border border-slate-300 px-2 py-1"
+                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs"
                                 >
                                   {data.cities.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
                                 </select>
                                 <select
                                   value={draft.areaId}
                                   onChange={(e) => setLegacyDrafts((prev) => ({ ...prev, [key]: { ...draft, areaId: e.target.value } }))}
-                                  className="rounded border border-slate-300 px-2 py-1"
+                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs"
                                 >
                                   <option value="">Area (optional)</option>
                                   {(selectedC?.areas || []).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
                                 </select>
-                                <button
-                                  type="button"
-                                  onClick={() => handleAssignLegacyLocation(item.type, item.id)}
-                                  className="rounded bg-[#0F2342] px-3 py-1 font-semibold text-white"
-                                >
+                                <Button variant="navy" size="sm" onClick={() => handleAssignLegacyLocation(item.type, item.id)}>
                                   Assign
-                                </button>
+                                </Button>
                               </div>
                             </div>
                           );
@@ -1586,81 +1776,38 @@ export const AdminDashboard: React.FC<{
                 )}
 
                 {tab === 'complaints' && (
-                  <div className="space-y-3">
-                    {data.complaints.length === 0 ? (
-                      <EmptyState title="No complaints" description="Customer support tickets will appear here." />
-                    ) : (
-                      data.complaints.map((c) => (
-                        <div key={c.id} className="rounded-xl border border-slate-200 bg-white p-5 flex flex-wrap items-start justify-between gap-4">
-                          <div className="space-y-1 max-w-2xl">
-                            <div className="flex items-center gap-3">
-                              <h3 className="font-semibold text-[#0F2342]">{c.subject}</h3>
-                              <StatusLabel status={c.status} />
-                            </div>
-                            <p className="text-xs text-slate-500">
-                              {c.customerName} {c.cityName ? `· ${c.cityName}` : ''} {c.bookingCode ? `· ${c.bookingCode}` : ''} · {formatDateTimeShort(c.createdAt)}
-                            </p>
-                            <p className="text-sm text-slate-700">{c.description}</p>
-                            {c.adminResponse && (
-                              <p className="text-xs text-emerald-800 bg-emerald-50 rounded p-2"><strong>Response:</strong> {c.adminResponse}</p>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingComplaint(c);
-                              setCompStatus(c.status);
-                              setCompResp(c.adminResponse);
-                            }}
-                            className="rounded-lg bg-[#0F2342] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#17325C]"
-                          >
-                            Respond
-                          </button>
-                        </div>
-                      ))
-                    )}
-                  </div>
+                  <AdminComplaintsTab
+                    complaints={data.complaints}
+                    onRespond={(c) => {
+                      setEditingComplaint(c);
+                      setCompStatus(c.status);
+                      setCompResp(c.adminResponse);
+                    }}
+                  />
                 )}
 
-                {tab === 'logs' && (
-                  <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-50 text-slate-500">
-                        <tr>
-                          <th className="px-5 py-3 font-semibold">Timestamp</th>
-                          <th className="px-5 py-3 font-semibold">Admin</th>
-                          <th className="px-5 py-3 font-semibold">Action</th>
-                          <th className="px-5 py-3 font-semibold">Details</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {data.logs.map((l) => (
-                          <tr key={l.id}>
-                            <td className="px-5 py-3 font-mono text-slate-500 whitespace-nowrap">{formatDateTimeShort(l.createdAt)}</td>
-                            <td className="px-5 py-3 font-semibold text-[#0F2342]">{l.adminName}</td>
-                            <td className="px-5 py-3 font-mono text-[#EA580C]">{l.action}</td>
-                            <td className="px-5 py-3 text-slate-700">{l.details}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                {tab === 'website' && isSuperAdmin && (
+                  <AdminWebsiteTab onPublished={() => void onCatalogRefresh()} />
                 )}
+                {tab === 'otp_sms' && isSuperAdmin && (
+                  <AdminOtpSettingsTab onMaintenanceChanged={() => void onCatalogRefresh()} />
+                )}
+                {tab === 'operations' && (
+                  <AdminPhase3Panel isSuperAdmin={isSuperAdmin} />
+                )}
+                {tab === 'logs' && <AdminLogsTab logs={data.logs} />}
               </>
             )}
-          </main>
-        </div>
-      </div>
 
       {/* Assign Partner Modal with Smart Local Suggestions */}
       <Modal open={Boolean(assigningBooking)} onClose={() => setAssigningBooking(null)} title={`Assign Local Provider — ${assigningBooking?.bookingCode || ''}`}>
         <form onSubmit={handleAssignPartner} className="space-y-4">
           {assigningBooking && (
-            <p className="text-xs text-slate-600 rounded-lg bg-slate-50 border border-slate-200 p-3">
+            <NoticeBanner tone="info">
               <strong>{assigningBooking.serviceName}</strong> in{' '}
               <strong>{assigningBooking.serviceAreaName || assigningBooking.propertyLocality}, {assigningBooking.cityName}</strong>.
               Cross-city and unapproved-area assignments are strictly blocked on the server.
-            </p>
+            </NoticeBanner>
           )}
           {loadingSuggestions ? (
             <p className="text-xs text-slate-500">Finding matching local providers...</p>
@@ -1670,11 +1817,11 @@ export const AdminDashboard: React.FC<{
               {suggestions.map((sg) => (
                 <label
                   key={sg.providerId}
-                  className={`flex items-center justify-between gap-3 rounded-lg border p-3 text-xs cursor-pointer ${
-                    selectedPartnerId === String(sg.providerId) ? 'border-[#EA580C] bg-orange-50/40' : 'border-slate-200'
+                  className={`flex items-center justify-between gap-3 rounded-lg border p-3 text-xs cursor-pointer transition-colors ${
+                    selectedPartnerId === String(sg.providerId) ? 'border-[#EA580C] bg-orange-50/40' : 'border-slate-200 hover:bg-slate-50'
                   }`}
                 >
-                  <span className="flex items-center gap-2">
+                  <span className="flex items-center gap-2.5">
                     <input
                       type="radio"
                       name="suggestedProvider"
@@ -1684,26 +1831,26 @@ export const AdminDashboard: React.FC<{
                     <span>
                       <strong className="text-[#0F2342]">{sg.fullName}</strong> — {sg.primarySkill}
                       <span className="block text-slate-500">
-                        Areas: {sg.approvedAreaNames.join(', ')} · ★ {sg.ratingAvg || 'New'} · {sg.availabilityStatus}
+                        Areas: {sg.approvedAreaNames.join(', ')} · {sg.ratingAvg ? `${sg.ratingAvg}/5` : 'New'} · {sg.availabilityStatus}
                       </span>
                     </span>
                   </span>
-                  <span className="font-mono text-[#EA580C] font-semibold">Match {sg.matchScore}</span>
+                  <span className="font-mono text-[#EA580C] font-semibold tabular-nums shrink-0">Match {sg.matchScore}</span>
                 </label>
               ))}
             </div>
           ) : (
-            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3">
+            <NoticeBanner tone="warning">
               No auto-matched provider found for this exact service &amp; area. You may pick another approved provider from the same city below if eligible.
-            </p>
+            </NoticeBanner>
           )}
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">Or Select Approved Provider</label>
+          <FormField label="Or Select Approved Provider" htmlFor="assign-partner-select" required>
             <select
+              id="assign-partner-select"
               required
               value={selectedPartnerId}
               onChange={(e) => setSelectedPartnerId(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm"
+              className={selectClassName}
             >
               <option value="">Select provider...</option>
               {approvedPartners
@@ -1714,10 +1861,10 @@ export const AdminDashboard: React.FC<{
                   </option>
                 ))}
             </select>
-          </div>
-          <button type="submit" className="w-full rounded-lg bg-[#EA580C] py-2.5 text-sm font-semibold text-white hover:bg-[#C2410C]">
+          </FormField>
+          <Button type="submit" variant="primary" fullWidth size="lg">
             Confirm Assignment
-          </button>
+          </Button>
         </form>
       </Modal>
 
@@ -1726,51 +1873,44 @@ export const AdminDashboard: React.FC<{
         {editingService && (
           <form onSubmit={handleSaveService} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Service Name</label>
-                <input required value={editingService.name || ''} onChange={(e) => setEditingService({ ...editingService, name: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Category</label>
-                <select value={editingService.category || MARKETPLACE_CATEGORIES[0]} onChange={(e) => setEditingService({ ...editingService, category: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+              <FormField label="Service Name" htmlFor="srv-name" required>
+                <input id="srv-name" required value={editingService.name || ''} onChange={(e) => setEditingService({ ...editingService, name: e.target.value })} className={inputClassName} />
+              </FormField>
+              <FormField label="Category" htmlFor="srv-cat">
+                <select id="srv-cat" value={editingService.category || MARKETPLACE_CATEGORIES[0]} onChange={(e) => setEditingService({ ...editingService, category: e.target.value })} className={selectClassName}>
                   {MARKETPLACE_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
                 </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Base Price (₹)</label>
-                <input type="number" min={0} required value={editingService.basePrice ?? 0} onChange={(e) => setEditingService({ ...editingService, basePrice: Number(e.target.value) })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Pricing Mode</label>
-                <select value={editingService.pricingType || 'fixed'} onChange={(e) => setEditingService({ ...editingService, pricingType: e.target.value as PricingType })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
-                  <option value="fixed">Fixed</option>
-                  <option value="quotation">Quotation</option>
+              </FormField>
+              <FormField label="Base Price (₹)" htmlFor="srv-price" required>
+                <input id="srv-price" type="number" min={0} required value={editingService.basePrice ?? 0} onChange={(e) => setEditingService({ ...editingService, basePrice: Number(e.target.value) })} className={`${inputClassName} font-mono tabular-nums`} />
+              </FormField>
+              <FormField label="Pricing Mode" htmlFor="srv-mode">
+                <select id="srv-mode" value={editingService.pricingType || 'fixed'} onChange={(e) => setEditingService({ ...editingService, pricingType: e.target.value as PricingType })} className={selectClassName}>
+                  <option value="fixed">Fixed Price</option>
+                  <option value="minimum">Minimum / Starting Charge</option>
+                  <option value="quotation">Inspection Quotation</option>
                 </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Price Unit</label>
-                <input required value={editingService.priceUnit || ''} onChange={(e) => setEditingService({ ...editingService, priceUnit: e.target.value })} placeholder="per visit / starting / per sq ft" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Duration</label>
-                <input required value={editingService.durationLabel || ''} onChange={(e) => setEditingService({ ...editingService, durationLabel: e.target.value })} placeholder="1–2 hrs" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-              </div>
+              </FormField>
+              <FormField label="Price Unit" htmlFor="srv-unit" required>
+                <input id="srv-unit" required value={editingService.priceUnit || ''} onChange={(e) => setEditingService({ ...editingService, priceUnit: e.target.value })} placeholder="per visit / starting / per sq ft" className={inputClassName} />
+              </FormField>
+              <FormField label="Duration" htmlFor="srv-dur" required>
+                <input id="srv-dur" required value={editingService.durationLabel || ''} onChange={(e) => setEditingService({ ...editingService, durationLabel: e.target.value })} placeholder="1–2 hrs" className={inputClassName} />
+              </FormField>
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Short Summary</label>
-              <input required value={editingService.summary || ''} onChange={(e) => setEditingService({ ...editingService, summary: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Full Description</label>
-              <textarea rows={3} required value={editingService.description || ''} onChange={(e) => setEditingService({ ...editingService, description: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-            </div>
-            <label className="flex items-center gap-2 text-sm">
+            <FormField label="Short Summary" htmlFor="srv-summary" required>
+              <input id="srv-summary" required value={editingService.summary || ''} onChange={(e) => setEditingService({ ...editingService, summary: e.target.value })} className={inputClassName} />
+            </FormField>
+            <FormField label="Full Description" htmlFor="srv-desc" required>
+              <textarea id="srv-desc" rows={3} required value={editingService.description || ''} onChange={(e) => setEditingService({ ...editingService, description: e.target.value })} className={textareaClassName} />
+            </FormField>
+            <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
               <input type="checkbox" checked={editingService.isActive ?? true} onChange={(e) => setEditingService({ ...editingService, isActive: e.target.checked })} className="h-4 w-4 rounded" />
               Active (visible on customer marketplace)
             </label>
-            <button type="submit" className="w-full rounded-lg bg-[#EA580C] py-2.5 text-sm font-semibold text-white hover:bg-[#C2410C]">
+            <Button type="submit" variant="primary" fullWidth size="lg">
               Save Service
-            </button>
+            </Button>
           </form>
         )}
       </Modal>
@@ -1778,50 +1918,23 @@ export const AdminDashboard: React.FC<{
       {/* Respond Complaint Modal */}
       <Modal open={Boolean(editingComplaint)} onClose={() => setEditingComplaint(null)} title="Respond to Complaint">
         <form onSubmit={handleResolveComplaint} className="space-y-4">
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">Status</label>
-            <select value={compStatus} onChange={(e) => setCompStatus(e.target.value as ComplaintStatus)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+          <FormField label="Status" htmlFor="comp-status">
+            <select id="comp-status" value={compStatus} onChange={(e) => setCompStatus(e.target.value as ComplaintStatus)} className={selectClassName}>
               <option value="Open">Open</option>
               <option value="In Review">In Review</option>
               <option value="Resolved">Resolved</option>
               <option value="Closed">Closed</option>
             </select>
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">Admin Response</label>
-            <textarea rows={3} required value={compResp} onChange={(e) => setCompResp(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-          </div>
-          <button type="submit" className="w-full rounded-lg bg-[#0F2342] py-2.5 text-sm font-semibold text-white hover:bg-[#17325C]">
+          </FormField>
+          <FormField label="Admin Response" htmlFor="comp-resp" required>
+            <textarea id="comp-resp" rows={3} required value={compResp} onChange={(e) => setCompResp(e.target.value)} className={textareaClassName} />
+          </FormField>
+          <Button type="submit" variant="navy" fullWidth size="lg">
             Save Update
-          </button>
+          </Button>
         </form>
       </Modal>
 
-      {/* Mobile Bottom Nav */}
-      <nav className="lg:hidden fixed inset-x-0 bottom-0 z-30 flex items-center justify-around border-t border-slate-200 bg-white min-h-16 pb-[env(safe-area-inset-bottom)] px-1" aria-label="Admin quick navigation">
-        {([
-          { id: 'overview', label: 'Home', icon: LayoutDashboard },
-          { id: 'bookings', label: 'Bookings', icon: Briefcase },
-          { id: 'partners', label: 'Providers', icon: ShieldCheck },
-          { id: 'invoices', label: 'Invoices', icon: Receipt },
-          { id: 'finance', label: 'Finance', icon: IndianRupee },
-        ] as const).map((item) => {
-          const Icon = item.icon;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setTab(item.id)}
-              className={`flex flex-col items-center gap-0.5 px-2 py-1 text-[10px] font-semibold ${
-                tab === item.id ? 'text-[#EA580C]' : 'text-slate-500'
-              }`}
-            >
-              <Icon className="h-4 w-4" />
-              {item.label}
-            </button>
-          );
-        })}
-      </nav>
-    </div>
+    </DashboardShell>
   );
 };
