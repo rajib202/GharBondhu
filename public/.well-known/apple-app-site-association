@@ -1,0 +1,20 @@
+{
+  "applinks": {
+    "apps": [],
+    "details": [
+      {
+        "appID": "REPLACE_WITH_APPLE_TEAM_ID.com.gharbondhu.app",
+        "paths": [
+          "/customer/*",
+          "/partner/*",
+          "/admin/*",
+          "/city-admin/*",
+          "/login",
+          "/register",
+          "/provider/register",
+          "/portal/login"
+        ]
+      }
+    ]
+  }
+}

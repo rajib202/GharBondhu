@@ -78,6 +78,46 @@ async function bootstrap() {
   app.use(cookieParser());
   app.use(attachSession);
 
+  // Optional strict allowlisted CORS for Capacitor native WebView clients
+  const envCorsOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const allowedCorsOrigins = new Set<string>(envCorsOrigins);
+  if (process.env.ALLOW_CAPACITOR_ORIGINS === 'true') {
+    allowedCorsOrigins.add('https://localhost');
+    allowedCorsOrigins.add('capacitor://localhost');
+  }
+
+  if (allowedCorsOrigins.size > 0) {
+    app.use('/api', (req, res, next) => {
+      const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+      if (originHeader && allowedCorsOrigins.has(originHeader)) {
+        res.setHeader('Access-Control-Allow-Origin', originHeader);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Requested-With,Authorization');
+      }
+      if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+      }
+      return next();
+    });
+  }
+
+  // Lightweight mobile app version check endpoint
+  app.get('/api/app/version', (_req, res) => {
+    const latestVersion = (process.env.APP_LATEST_VERSION || '1.0.0').trim();
+    const minSupportedVersion = (process.env.APP_MIN_SUPPORTED_VERSION || '1.0.0').trim();
+    res.json({
+      appName: 'GharBondhu',
+      latestVersion,
+      minSupportedVersion,
+      forceUpdate: false,
+    });
+  });
+
   // API Routes with Origin / CSRF guard on cookie-authenticated mutations
   app.use('/api', verifyMutationOrigin);
   app.use('/api/auth', authRoutes);
@@ -126,6 +166,25 @@ ${urls
   .join('\n')}
 </urlset>`;
     res.type('application/xml').send(xml);
+  });
+
+  // Android App Links & iOS Universal Links verification files (application/json required)
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    const filePath = path.join(staticDir, '.well-known', 'assetlinks.json');
+    const fallbackPath = path.resolve(process.cwd(), 'public', '.well-known', 'assetlinks.json');
+    const target = fs.existsSync(filePath) ? filePath : fallbackPath;
+    if (!fs.existsSync(target)) return res.status(404).end();
+    res.type('application/json').setHeader('Cache-Control', 'public, max-age=3600');
+    return res.sendFile(target);
+  });
+
+  app.get('/.well-known/apple-app-site-association', (_req, res) => {
+    const filePath = path.join(staticDir, '.well-known', 'apple-app-site-association');
+    const fallbackPath = path.resolve(process.cwd(), 'public', '.well-known', 'apple-app-site-association');
+    const target = fs.existsSync(filePath) ? filePath : fallbackPath;
+    if (!fs.existsSync(target)) return res.status(404).end();
+    res.type('application/json').setHeader('Cache-Control', 'public, max-age=3600');
+    return res.sendFile(target);
   });
 
   // Unknown API route handler

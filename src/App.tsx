@@ -11,6 +11,13 @@ import { findNearestCity } from './shared/search.ts';
 import { applySiteTheme } from './shared/siteConfig.ts';
 import { I18nProvider } from './lib/i18n.tsx';
 import { OfflineIndicator } from './lib/pwa.tsx';
+import {
+  getCurrentPositionNative,
+  getStoredPushToken,
+  hideNativeSplashScreen,
+  initNativeShell,
+  syncNativePushTokenToServer,
+} from './lib/native.ts';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { AuthView, type CustomerAuthMode } from './components/AuthView.tsx';
 import { CustomerDashboard } from './components/CustomerDashboard.tsx';
@@ -219,43 +226,38 @@ export default function App() {
       } else {
         setCatalog(initialCat);
         // Automatic supported-city detection when no saved city exists (V3 §7.1)
-        if (typeof navigator !== 'undefined' && 'geolocation' in navigator && initialCat.cities.length > 0) {
-          navigator.geolocation.getCurrentPosition(
-            async (pos) => {
-              const nearest = findNearestCity(pos.coords.latitude, pos.coords.longitude, initialCat.cities);
-              if (!nearest) return;
-              if (nearest.distanceKm <= 120) {
-                const autoPref: LocationPreference = {
-                  country: nearest.city.country,
-                  stateId: nearest.city.stateId,
-                  stateName: nearest.city.stateName,
-                  cityId: nearest.city.id,
-                  cityName: nearest.city.name,
-                  serviceAreaId: null,
-                  serviceAreaName: null,
-                  pincode: nearest.city.areas[0]?.pincodes[0] || null,
-                };
-                setLocation(autoPref);
-                setGeoNotice('');
-                saveLocationPref(autoPref);
-                try {
-                  const params = new URLSearchParams({ cityId: String(nearest.city.id) });
-                  const scoped = await apiFetch<CatalogResponse>(`/api/catalog?${params.toString()}`);
-                  setCatalog(scoped);
-                } catch {
-                  // Keep initial catalog if refresh fails
-                }
-              } else {
-                setGeoNotice(
-                  `GharBondhu is not live right at your current location yet. Showing nearest supported city options—please select your city manually.`
-                );
+        if (initialCat.cities.length > 0) {
+          void getCurrentPositionNative().then(async (coords) => {
+            if (!coords) return;
+            const nearest = findNearestCity(coords.latitude, coords.longitude, initialCat.cities);
+            if (!nearest) return;
+            if (nearest.distanceKm <= 120) {
+              const autoPref: LocationPreference = {
+                country: nearest.city.country,
+                stateId: nearest.city.stateId,
+                stateName: nearest.city.stateName,
+                cityId: nearest.city.id,
+                cityName: nearest.city.name,
+                serviceAreaId: null,
+                serviceAreaName: null,
+                pincode: nearest.city.areas[0]?.pincodes[0] || null,
+              };
+              setLocation(autoPref);
+              setGeoNotice('');
+              saveLocationPref(autoPref);
+              try {
+                const params = new URLSearchParams({ cityId: String(nearest.city.id) });
+                const scoped = await apiFetch<CatalogResponse>(`/api/catalog?${params.toString()}`);
+                setCatalog(scoped);
+              } catch {
+                // Keep initial catalog if refresh fails
               }
-            },
-            () => {
-              // Permission denied or unavailable: keep manual selector cleanly
-            },
-            { timeout: 6000, maximumAge: 600_000 }
-          );
+            } else {
+              setGeoNotice(
+                `GharBondhu is not live right at your current location yet. Showing nearest supported city options—please select your city manually.`
+              );
+            }
+          });
         }
       }
       configureFirebaseClient(status.firebaseAuth?.clientConfig);
@@ -288,12 +290,47 @@ export default function App() {
       setLoadError(err instanceof Error ? err.message : 'Unable to reach GharBondhu server.');
     } finally {
       setLoading(false);
+      void hideNativeSplashScreen();
     }
   }, []);
 
   useEffect(() => {
     boot();
   }, [boot]);
+
+  useEffect(() => {
+    const handleRoutePath = (path: string) => {
+      const cleanPath = path.startsWith('/') ? path : `/${path}`;
+      const resolved = resolveRouteView(cleanPath.split('?')[0], userRef.current);
+      setView(resolved.view);
+      if (resolved.customerMode) setCustomerAuthMode(resolved.customerMode);
+      if (resolved.portalRole) setPortalRole(resolved.portalRole);
+      const nextUrl = resolved.redirectPath || cleanPath;
+      if (normalizePath(window.location.pathname) !== normalizePath(nextUrl.split('?')[0])) {
+        window.history.pushState({ view: resolved.view }, '', nextUrl);
+      }
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    };
+
+    return initNativeShell({
+      onDeepLink: handleRoutePath,
+      onNotificationRoute: handleRoutePath,
+      onAppResume: () => {
+        void loadCatalog(undefined).catch(() => {});
+      },
+      onTokenRegistered: (token) => {
+        if (userRef.current) {
+          void syncNativePushTokenToServer(token);
+        }
+      },
+    });
+  }, [loadCatalog]);
+
+  useEffect(() => {
+    if (user?.id) {
+      void syncNativePushTokenToServer();
+    }
+  }, [user?.id]);
 
   useEffect(() => {
     const handlePopState = (event: PopStateEvent) => {
@@ -372,8 +409,12 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    const pushToken = getStoredPushToken();
     await Promise.all([
-      apiFetch('/api/auth/logout', { method: 'POST', body: '{}' }).catch(() => {}),
+      apiFetch('/api/auth/logout', {
+        method: 'POST',
+        body: JSON.stringify(pushToken ? { pushToken } : {}),
+      }).catch(() => {}),
       signOutFirebaseClient(),
     ]);
     setUser(null);

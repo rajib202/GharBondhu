@@ -780,6 +780,17 @@ export async function cancelBookingWithPolicy(
   quote: CancellationQuote;
   ledgerEntries: RefundLedgerEntryRecord[];
   liabilityCreated?: CustomerCancellationLiabilityRecord | null;
+  event: {
+    bookingId: number;
+    cancelledByRole: SafeUser['role'];
+    cancellationType: 'customer_cancel' | 'admin_cancel';
+    reasonCode: string;
+    reasonLabel: string;
+    reasonText: string;
+    feeApplied: number;
+    refundAmount: number;
+    liabilityCreated: number;
+  };
 }> {
   const bk = await getBookingContext(bookingId);
   if (!bk) throw new AppError(404, 'Booking not found.');
@@ -1040,7 +1051,23 @@ export async function cancelBookingWithPolicy(
     directUserIds: [bk.customerId, ...(bk.assignedPartnerId ? [bk.assignedPartnerId] : [])],
   });
 
-  return { bookingStatus: 'Cancelled', quote, ledgerEntries, liabilityCreated };
+  return {
+    bookingStatus: 'Cancelled',
+    quote,
+    ledgerEntries,
+    liabilityCreated,
+    event: {
+      bookingId: bk.id,
+      cancelledByRole: actor.role,
+      cancellationType: actor.role === 'customer' ? 'customer_cancel' : 'admin_cancel',
+      reasonCode,
+      reasonLabel,
+      reasonText: cleanReason,
+      feeApplied: quote.cancellationFee,
+      refundAmount: quote.refundAmount,
+      liabilityCreated: liabilityAmt,
+    },
+  };
 }
 
 /**
@@ -1058,6 +1085,17 @@ export async function cancelBookingByProviderUnable(
   bookingStatus: 'Cancelled';
   refundAmount: number;
   reasonLabel: string;
+  event: {
+    bookingId: number;
+    cancelledByRole: 'partner';
+    cancellationType: 'provider_unable';
+    reasonCode: string;
+    reasonLabel: string;
+    reasonText: string;
+    feeApplied: 0;
+    refundAmount: number;
+    liabilityCreated: 0;
+  };
 }> {
   if (actor.role !== 'partner') {
     throw new AppError(403, 'Only the assigned service provider can submit a provider inability cancellation.');
@@ -1085,6 +1123,7 @@ export async function cancelBookingByProviderUnable(
       throw new AppError(409, 'Cancellation already processed for this booking.', 'DUPLICATE_CANCELLATION');
     }
     mem.cancelledBookingKeys.add(idempotencyBase);
+    mem.cancelledBookingKeys.add(`cancel-${bk.id}`);
     demoStore.updateBookingStatus(
       cancelStatusActor,
       bookingId,
@@ -1245,6 +1284,17 @@ export async function cancelBookingByProviderUnable(
     bookingStatus: 'Cancelled',
     refundAmount: paidAmount,
     reasonLabel: validated.reasonLabel,
+    event: {
+      bookingId: bk.id,
+      cancelledByRole: 'partner',
+      cancellationType: 'provider_unable',
+      reasonCode: validated.reasonCode,
+      reasonLabel: validated.reasonLabel,
+      reasonText: validated.reasonText,
+      feeApplied: 0,
+      refundAmount: paidAmount,
+      liabilityCreated: 0,
+    },
   };
 }
 

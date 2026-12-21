@@ -116,3 +116,88 @@
 .animate-panel-enter {
   animation: panelEnter 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
+
+/* Native Android / iOS safe-area & touch polish */
+.gb-safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.gb-safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.gb-safe-x {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+html.gb-native-app {
+  overscroll-behavior-y: none;
+  -webkit-tap-highlight-color: transparent;
+}
+html.gb-native-app body {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+html.gb-native-app button,
+html.gb-native-app a {
+  -webkit-touch-callout: none;
+}
+
+/* Hide scrollbars cleanly while keeping manual touch swipe / drag scrolling */
+.gb-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.gb-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Hide visible sliding bars across mobile web and Capacitor native app views
+ * while keeping vertical and horizontal scrolling fully functional. */
+@media (max-width: 767px) {
+  html,
+  body,
+  * {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  *::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+}
+html.gb-native-app,
+html.gb-native-app body,
+html.gb-native-app * {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+html.gb-native-app *::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* Responsive category carousel item widths (track has -mx-4 px-4 and gap: 8px):
+ * - 360–399px: 3 complete cards + ~30% preview of the 4th card
+ * - 400–639px (5+ items): 4 complete cards + ~30% preview of the 5th card
+ * - 400–639px (<=4 items): fill evenly with zero dead preview space
+ * - sm+ (640px+): grid for <=4 items, draggable carousel with preview for 5+ items
+ */
+.gb-cat-carousel-item {
+  flex: 0 0 calc((100% - 8px) / 3.3);
+  min-width: 0;
+}
+@media (min-width: 400px) {
+  .gb-cat-carousel-item--multi {
+    flex: 0 0 calc((100% - 16px) / 4.3);
+  }
+  .gb-cat-carousel-item--fit {
+    flex: 1 1 0%;
+  }
+}
+@media (min-width: 640px) {
+  .gb-cat-carousel-item--multi {
+    flex: 0 0 calc((100% - 48px) / 4.3);
+  }
+}

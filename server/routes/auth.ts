@@ -33,6 +33,7 @@ import {
   verifyBackendSmsOtp,
 } from '../services/smsOtpService.ts';
 import { dispatchMarketplaceEventEmails } from '../services/emailNotificationService.ts';
+import { deactivatePushTokenForUserId } from '../services/pushNotificationService.ts';
 import { translateDatabaseError } from '../utils/errors.ts';
 
 const router = Router();
@@ -754,22 +755,6 @@ router.post('/register', authRateLimiter, async (req: AuthRequest, res) => {
       : await demoStore.createSession(user.id, SESSION_TTL_MS);
 
     setSessionCookie(req, res, sid);
-
-    dispatchMarketplaceEventEmails({
-      eventType: 'provider_registered',
-      dedupSeed: `${user.id}`,
-      cityId: user.partnerProfile?.cityId ?? null,
-      subject: `New Provider Application: ${user.fullName}`,
-      lines: [
-        `Provider: ${user.fullName} (${user.phone})`,
-        `Primary Skill: ${user.partnerProfile?.primarySkill || parsed.data.primarySkill}`,
-        `Service Area: ${user.partnerProfile?.serviceArea || parsed.data.serviceArea}`,
-        `Verification Status: ${user.partnerProfile?.approvalStatus || 'pending'}`,
-      ],
-      ctaLabel: 'Review KYC & approve in the GharBondhu Admin Providers Console.',
-      directUserIds: [user.id],
-    });
-
     return res.status(201).json({ user, dataMode: getDataMode() });
   } catch (err) {
     return handleError(res, err);
@@ -829,6 +814,22 @@ router.post('/partner-register', authRateLimiter, async (req: AuthRequest, res) 
       : await demoStore.createSession(user.id, SESSION_TTL_MS);
 
     setSessionCookie(req, res, sid);
+
+    dispatchMarketplaceEventEmails({
+      eventType: 'provider_registered',
+      dedupSeed: `${user.id}`,
+      cityId: user.partnerProfile?.cityId ?? null,
+      subject: `New Provider Application: ${user.fullName}`,
+      lines: [
+        `Provider: ${user.fullName} (${user.phone})`,
+        `Primary Skill: ${user.partnerProfile?.primarySkill || parsed.data.primarySkill}`,
+        `Service Area: ${user.partnerProfile?.serviceArea || parsed.data.serviceArea}`,
+        `Verification Status: ${user.partnerProfile?.approvalStatus || 'pending'}`,
+      ],
+      ctaLabel: 'Review KYC & approve in the GharBondhu Admin Providers Console.',
+      directUserIds: [user.id],
+    });
+
     return res.status(201).json({ user, dataMode: getDataMode() });
   } catch (err) {
     return handleError(res, err);
@@ -837,6 +838,9 @@ router.post('/partner-register', authRateLimiter, async (req: AuthRequest, res) 
 
 router.post('/logout', async (req: AuthRequest, res) => {
   try {
+    if (req.user?.id && typeof req.body?.pushToken === 'string' && req.body.pushToken.trim()) {
+      await deactivatePushTokenForUserId(req.user.id, req.body.pushToken);
+    }
     if (req.sessionId) {
       if (mysqlStore) await mysqlStore.deleteSession(req.sessionId);
       else await demoStore.deleteSession(req.sessionId);

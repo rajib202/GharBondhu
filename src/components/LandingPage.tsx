@@ -1,11 +1,9 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
   CalendarCheck2,
   CheckCircle2,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   HelpCircle,
   Home,
   ShieldCheck,
@@ -34,8 +32,8 @@ import { PublicProviderProfileModal } from './PublicProviderProfileModal.tsx';
 import {
   BrandMark,
   Button,
+  CategoryCarousel,
   CategoryCardSkeleton,
-  CategoryTileCard,
   DemoModeNotice,
   ErrorBanner,
   MarketplaceEmptyState,
@@ -86,7 +84,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 }) => {
   const { t } = useI18n();
   const cms = siteConfig || catalog.siteConfig || DEFAULT_SITE_CONTENT;
-  const categoryCarouselRef = useRef<HTMLDivElement>(null);
 
   const [searchInput, setSearchInput] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
@@ -160,12 +157,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     setReqError('');
     setHelpSheetOpen(false);
     setRequestOpen(true);
-  };
-
-  const scrollCategories = (direction: 'left' | 'right') => {
-    const el = categoryCarouselRef.current;
-    if (!el) return;
-    el.scrollBy({ left: direction === 'left' ? -220 : 220, behavior: 'smooth' });
   };
 
   const handleSubmitSearch = (query: string, response: SearchSuggestionResponse | null) => {
@@ -413,15 +404,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         </div>
       </section>
 
-      {/* Visual Service Categories — ONE horizontal row on mobile with manual scroll arrows */}
-      <section id="categories" className="mx-auto max-w-7xl w-full px-4 sm:px-6 pt-7 pb-6 sm:py-12">
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 sm:gap-4">
-          <div>
-            <p className="text-xs font-semibold text-[#EA580C]" style={{ color: 'var(--gb-accent, #EA580C)' }}>
+      {/* Service Categories — 4 compact columns on mobile, preserving desktop layout */}
+      <section id="categories" className="mx-auto max-w-7xl w-full px-4 sm:px-6 pt-5 pb-5 sm:py-12">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2.5 sm:gap-4">
+          <div className="min-w-0">
+            <p className="text-[11px] sm:text-xs font-semibold text-[#EA580C]" style={{ color: 'var(--gb-accent, #EA580C)' }}>
               {t('cat.eyebrow')}
             </p>
             <h2
-              className="mt-1 font-display text-xl sm:text-3xl font-bold tracking-tight text-[#0F2342]"
+              className="mt-0.5 sm:mt-1 font-display text-lg sm:text-3xl font-bold tracking-tight text-[#0F2342] text-balance"
               style={{ color: 'var(--gb-primary, #0F2342)' }}
             >
               {t('cat.title')} {location?.cityName || 'Assam'}
@@ -432,7 +423,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               <select
                 value={maxPriceFilter}
                 onChange={(e) => setMaxPriceFilter(e.target.value)}
-                className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700"
+                className="min-h-[36px] sm:min-h-[40px] rounded-lg border border-slate-200 bg-white px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700"
                 aria-label="Filter by maximum price"
               >
                 <option value="">{t('cat.anyPrice')}</option>
@@ -444,57 +435,26 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 <button
                   type="button"
                   onClick={() => setSelectedCategory('ALL')}
-                  className="min-h-[40px] px-2 text-xs font-semibold text-[#EA580C] hover:underline whitespace-nowrap"
+                  className="min-h-[36px] sm:min-h-[40px] px-2 text-xs font-semibold text-[#EA580C] hover:underline whitespace-nowrap"
                   style={{ color: 'var(--gb-accent, #EA580C)' }}
                 >
                   {t('cat.clearFilter')}
                 </button>
               )}
             </div>
-            {/* Manual Carousel Arrows (visible on mobile where row scrolls horizontally) */}
-            <div className="flex sm:hidden items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => scrollCategories('left')}
-                aria-label="Scroll categories left"
-                className="h-9 w-9 inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 active:bg-slate-100"
-              >
-                <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() => scrollCategories('right')}
-                aria-label="Scroll categories right"
-                className="h-9 w-9 inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 active:bg-slate-100"
-              >
-                <ChevronRight className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
           </div>
         </div>
 
-        <div className="mt-4 sm:mt-6">
+        <div className="mt-3 sm:mt-6">
           {catalogLoading ? (
             <CategoryCardSkeleton count={4} />
           ) : (
-            <div
-              ref={categoryCarouselRef}
-              className="flex overflow-x-auto snap-x snap-mandatory gap-3 pb-2 -mx-4 px-4 sm:mx-0 sm:px-0 sm:pb-0 sm:grid sm:grid-cols-2 lg:grid-cols-4 sm:gap-4"
-            >
-              {orderedCategories.map((cat) => {
-                const active = selectedCategory === cat;
-                const count = catalog.services.filter((s) => s.category === cat).length;
-                return (
-                  <CategoryTileCard
-                    key={cat}
-                    category={cat}
-                    count={count}
-                    active={active}
-                    onClick={() => setSelectedCategory(active ? 'ALL' : cat)}
-                  />
-                );
-              })}
-            </div>
+            <CategoryCarousel
+              categories={orderedCategories}
+              getCount={(cat) => catalog.services.filter((s) => s.category === cat).length}
+              selectedCategory={selectedCategory}
+              onSelect={(cat) => setSelectedCategory(selectedCategory === cat ? 'ALL' : cat)}
+            />
           )}
         </div>
       </section>
@@ -573,7 +533,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           />
         ) : (
           <>
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-5">
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4 lg:gap-5">
               {visibleServices.map((svc) => (
                 <ServiceMarketplaceCard
                   key={svc.id}
@@ -675,7 +635,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
       {/* Active Cities Strip */}
       <section className="border-b border-slate-200 bg-[#F8FAFC]">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 py-3.5 flex items-center gap-2.5 overflow-x-auto">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 py-3.5 flex items-center gap-2.5 overflow-x-auto gb-no-scrollbar touch-pan-x">
           <span className="text-xs font-semibold text-slate-500 whitespace-nowrap shrink-0">
             {t('cities.active')}
           </span>

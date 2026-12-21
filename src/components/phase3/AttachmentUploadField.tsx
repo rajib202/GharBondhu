@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
-import { ImagePlus, Loader2, Trash2 } from 'lucide-react';
+import { Camera, ImagePlus, Loader2, Trash2 } from 'lucide-react';
+import { isNativeApp, pickNativePhoto, resolveApiUrl, resolveAssetUrl } from '../../lib/native.ts';
 import { ErrorBanner } from '../ui/index.ts';
 
 interface Props {
@@ -44,7 +45,8 @@ export function AttachmentUploadField({
     setProgress(0);
 
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload-photo');
+    xhr.open('POST', resolveApiUrl('/api/upload-photo'));
+    xhr.withCredentials = true;
     xhr.setRequestHeader('X-Requested-With', 'GharBondhu');
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable) {
@@ -85,7 +87,7 @@ export function AttachmentUploadField({
       {value ? (
         <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-2">
           <img
-            src={value}
+            src={resolveAssetUrl(value)}
             alt="Uploaded attachment preview"
             className="h-14 w-14 rounded-lg border border-slate-200 object-cover bg-white"
           />
@@ -130,6 +132,21 @@ export function AttachmentUploadField({
               </>
             )}
           </button>
+          {isNativeApp() && !uploading && (
+            <button
+              type="button"
+              disabled={disabled || uploading}
+              onClick={() => {
+                void pickNativePhoto('camera').then((file) => {
+                  if (file) handleFile(file);
+                });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-[#0F2342] transition hover:bg-slate-50 disabled:opacity-50"
+            >
+              <Camera className="h-3.5 w-3.5" />
+              Take Photo
+            </button>
+          )}
           {uploading && (
             <div className="h-1.5 w-32 overflow-hidden rounded-full bg-slate-200">
               <div

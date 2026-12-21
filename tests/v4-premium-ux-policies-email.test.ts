@@ -419,13 +419,13 @@ async function run() {
     assert.equal(proCancelEvent.feeApplied, 0, 'Customer must NEVER be charged a fee when provider cannot fulfil');
     assert.equal(proCancelEvent.refundAmount, 200, 'Customer verified advance must be 100% refunded');
 
-    // Duplicate cancel on already cancelled booking must fail cleanly
+    // Duplicate cancel on already cancelled booking must fail cleanly with 409 Conflict
     const dupCancel = await reqJson(baseUrl, `/api/customer/bookings/${createdBk.id}/cancel`, {
       method: 'POST',
       sid: sidCust1,
       body: { reasonCode: 'schedule_changed', reasonText: 'No longer needed' },
     });
-    assert.equal(dupCancel.status, 400);
+    assert.equal(dupCancel.status, 409);
 
     // 4. Unpaid Confirmed Booking Late Cancellation -> Customer Liability + Admin Waive
     const strictCancelRule = await reqJson(baseUrl, '/api/admin/cancellation-policies', {
@@ -465,7 +465,7 @@ async function run() {
     const unpaidBkId = (unpaidBkRes.json.booking as { id: number }).id;
 
     await reqJson(baseUrl, `/api/admin/bookings/${unpaidBkId}/assign`, {
-      method: 'PUT',
+      method: 'POST',
       sid: sidCity1,
       body: { partnerId: partner1.id },
     });

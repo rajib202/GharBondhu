@@ -77,6 +77,13 @@ import {
   updateAdminEmailSettings,
   updateUserNotificationPreferences,
 } from '../services/emailNotificationService.ts';
+import {
+  getPushNotificationLogs,
+  getPushNotificationStatus,
+  listUserPushDevices,
+  registerPushDeviceToken,
+  removePushDeviceToken,
+} from '../services/pushNotificationService.ts';
 import phase3Router from './phase3.ts';
 
 const router = Router();
@@ -2621,6 +2628,54 @@ router.get('/admin/email-logs', requireRole('admin'), async (req: AuthRequest, r
   try {
     const limit = req.query.limit ? Number(req.query.limit) : 100;
     const logs = await getEmailNotificationLogs(req.user!, limit);
+    res.json({ logs });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+// ---------- Native Push Notification Device Tokens & Delivery Audit ----------
+router.get('/notifications/devices', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const devices = await listUserPushDevices(req.user!);
+    res.json({ devices });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+router.post('/notifications/devices', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    // User ID and role are derived strictly from the authenticated server session.
+    const device = await registerPushDeviceToken(req.user!, req.body);
+    res.status(201).json({ device });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.delete('/notifications/devices', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const result = await removePushDeviceToken(req.user!, req.body);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.get('/admin/push-status', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const status = await getPushNotificationStatus(req.user!);
+    res.json({ status });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+router.get('/admin/push-logs', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const limit = req.query.limit ? Number(req.query.limit) : 100;
+    const logs = await getPushNotificationLogs(req.user!, limit);
     res.json({ logs });
   } catch (err) {
     fail(res, 500, err);

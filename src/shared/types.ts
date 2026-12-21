@@ -1651,3 +1651,66 @@ export interface ReferralSummary {
     createdAt: string;
   }>;
 }
+
+export type PushDevicePlatform = 'android' | 'ios' | 'web';
+
+export type PushNotificationEventKey =
+  | 'new_booking'
+  | 'booking_confirmed_assigned'
+  | 'customer_cancelled'
+  | 'provider_unable_cancelled'
+  | 'provider_job_update'
+  | 'provider_registered'
+  | 'refund_dispute_opened'
+  | 'payout_requested'
+  | 'payout_updated'
+  | 'payment_submitted'
+  | 'payment_verified'
+  | 'test';
+
+export interface PushDeviceRecord {
+  id: number;
+  userId: number;
+  platform: PushDevicePlatform;
+  tokenPreview: string;
+  deviceLabel: string | null;
+  appVersion: string | null;
+  status: 'active' | 'inactive' | 'invalid';
+  invalidReason: string | null;
+  registeredAt: string;
+  lastUsedAt: string;
+}
+
+export interface PushNotificationStatus {
+  fcmConfigured: boolean;
+  activeDevices: number;
+  androidActiveDevices: number;
+  iosActiveDevices: number;
+  invalidDevices: number;
+}
+
+export interface PushNotificationLogRecord {
+  id: number;
+  dedupKey: string | null;
+  recipientUserId: number | null;
+  recipientRole: string | null;
+  cityId: number | null;
+  deviceTokenId: number | null;
+  platform: string | null;
+  eventType: string;
+  title: string;
+  body: string;
+  route: string | null;
+  providerMessageId: string | null;
+  status:
+    | 'queued'
+    | 'sent'
+    | 'failed'
+    | 'invalid_token'
+    | 'skipped_unconfigured'
+    | 'skipped_disabled'
+    | 'skipped_no_device';
+  lastError: string | null;
+  createdAt: string;
+  sentAt: string | null;
+}

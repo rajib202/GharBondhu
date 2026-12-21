@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -9,6 +9,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { buildWhatsAppLink } from '../../lib/api.ts';
+import { isNativeApp, openExternalUrl, resolveAssetUrl } from '../../lib/native.ts';
 
 export const BrandMark: React.FC<{ tone?: 'light' | 'dark'; showIcon?: boolean; size?: 'sm' | 'md' }> = ({
   tone = 'dark',
@@ -65,13 +66,29 @@ export const SafeImage: React.FC<{
   className?: string;
   fallbackTitle?: string;
   loading?: 'lazy' | 'eager';
-}> = ({ src, alt, className = 'w-full h-full object-cover', fallbackTitle, loading = 'lazy' }) => {
+  fillContainer?: boolean;
+}> = ({
+  src,
+  alt,
+  className = 'w-full h-full object-cover',
+  fallbackTitle,
+  loading = 'lazy',
+  fillContainer = false,
+}) => {
   const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+    setLoaded(false);
+  }, [src]);
 
   if (!src || failed) {
     return (
       <div
-        className={`flex flex-col items-center justify-center bg-gradient-to-br from-[#0F2342] via-[#17325C] to-[#224478] text-white/90 ${className}`}
+        className={`flex flex-col items-center justify-center bg-gradient-to-br from-[#0F2342] via-[#17325C] to-[#224478] text-white/90 ${
+          fillContainer ? 'absolute inset-0 w-full h-full' : className
+        }`}
       >
         <Home className="h-8 w-8 text-[#EA580C] mb-2" aria-hidden="true" />
         {fallbackTitle && <span className="px-4 text-center text-xs font-medium tracking-wide">{fallbackTitle}</span>}
@@ -79,13 +96,36 @@ export const SafeImage: React.FC<{
     );
   }
 
+  if (fillContainer) {
+    return (
+      <>
+        {!loaded && (
+          <div className="absolute inset-0 gb-skeleton" aria-hidden="true" />
+        )}
+        <img
+          src={resolveAssetUrl(src)}
+          alt={alt}
+          loading={loading}
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onLoad={() => setLoaded(true)}
+          onError={() => setFailed(true)}
+          className={`absolute inset-0 w-full h-full object-cover object-center transition-opacity duration-150 ${
+            loaded ? 'opacity-100' : 'opacity-0'
+          } ${className}`}
+        />
+      </>
+    );
+  }
+
   return (
     <img
-      src={src}
+      src={resolveAssetUrl(src)}
       alt={alt}
       loading={loading}
       decoding="async"
       referrerPolicy="no-referrer"
+      onLoad={() => setLoaded(true)}
       onError={() => setFailed(true)}
       className={className}
     />
@@ -161,31 +201,76 @@ export const Modal: React.FC<{
   onClose: () => void;
   title: string;
   maxWidth?: string;
+  fixedHeightClass?: string;
+  bodyClassName?: string;
+  footer?: React.ReactNode;
   children: React.ReactNode;
-}> = ({ open, onClose, title, maxWidth = 'max-w-xl', children }) => {
+}> = ({
+  open,
+  onClose,
+  title,
+  maxWidth = 'max-w-xl',
+  fixedHeightClass = '',
+  bodyClassName = 'p-4 sm:p-6',
+  footer,
+  children,
+}) => {
+  useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open, onClose]);
+
   if (!open) return null;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#091529]/60 p-0 sm:p-4 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#091529]/60 p-0 sm:p-4 overflow-hidden overscroll-none"
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div
-        className={`w-full ${maxWidth} max-h-[92vh] overflow-y-auto rounded-t-2xl sm:rounded-xl bg-white shadow-xl animate-panel-enter`}
+        className={`flex flex-col w-full ${maxWidth} ${
+          fixedHeightClass || 'max-h-[92dvh] sm:max-h-[90vh]'
+        } overflow-hidden rounded-t-2xl sm:rounded-xl bg-white shadow-xl animate-panel-enter`}
       >
-        <div className="sticky top-0 z-10 flex items-center justify-between gap-4 border-b border-slate-200 bg-white px-6 py-4">
-          <h3 className="font-display text-lg font-bold text-[#0F2342]">{title}</h3>
+        <div className="shrink-0 flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 sm:px-6 py-3.5 sm:py-4">
+          <h3 className="font-display text-base sm:text-lg font-bold text-[#0F2342] truncate min-w-0">
+            {title}
+          </h3>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 shrink-0 transition-colors"
             aria-label="Close modal"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
-        <div className="p-6">{children}</div>
+
+        <div className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain ${bodyClassName}`}>
+          {children}
+        </div>
+
+        {footer && (
+          <div className="shrink-0 border-t border-slate-200 bg-white">
+            {footer}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -196,20 +281,29 @@ export const WhatsAppLink: React.FC<{
   message: string;
   label?: string;
   className?: string;
-}> = ({ phone, message, label = 'WhatsApp Support', className }) => (
-  <a
-    href={buildWhatsAppLink(phone, message)}
-    target="_blank"
-    rel="noopener noreferrer"
-    className={
-      className ||
-      'inline-flex items-center gap-2 rounded-lg border border-emerald-600/30 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0'
-    }
-  >
-    <MessageCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-    {label}
-  </a>
-);
+}> = ({ phone, message, label = 'WhatsApp Support', className }) => {
+  const href = buildWhatsAppLink(phone, message);
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(e) => {
+        if (isNativeApp()) {
+          e.preventDefault();
+          void openExternalUrl(href);
+        }
+      }}
+      className={
+        className ||
+        'inline-flex items-center gap-2 rounded-lg border border-emerald-600/30 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0'
+      }
+    >
+      <MessageCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      {label}
+    </a>
+  );
+};
 
 export const DemoModeNotice: React.FC<{ dataMode: 'live' | 'demo' }> = ({ dataMode }) => {
   if (dataMode !== 'demo') return null;

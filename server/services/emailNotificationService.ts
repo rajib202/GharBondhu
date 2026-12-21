@@ -13,6 +13,7 @@ import { HAS_SMTP_ENV, SMTP_ENV } from '../config.ts';
 import { demoStore, mysqlStore } from '../db/index.ts';
 import { AppError } from '../utils/errors.ts';
 import { decryptSecretValue, encryptSecretValue } from './smsOtpService.ts';
+import { dispatchMarketplacePushNotifications } from './pushNotificationService.ts';
 
 const DEFAULT_EVENTS: EmailNotificationEventsConfig = {
   new_booking: true,
@@ -835,14 +836,42 @@ export interface MarketplaceEmailEventInput {
   directUserIds?: number[];
 }
 
+function defaultRouteForEvent(eventType: EmailNotificationEventKey): string {
+  switch (eventType) {
+    case 'new_booking':
+    case 'booking_confirmed_assigned':
+    case 'customer_cancelled':
+    case 'provider_unable_cancelled':
+      return '/customer/bookings';
+    case 'refund_dispute_opened':
+    case 'payment_submitted':
+      return '/customer/invoices';
+    case 'provider_registered':
+    case 'payout_requested':
+      return '/admin';
+    default:
+      return '/';
+  }
+}
+
 /**
- * Triggers non-blocking email notifications routed strictly by role and city.
+ * Triggers non-blocking email AND native push notifications routed strictly by role and city.
  */
 export function dispatchMarketplaceEventEmails(input: MarketplaceEmailEventInput): void {
   setImmediate(() => {
     void dispatchMarketplaceEventEmailsNow(input).catch((err) => {
       console.error('[EmailDispatch] Background error:', err instanceof Error ? err.message : err);
     });
+  });
+  dispatchMarketplacePushNotifications({
+    eventType: input.eventType,
+    dedupSeed: input.dedupSeed,
+    cityId: input.cityId ?? null,
+    title: input.subject,
+    body: input.lines[0] || input.ctaLabel || input.subject,
+    route: defaultRouteForEvent(input.eventType),
+    includeAdmins: input.includeAdmins,
+    directUserIds: input.directUserIds,
   });
 }
 

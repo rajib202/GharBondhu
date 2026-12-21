@@ -269,7 +269,7 @@ export function FilterSegmentedControl<T extends string>({
     <div
       role="tablist"
       aria-label={ariaLabel}
-      className={`inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 overflow-x-auto max-w-full ${className}`}
+      className={`inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 overflow-x-auto gb-no-scrollbar touch-pan-x max-w-full ${className}`}
     >
       {options.map((opt) => {
         const active = value === opt.value;

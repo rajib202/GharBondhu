@@ -26,6 +26,7 @@ import {
   textareaClassName,
 } from '../ui/index.ts';
 import { AttachmentUploadField } from './AttachmentUploadField.tsx';
+import { isNativeApp, openExternalUrl, resolveApiUrl, resolveAssetUrl } from '../../lib/native.ts';
 
 const SLOTS = [
   '08:00 AM – 10:00 AM',
@@ -91,10 +92,10 @@ export function BookingActionsDrawer({
     setError('');
     try {
       const [mRes, rRes, qRes, dRes] = await Promise.all([
-        fetch(`/api/bookings/${bookingId}/messages`),
-        fetch(`/api/bookings/${bookingId}/reschedules`),
-        fetch(`/api/bookings/${bookingId}/cancellation-quote`),
-        fetch(`/api/disputes?bookingId=${bookingId}`),
+        fetch(resolveApiUrl(`/api/bookings/${bookingId}/messages`), { credentials: 'include' }),
+        fetch(resolveApiUrl(`/api/bookings/${bookingId}/reschedules`), { credentials: 'include' }),
+        fetch(resolveApiUrl(`/api/bookings/${bookingId}/cancellation-quote`), { credentials: 'include' }),
+        fetch(resolveApiUrl(`/api/disputes?bookingId=${bookingId}`), { credentials: 'include' }),
       ]);
       if (mRes.ok) setMessages(((await mRes.json()) as { messages: BookingMessageRecord[] }).messages || []);
       if (rRes.ok) setReschedules(((await rRes.json()) as { reschedules: BookingRescheduleRecord[] }).reschedules || []);
@@ -121,8 +122,9 @@ export function BookingActionsDrawer({
     setBusy(true);
     setError('');
     try {
-      const res = await fetch(`/api/bookings/${bookingId}/messages`, {
+      const res = await fetch(resolveApiUrl(`/api/bookings/${bookingId}/messages`), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ body: msgText, attachmentUrl: msgAttachmentUrl }),
       });
@@ -144,8 +146,9 @@ export function BookingActionsDrawer({
     setError('');
     setNotice('');
     try {
-      const res = await fetch(`/api/bookings/${bookingId}/reschedules`, {
+      const res = await fetch(resolveApiUrl(`/api/bookings/${bookingId}/reschedules`), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ newDate, newSlot, reason: rescheduleReason }),
       });
@@ -166,8 +169,9 @@ export function BookingActionsDrawer({
     setBusy(true);
     setError('');
     try {
-      const res = await fetch(`/api/reschedules/${requestId}/respond`, {
+      const res = await fetch(resolveApiUrl(`/api/reschedules/${requestId}/respond`), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ action }),
       });
@@ -188,8 +192,9 @@ export function BookingActionsDrawer({
     setBusy(true);
     setError('');
     try {
-      const res = await fetch(`/api/bookings/${bookingId}/cancel-with-policy`, {
+      const res = await fetch(resolveApiUrl(`/api/bookings/${bookingId}/cancel-with-policy`), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ reason: cancelReason }),
       });
@@ -211,8 +216,9 @@ export function BookingActionsDrawer({
     setError('');
     try {
       const absentParty = userRole === 'partner' ? 'customer' : 'partner';
-      const res = await fetch(`/api/bookings/${bookingId}/no-show`, {
+      const res = await fetch(resolveApiUrl(`/api/bookings/${bookingId}/no-show`), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ absentParty, description: noShowDesc, evidenceUrl: noShowEvidenceUrl }),
       });
@@ -233,8 +239,9 @@ export function BookingActionsDrawer({
     setBusy(true);
     setError('');
     try {
-      const res = await fetch(`/api/bookings/${bookingId}/disputes`, {
+      const res = await fetch(resolveApiUrl(`/api/bookings/${bookingId}/disputes`), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({
           disputeType,
@@ -261,8 +268,9 @@ export function BookingActionsDrawer({
     setBusy(true);
     setError('');
     try {
-      const res = await fetch(`/api/bookings/${bookingId}/apply-coupon`, {
+      const res = await fetch(resolveApiUrl(`/api/bookings/${bookingId}/apply-coupon`), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ code: couponCode }),
       });
@@ -339,13 +347,19 @@ export function BookingActionsDrawer({
                     <p>{m.body}</p>
                     {m.attachmentUrl && (
                       <a
-                        href={m.attachmentUrl}
+                        href={resolveAssetUrl(m.attachmentUrl)}
                         target="_blank"
                         rel="noopener noreferrer"
+                        onClick={(e) => {
+                          if (isNativeApp()) {
+                            e.preventDefault();
+                            void openExternalUrl(resolveAssetUrl(m.attachmentUrl!));
+                          }
+                        }}
                         className="mt-2 block overflow-hidden rounded-lg border border-black/10"
                       >
                         <img
-                          src={m.attachmentUrl}
+                          src={resolveAssetUrl(m.attachmentUrl)}
                           alt="Chat attachment"
                           className="max-h-40 w-full object-cover"
                         />
@@ -510,7 +524,18 @@ export function BookingActionsDrawer({
                     <p className="mt-1 text-xs text-slate-600">{d.reason}</p>
                     <p className="mt-1 text-xs">Requested: ₹{d.requestedAmount} · Approved: ₹{d.approvedAmount}</p>
                     {d.evidenceUrl && (
-                      <a href={d.evidenceUrl} target="_blank" rel="noopener noreferrer" className="mt-1 inline-block text-xs font-semibold text-[#0F2342] underline">
+                      <a
+                        href={resolveAssetUrl(d.evidenceUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => {
+                          if (isNativeApp()) {
+                            e.preventDefault();
+                            void openExternalUrl(resolveAssetUrl(d.evidenceUrl!));
+                          }
+                        }}
+                        className="mt-1 inline-block text-xs font-semibold text-[#0F2342] underline"
+                      >
                         View attached evidence
                       </a>
                     )}

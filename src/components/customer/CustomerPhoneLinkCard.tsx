@@ -7,6 +7,7 @@ import {
   startFirebasePhoneOtp,
   type PendingPhoneOtpSession,
 } from '../../lib/firebaseClient.ts';
+import { resolveApiUrl } from '../../lib/native.ts';
 import {
   Button,
   ErrorBanner,
@@ -80,8 +81,9 @@ export function CustomerPhoneLinkCard({ user, onUserUpdated }: Props) {
     setVerifying(true);
     try {
       const idToken = await confirmation.confirm(code);
-      const res = await fetch('/api/auth/firebase/link-phone', {
+      const res = await fetch(resolveApiUrl('/api/auth/firebase/link-phone'), {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           'X-Requested-With': 'GharBondhu',

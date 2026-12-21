@@ -1,3 +1,5 @@
+import { resolveApiUrl } from './native.ts';
+
 const BASE_HEADERS: Record<string, string> = {
   'X-Requested-With': 'GharBondhu',
 };
@@ -21,7 +23,7 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
     ...((options.headers as Record<string, string>) || {}),
   };
 
-  const res = await fetch(url, {
+  const res = await fetch(resolveApiUrl(url), {
     ...options,
     credentials: 'include',
     headers,

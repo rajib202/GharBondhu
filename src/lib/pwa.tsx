@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Download, WifiOff, X } from 'lucide-react';
+import { getNativeNetworkStatus, isNativeApp, subscribeNativeNetworkStatus } from './native.ts';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -60,13 +61,16 @@ export function usePWAInstall() {
 export function useOnlineStatus() {
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   useEffect(() => {
-    const on = () => setIsOnline(true);
-    const off = () => setIsOnline(false);
-    window.addEventListener('online', on);
-    window.addEventListener('offline', off);
+    let active = true;
+    void getNativeNetworkStatus().then((connected) => {
+      if (active) setIsOnline(connected);
+    });
+    const unsubscribe = subscribeNativeNetworkStatus((connected) => {
+      if (active) setIsOnline(connected);
+    });
     return () => {
-      window.removeEventListener('online', on);
-      window.removeEventListener('offline', off);
+      active = false;
+      unsubscribe();
     };
   }, []);
   return isOnline;
@@ -76,7 +80,7 @@ export const PWAInstallButton: React.FC<{ variant?: 'light' | 'dark' | 'inline' 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  if (isInstalled) return null;
+  if (isInstalled || isNativeApp()) return null;
 
   const btnClasses =
     variant === 'dark'

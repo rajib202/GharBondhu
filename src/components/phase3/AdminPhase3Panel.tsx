@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { apiFetch } from '../../lib/api.ts';
+import { isNativeApp, openExternalUrl, resolveAssetUrl } from '../../lib/native.ts';
 import type {
   CancellationPolicyRule,
   CityRecord,
@@ -533,7 +534,18 @@ export function AdminPhase3Panel({ isSuperAdmin, cities = [], services = [] }: P
                   <p className="text-slate-600">
                     Type: {d.docType} · Expiry: {d.expiryDate || 'None'} · Status: <strong>{d.verificationStatus}</strong> · Alert: <strong>{d.alertLevel}</strong>
                     {d.documentUrl && (
-                      <a href={d.documentUrl} target="_blank" rel="noopener noreferrer" className="ml-2 font-semibold text-[#0F2342] underline">
+                      <a
+                        href={resolveAssetUrl(d.documentUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => {
+                          if (isNativeApp()) {
+                            e.preventDefault();
+                            void openExternalUrl(resolveAssetUrl(d.documentUrl!));
+                          }
+                        }}
+                        className="ml-2 font-semibold text-[#0F2342] underline"
+                      >
                         View file
                       </a>
                     )}

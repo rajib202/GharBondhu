@@ -14,6 +14,11 @@ export const CUSTOMER_CANCELLATION_REASONS: CancellationReasonOption[] = [
     description: 'I will not be available at the selected date or time slot.',
   },
   {
+    code: 'travel_or_unavailable',
+    label: 'Urgent travel / unavailable',
+    description: 'Unexpected travel or emergency makes me unavailable for this booking.',
+  },
+  {
     code: 'booked_by_mistake',
     label: 'Booked by mistake or wrong service',
     description: 'Selected the wrong service, property, or duplicate booking.',
@@ -66,6 +71,11 @@ export const PROVIDER_INABILITY_REASONS: CancellationReasonOption[] = [
     code: 'tools_or_parts_unavailable',
     label: 'Required specialized tools or spare parts unavailable',
     description: 'Cannot complete the scope without unavailable equipment.',
+  },
+  {
+    code: 'equipment_breakdown',
+    label: 'Equipment or tool breakdown',
+    description: 'Essential diagnostic or repair equipment broke down before arrival.',
   },
   {
     code: 'out_of_scope_safety',

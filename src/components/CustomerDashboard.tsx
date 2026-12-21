@@ -82,7 +82,7 @@ import {
   BookingStepSkeleton,
   BookingsListSkeleton,
   Button,
-  CategoryTileCard,
+  CategoryCarousel,
   CustomerDashboardSkeleton,
   DashboardShell,
   EmptyState,
@@ -254,12 +254,8 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     cityId: number;
     services: ServiceRecord[];
   } | null>(null);
-  const [bookDate, setBookDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 2);
-    return d.toISOString().slice(0, 10);
-  });
-  const [bookSlot, setBookSlot] = useState('10:00 AM – 12:00 PM');
+  const [bookDate, setBookDate] = useState('');
+  const [bookSlot, setBookSlot] = useState('');
   const [liveSlots, setLiveSlots] = useState<Array<{
     slot: string;
     available: boolean;
@@ -275,7 +271,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [bookPartsExpectation, setBookPartsExpectation] = useState<PartsExpectation>('unsure');
   const [bookKnownPart, setBookKnownPart] = useState('');
   const [bookReqPhoto, setBookReqPhoto] = useState<string | null>(null);
-  const [selectedPayMethod, setSelectedPayMethod] = useState<'upi_manual' | 'cash'>('cash');
+  const [selectedPayMethod, setSelectedPayMethod] = useState<'upi_manual' | 'cash' | ''>('');
   const [advanceUtrRef, setAdvanceUtrRef] = useState('');
   const [payFullNow, setPayFullNow] = useState(false);
   const [paymentPreview, setPaymentPreview] = useState<BookingPaymentPreview | null>(null);
@@ -338,18 +334,20 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
       setData(res);
       setLiabilities(liabRes.liabilities || []);
       if (prefRes.preferences) setNotifPrefs(prefRes.preferences);
-      if (res.properties.length && !bookPropId) setBookPropId(String(res.properties[0].id));
       if (res.properties.length && !subPropId) setSubPropId(String(res.properties[0].id));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load dashboard data.');
     } finally {
       setLoading(false);
     }
-  }, [bookPropId, subPropId]);
+  }, [subPropId]);
 
   useEffect(() => {
     if (initialServiceId) {
       setBookServiceId(String(initialServiceId));
+      setSelectedPayMethod('');
+      setAdvanceUtrRef('');
+      setPayFullNow(false);
       setBookingStep(2);
       setTab('book');
     }
@@ -400,7 +398,13 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   }, [selectedBookingCityId, selectedBookingAreaId, location?.cityId]);
 
   useEffect(() => {
-    if (!bookDate) return;
+    if (!bookDate) {
+      setLiveSlots([]);
+      setLiveSlotsLoading(false);
+      setLiveSlotsError('');
+      setLiveSlotsProviderCount(0);
+      return;
+    }
     let cancelled = false;
     setLiveSlotsLoading(true);
     setLiveSlotsError('');
@@ -418,12 +422,11 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
         setLiveSlots(res.slots || []);
         setLiveSlotsMode(res.mode);
         setLiveSlotsProviderCount(res.providerCount || 0);
-        // Keep chosen slot only if still valid & available; otherwise nudge to first open slot
-        const matching = (res.slots || []).find((s) => s.slot === bookSlot);
-        if (!matching || !matching.available) {
-          const firstOpen = (res.slots || []).find((s) => s.available);
-          if (firstOpen && !matching) {
-            setBookSlot(firstOpen.slot);
+        // Never auto-select a slot; clear only if the user's chosen slot became unavailable
+        if (bookSlot) {
+          const matching = (res.slots || []).find((s) => s.slot === bookSlot);
+          if (!matching || !matching.available) {
+            setBookSlot('');
           }
         }
       })
@@ -457,6 +460,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   useEffect(() => {
     if (!bookServiceId) {
       setPaymentPreview(null);
+      setSelectedPayMethod('');
       return;
     }
     let cancelled = false;
@@ -470,9 +474,16 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
       .then((res) => {
         if (cancelled) return;
         setPaymentPreview(res.preview);
-        if (res.preview.advanceCompulsory || !res.preview.payOnSiteAllowed) {
-          setSelectedPayMethod('upi_manual');
-        }
+        // Never auto-select a payment method; clear current choice if policy disallows it
+        setSelectedPayMethod((prev) => {
+          if ((res.preview.advanceCompulsory || !res.preview.payOnSiteAllowed) && prev === 'cash') {
+            return '';
+          }
+          if (!res.preview.upiManualAllowed && prev === 'upi_manual') {
+            return '';
+          }
+          return prev;
+        });
       })
       .catch(() => {
         if (!cancelled) setPaymentPreview(null);
@@ -593,11 +604,23 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
 
   const handleCreateBooking = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!bookServiceId || !bookPropId) {
-      setError('Please select both a service and a saved property.');
+    if (!bookServiceId) {
+      setError('Please select a service before continuing.');
       return;
     }
-    if (paymentPreview?.advanceCompulsory && !advanceUtrRef.trim()) {
+    if (!bookPropId) {
+      setError('Please select a saved property for this booking.');
+      return;
+    }
+    if (!bookDate || !bookSlot) {
+      setError('Please choose both a preferred date and an available time slot.');
+      return;
+    }
+    if (!selectedPayMethod) {
+      setError('Please select a payment option before confirming your booking.');
+      return;
+    }
+    if (paymentPreview?.advanceCompulsory && (selectedPayMethod !== 'upi_manual' || !advanceUtrRef.trim())) {
       setError(
         `Advance payment of ${formatINR(paymentPreview.minimumAdvanceAmount)} via UPI is required before confirming this booking.`
       );
@@ -629,6 +652,13 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
         }),
       });
       setConfirmedBooking(res.booking);
+      setBookServiceId('');
+      setBookPropId('');
+      setBookDate('');
+      setBookSlot('');
+      setSelectedPayMethod('');
+      setPaymentPreview(null);
+      setLiveSlots([]);
       setBookNotes('');
       setBookProblem('');
       setBookPartsExpectation('unsure');
@@ -1326,22 +1356,17 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                       onClearSearch={() => setBookingServiceQuery('')}
                     />
 
-                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                      {MARKETPLACE_CATEGORIES.map((cat) => (
-                        <CategoryTileCard
-                          key={cat}
-                          category={cat}
-                          count={catalog.services.filter((s) => s.category === cat).length}
-                          active={false}
-                          onClick={() => {
-                            setBookingCategoryFilter(cat);
-                            setConfirmedBooking(null);
-                            setBookingStep(1);
-                            setTab('book');
-                          }}
-                        />
-                      ))}
-                    </div>
+                    <CategoryCarousel
+                      categories={MARKETPLACE_CATEGORIES}
+                      getCount={(cat) => catalog.services.filter((s) => s.category === cat).length}
+                      selectedCategory="ALL"
+                      onSelect={(cat) => {
+                        setBookingCategoryFilter(cat);
+                        setConfirmedBooking(null);
+                        setBookingStep(1);
+                        setTab('book');
+                      }}
+                    />
                   </SurfaceCard>
 
                   {/* All Overview KPIs Interactive */}
@@ -1694,11 +1719,13 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                 style={{ width: `${(bookingStep / 4) * 100}%` }}
                               />
                             </div>
-                            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                            <div className="flex items-center gap-2 overflow-x-auto gb-no-scrollbar touch-pan-x pb-0.5">
                               {steps.map((st) => {
                                 const active = bookingStep === st.num;
                                 const done = bookingStep > st.num;
-                                const canJump = st.num < bookingStep || (st.num === 2 && Boolean(selectedService));
+                                const canJump =
+                                  st.num < bookingStep ||
+                                  (st.num === 2 && Boolean(selectedService) && selectedService?.isAvailableInCity !== false);
                                 return (
                                   <button
                                     key={st.num}
@@ -1728,7 +1755,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                       {/* Step 1: Choose Service (never auto-selected unless deep-linked) */}
                       {bookingStep === 1 && (
                         <div className="space-y-4">
-                          <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                          <div className="flex items-center gap-2 overflow-x-auto gb-no-scrollbar touch-pan-x pb-0.5">
                             <button
                               type="button"
                               onClick={() => setBookingCategoryFilter('ALL')}
@@ -1810,8 +1837,14 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                         type="button"
                                         disabled={!avail}
                                         onClick={() => {
-                                          setBookServiceId(String(s.id));
-                                          setBookProviderId('');
+                                          const nextId = String(s.id);
+                                          if (nextId !== bookServiceId) {
+                                            setBookServiceId(nextId);
+                                            setBookProviderId('');
+                                            setSelectedPayMethod('');
+                                            setAdvanceUtrRef('');
+                                            setPayFullNow(false);
+                                          }
                                         }}
                                         className={`min-h-[48px] rounded-xl border p-4 text-left transition-colors disabled:opacity-50 ${
                                           selected
@@ -1866,6 +1899,11 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                 + Add Property
                               </Button>
                             </div>
+                            {!bookPropId && (
+                              <p className="text-xs font-medium text-slate-500">
+                                Select a saved property to continue.
+                              </p>
+                            )}
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                               {data.properties.map((p) => {
                                 const selected = String(p.id) === bookPropId;
@@ -1913,7 +1951,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                 className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-mono text-[#0F2342]"
                               />
                             </div>
-                            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                            <div className="flex items-center gap-2 overflow-x-auto gb-no-scrollbar touch-pan-x pb-0.5">
                               {quickBookingDates.map((d) => {
                                 const active = bookDate === d.iso;
                                 return (
@@ -1949,23 +1987,35 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                 {t('booking.chooseSlot')}
                               </p>
                               <span className="text-[11px] font-medium text-slate-500">
-                                {liveSlotsLoading
-                                  ? 'Checking live availability...'
-                                  : liveSlotsMode === 'provider'
-                                    ? 'Showing selected provider schedule'
-                                    : liveSlotsProviderCount > 0
-                                      ? `Across ${liveSlotsProviderCount} approved provider${liveSlotsProviderCount === 1 ? '' : 's'}`
-                                      : 'No eligible providers yet'}
+                                {!bookDate
+                                  ? 'Select a date first'
+                                  : liveSlotsLoading
+                                    ? 'Checking live availability...'
+                                    : liveSlotsMode === 'provider'
+                                      ? 'Showing selected provider schedule'
+                                      : liveSlotsProviderCount > 0
+                                        ? `Across ${liveSlotsProviderCount} approved provider${liveSlotsProviderCount === 1 ? '' : 's'}`
+                                        : 'No eligible providers yet'}
                               </span>
                             </div>
                             {liveSlotsError && <ErrorBanner message={liveSlotsError} />}
-                            {allSlotsUnavailable ? (
+                            {!bookDate ? (
+                              <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-3 text-xs text-slate-500">
+                                Choose a preferred date above to view available time slots.
+                              </p>
+                            ) : allSlotsUnavailable ? (
                               <NoticeBanner tone="warning">
                                 No time slots are available on {bookDate}
                                 {liveSlots[0]?.reason ? ` (${liveSlots[0].reason})` : ''}. Please select another date.
                               </NoticeBanner>
                             ) : (
-                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                              <>
+                                {!bookSlot && liveSlots.length > 0 && !liveSlotsLoading && (
+                                  <p className="text-xs font-medium text-slate-500">
+                                    Select a time slot below to continue.
+                                  </p>
+                                )}
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                                 {liveSlots.map((entry) => {
                                   const active = bookSlot === entry.slot;
                                   return (
@@ -2001,7 +2051,8 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                     </button>
                                   );
                                 })}
-                              </div>
+                                </div>
+                              </>
                             )}
                           </div>
 
@@ -2161,6 +2212,14 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                 <p className="text-xs text-slate-600">{paymentPreview.description}</p>
                               )}
 
+                              {!selectedPayMethod && (
+                                <p className="text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                                  {paymentPreview?.advanceCompulsory || paymentPreview?.payOnSiteAllowed === false
+                                    ? 'Advance payment via UPI is required for this service — please select Pay via UPI below.'
+                                    : 'Please select a payment option below to continue.'}
+                                </p>
+                              )}
+
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 {(!paymentPreview || paymentPreview.payOnSiteAllowed) && (
                                   <button
@@ -2295,7 +2354,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                             <div>
                               <dt className="text-slate-500">Date &amp; Slot</dt>
                               <dd className="font-semibold text-[#0F2342]">
-                                {bookDate} · {bookSlot}
+                                {bookDate && bookSlot ? `${bookDate} · ${bookSlot}` : 'Not selected'}
                               </dd>
                             </div>
                             <div>
@@ -2314,7 +2373,9 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                   ? advanceUtrRef.trim()
                                     ? `UPI Manual (UTR: ${advanceUtrRef.trim()})`
                                     : 'UPI Manual (Pay via Invoices)'
-                                  : 'Pay on Site (After Service)'}
+                                  : selectedPayMethod === 'cash'
+                                    ? 'Pay on Site (After Service)'
+                                    : 'Not selected'}
                               </dd>
                             </div>
                           </dl>
@@ -2355,10 +2416,18 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                             className="min-h-[44px]"
                             disabled={
                               (bookingStep === 1 && (!selectedService || selectedService.isAvailableInCity === false)) ||
-                              (bookingStep === 2 && (!bookPropId || allSlotsUnavailable)) ||
+                              (bookingStep === 2 &&
+                                (!bookPropId ||
+                                  !bookDate ||
+                                  !bookSlot ||
+                                  liveSlotsLoading ||
+                                  allSlotsUnavailable ||
+                                  (Boolean(selectedSlotStatus) && !selectedSlotStatus?.available))) ||
                               (bookingStep === 3 &&
-                                Boolean(paymentPreview?.advanceCompulsory) &&
-                                !advanceUtrRef.trim())
+                                (!selectedPayMethod ||
+                                  paymentPreviewLoading ||
+                                  (Boolean(paymentPreview?.advanceCompulsory) &&
+                                    (selectedPayMethod !== 'upi_manual' || !advanceUtrRef.trim()))))
                             }
                             onClick={() => setBookingStep((s) => Math.min(4, s + 1))}
                           >
@@ -2373,7 +2442,12 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               submittingBooking ||
                               !selectedService ||
                               selectedService.isAvailableInCity === false ||
-                              (Boolean(paymentPreview?.advanceCompulsory) && !advanceUtrRef.trim())
+                              !bookPropId ||
+                              !bookDate ||
+                              !bookSlot ||
+                              !selectedPayMethod ||
+                              (Boolean(paymentPreview?.advanceCompulsory) &&
+                                (selectedPayMethod !== 'upi_manual' || !advanceUtrRef.trim()))
                             }
                           >
                             {submittingBooking ? t('booking.submitting') : t('booking.confirmBtn')}

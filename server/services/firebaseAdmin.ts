@@ -128,6 +128,20 @@ function getOrInitAdminApp(): App {
   return cachedApp;
 }
 
+/**
+ * Returns the shared Firebase Admin app when full service-account credentials
+ * (`FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`) are configured.
+ * Returns null gracefully when running without FCM server credentials.
+ */
+export function getFirebaseAdminAppForMessaging(): App | null {
+  if (!HAS_FIREBASE_ADMIN_CERT) return null;
+  try {
+    return getOrInitAdminApp();
+  } catch {
+    return null;
+  }
+}
+
 function mapDecodedToken(decoded: DecodedIdToken): VerifiedFirebaseIdentity {
   if (!decoded || typeof decoded.uid !== 'string' || !decoded.uid.trim()) {
     throw new AppError(401, 'Invalid Firebase identity token.', 'FIREBASE_TOKEN_INVALID');

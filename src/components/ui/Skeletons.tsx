@@ -6,20 +6,22 @@ export const SkeletonBlock: React.FC<{ className?: string }> = ({ className = ''
 
 export const CategoryCardSkeleton: React.FC<{ count?: number }> = ({ count = 4 }) => (
   <div
-    className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4"
+    className="flex flex-nowrap overflow-x-hidden gb-no-scrollbar gap-2 -mx-4 px-4 sm:mx-0 sm:px-0 sm:grid sm:grid-cols-2 lg:grid-cols-4 sm:gap-4"
     aria-busy="true"
     aria-label="Loading service categories"
   >
     {Array.from({ length: count }).map((_, idx) => (
       <div
         key={idx}
-        className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3"
+        className={`gb-cat-carousel-item ${
+          count >= 5 ? 'gb-cat-carousel-item--multi' : 'gb-cat-carousel-item--fit sm:flex-auto'
+        } flex flex-col items-center sm:items-stretch rounded-xl border border-slate-200 bg-white px-1 py-2.5 sm:p-5 space-y-2 sm:space-y-3`}
       >
-        <div className="flex items-center justify-between gap-2">
-          <SkeletonBlock className="h-10 w-10 rounded-lg shrink-0" />
-          <SkeletonBlock className="h-3 w-14" />
+        <div className="flex items-center justify-center sm:justify-between gap-2 w-full">
+          <SkeletonBlock className="h-11 w-11 sm:h-10 sm:w-10 rounded-xl sm:rounded-lg shrink-0" />
+          <SkeletonBlock className="hidden sm:block h-3 w-14" />
         </div>
-        <SkeletonBlock className="h-4 w-3/4" />
+        <SkeletonBlock className="h-3 sm:h-4 w-4/5 sm:w-3/4" />
         <SkeletonBlock className="hidden sm:block h-3 w-full" />
       </div>
     ))}
@@ -28,7 +30,7 @@ export const CategoryCardSkeleton: React.FC<{ count?: number }> = ({ count = 4 }
 
 export const ServiceCardSkeleton: React.FC<{ count?: number; columnsClass?: string }> = ({
   count = 4,
-  columnsClass = 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5',
+  columnsClass = 'grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4 lg:gap-5',
 }) => (
   <div className={columnsClass} aria-busy="true" aria-label="Loading services">
     {Array.from({ length: count }).map((_, idx) => (
@@ -36,14 +38,16 @@ export const ServiceCardSkeleton: React.FC<{ count?: number; columnsClass?: stri
         key={idx}
         className="flex flex-col rounded-xl border border-slate-200 bg-white overflow-hidden"
       >
-        <div className="aspect-[16/10] w-full gb-skeleton" aria-hidden="true" />
-        <div className="p-4 space-y-2.5 flex-1 flex flex-col">
-          <SkeletonBlock className="h-3 w-28" />
-          <SkeletonBlock className="h-5 w-4/5" />
-          <SkeletonBlock className="h-3.5 w-full" />
-          <div className="mt-auto pt-3 border-t border-slate-100 flex items-center justify-between gap-3">
-            <SkeletonBlock className="h-4 w-24" />
-            <SkeletonBlock className="h-9 w-24 rounded-lg" />
+        <div className="aspect-[4/3] sm:aspect-[16/10] max-h-[124px] sm:max-h-none w-full gb-skeleton" aria-hidden="true" />
+        <div className="px-2.5 sm:px-3.5 pt-2 sm:pt-3 pb-2.5 sm:pb-3.5 space-y-2 flex-1 flex flex-col">
+          <SkeletonBlock className="h-4 sm:h-5 w-4/5" />
+          <SkeletonBlock className="hidden sm:block h-3.5 w-full" />
+          <div className="mt-auto pt-2 sm:pt-2.5 border-t border-slate-100 flex items-end justify-between gap-2">
+            <div className="space-y-1 flex-1">
+              <SkeletonBlock className="h-2.5 w-14" />
+              <SkeletonBlock className="h-4 w-20" />
+            </div>
+            <SkeletonBlock className="h-7 w-7 sm:h-8 sm:w-8 rounded-lg shrink-0" />
           </div>
         </div>
       </div>

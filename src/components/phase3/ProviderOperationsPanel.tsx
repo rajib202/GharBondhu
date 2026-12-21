@@ -17,6 +17,7 @@ import {
   selectClassName,
 } from '../ui/index.ts';
 import { AttachmentUploadField } from './AttachmentUploadField.tsx';
+import { isNativeApp, openExternalUrl, resolveApiUrl, resolveAssetUrl } from '../../lib/native.ts';
 
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
@@ -59,9 +60,9 @@ export function ProviderOperationsPanel({ providerId, onAccountDeleted }: Props)
   const loadData = async () => {
     try {
       const [aRes, dRes, pRes] = await Promise.all([
-        fetch(`/api/providers/${providerId}/availability`),
-        fetch('/api/provider-documents'),
-        fetch('/api/partner/notification-prefs'),
+        fetch(resolveApiUrl(`/api/providers/${providerId}/availability`), { credentials: 'include' }),
+        fetch(resolveApiUrl('/api/provider-documents'), { credentials: 'include' }),
+        fetch(resolveApiUrl('/api/partner/notification-prefs'), { credentials: 'include' }),
       ]);
       if (aRes.ok) {
         const aData = await aRes.json();
@@ -97,8 +98,9 @@ export function ProviderOperationsPanel({ providerId, onAccountDeleted }: Props)
     setError('');
     setNotice('');
     try {
-      const res = await fetch('/api/partner/availability', {
+      const res = await fetch(resolveApiUrl('/api/partner/availability'), {
         method: 'PUT',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ rules }),
       });
@@ -117,8 +119,9 @@ export function ProviderOperationsPanel({ providerId, onAccountDeleted }: Props)
     setBusy(true);
     setError('');
     try {
-      const res = await fetch('/api/partner/availability/blocked-dates', {
+      const res = await fetch(resolveApiUrl('/api/partner/availability/blocked-dates'), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ blockedDate: blockDate, reason: blockReason || 'Unavailable' }),
       });
@@ -135,7 +138,11 @@ export function ProviderOperationsPanel({ providerId, onAccountDeleted }: Props)
   };
 
   const handleRemoveBlock = async (id: number) => {
-    await fetch(`/api/partner/availability/blocked-dates/${id}`, { method: 'DELETE', headers });
+    await fetch(resolveApiUrl(`/api/partner/availability/blocked-dates/${id}`), {
+      method: 'DELETE',
+      credentials: 'include',
+      headers,
+    });
     await loadData();
   };
 
@@ -144,8 +151,9 @@ export function ProviderOperationsPanel({ providerId, onAccountDeleted }: Props)
     setBusy(true);
     setError('');
     try {
-      const res = await fetch('/api/provider-documents', {
+      const res = await fetch(resolveApiUrl('/api/provider-documents'), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({
           docType,
@@ -176,8 +184,9 @@ export function ProviderOperationsPanel({ providerId, onAccountDeleted }: Props)
     setError('');
     setNotice('');
     try {
-      const res = await fetch('/api/partner/notification-prefs', {
+      const res = await fetch(resolveApiUrl('/api/partner/notification-prefs'), {
         method: 'PUT',
+        credentials: 'include',
         headers,
         body: JSON.stringify(prefs),
       });
@@ -194,7 +203,7 @@ export function ProviderOperationsPanel({ providerId, onAccountDeleted }: Props)
   const openDeletionModal = async () => {
     setError('');
     setDelOpen(true);
-    const res = await fetch('/api/auth/account/deletion-eligibility');
+    const res = await fetch(resolveApiUrl('/api/auth/account/deletion-eligibility'), { credentials: 'include' });
     if (res.ok) {
       const data = await res.json();
       setEligibility(data.eligibility);
@@ -206,8 +215,9 @@ export function ProviderOperationsPanel({ providerId, onAccountDeleted }: Props)
     setBusy(true);
     setError('');
     try {
-      const res = await fetch('/api/auth/account/delete', {
+      const res = await fetch(resolveApiUrl('/api/auth/account/delete'), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({
           password: delPassword,
@@ -348,7 +358,18 @@ export function ProviderOperationsPanel({ providerId, onAccountDeleted }: Props)
                   <span className="text-slate-500">({d.docType.replace('_', ' ')})</span>
                   {d.expiryDate && <span className="ml-2 text-slate-600">Exp: {d.expiryDate}</span>}
                   {d.documentUrl && (
-                    <a href={d.documentUrl} target="_blank" rel="noopener noreferrer" className="ml-2 font-semibold text-[#0F2342] underline">
+                    <a
+                      href={resolveAssetUrl(d.documentUrl)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => {
+                        if (isNativeApp()) {
+                          e.preventDefault();
+                          void openExternalUrl(resolveAssetUrl(d.documentUrl!));
+                        }
+                      }}
+                      className="ml-2 font-semibold text-[#0F2342] underline"
+                    >
                       View scan
                     </a>
                   )}
