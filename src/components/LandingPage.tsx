@@ -90,7 +90,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const [searchResult, setSearchResult] = useState<SearchSuggestionResponse | null>(null);
   const [searching, setSearching] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
-  const [maxPriceFilter, setMaxPriceFilter] = useState<string>('');
   const [showAllServices, setShowAllServices] = useState(false);
   const [activeProviderId, setActiveProviderId] = useState<number | null>(null);
   const [inspectedService, setInspectedService] = useState<ServiceRecord | null>(null);
@@ -123,14 +122,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         ? searchResult.services
         : searchCatalogServices(catalog.services, submittedQuery, 24)
       : catalog.services;
-    const maxP = maxPriceFilter ? Number(maxPriceFilter) : null;
     return base.filter((s) => {
       if (selectedCategory !== 'ALL' && s.category !== selectedCategory) return false;
-      const effectivePrice = s.cityPrice ?? s.basePrice;
-      if (maxP && s.pricingType !== 'quotation' && effectivePrice > maxP) return false;
       return true;
     });
-  }, [catalog.services, submittedQuery, searchResult, selectedCategory, maxPriceFilter]);
+  }, [catalog.services, submittedQuery, searchResult, selectedCategory]);
 
   const visibleServices = useMemo(
     () => (showAllServices ? filteredServices : filteredServices.slice(0, 8)),
@@ -418,31 +414,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               {t('cat.title')} {location?.cityName || 'Assam'}
             </h2>
           </div>
-          <div className="flex items-center justify-between sm:justify-end gap-2">
-            <div className="flex items-center gap-2">
-              <select
-                value={maxPriceFilter}
-                onChange={(e) => setMaxPriceFilter(e.target.value)}
-                className="min-h-[36px] sm:min-h-[40px] rounded-lg border border-slate-200 bg-white px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700"
-                aria-label="Filter by maximum price"
+          {selectedCategory !== 'ALL' && (
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedCategory('ALL')}
+                className="min-h-[36px] sm:min-h-[40px] px-2 text-xs font-semibold text-[#EA580C] hover:underline whitespace-nowrap"
+                style={{ color: 'var(--gb-accent, #EA580C)' }}
               >
-                <option value="">{t('cat.anyPrice')}</option>
-                <option value="500">{t('cat.under500')}</option>
-                <option value="1000">{t('cat.under1000')}</option>
-                <option value="2000">{t('cat.under2000')}</option>
-              </select>
-              {selectedCategory !== 'ALL' && (
-                <button
-                  type="button"
-                  onClick={() => setSelectedCategory('ALL')}
-                  className="min-h-[36px] sm:min-h-[40px] px-2 text-xs font-semibold text-[#EA580C] hover:underline whitespace-nowrap"
-                  style={{ color: 'var(--gb-accent, #EA580C)' }}
-                >
-                  {t('cat.clearFilter')}
-                </button>
-              )}
+                {t('cat.clearFilter')}
+              </button>
             </div>
-          </div>
+          )}
         </div>
 
         <div className="mt-3 sm:mt-6">
@@ -509,26 +492,25 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         ) : filteredServices.length === 0 ? (
           <MarketplaceEmptyState
             title={
-              submittedQuery || selectedCategory !== 'ALL' || maxPriceFilter
+              submittedQuery || selectedCategory !== 'ALL'
                 ? t('booking.noServicesMatch')
                 : t('services.emptyTitle')
             }
             description={
-              submittedQuery || selectedCategory !== 'ALL' || maxPriceFilter
+              submittedQuery || selectedCategory !== 'ALL'
                 ? t('booking.noServicesMatchDesc')
                 : t('services.emptyDesc')
             }
             primaryLabel={t('cities.requestArea')}
             onPrimary={() => openAreaRequest(submittedQuery)}
             retryLabel={
-              submittedQuery || selectedCategory !== 'ALL' || maxPriceFilter
+              submittedQuery || selectedCategory !== 'ALL'
                 ? t('cat.clearFilter')
                 : undefined
             }
             onRetry={() => {
               handleClearSearch();
               setSelectedCategory('ALL');
-              setMaxPriceFilter('');
             }}
           />
         ) : (

@@ -7,6 +7,7 @@ import type {
   SafeUser,
 } from '../shared/types.ts';
 import { LanguageSwitcher, useI18n } from '../lib/i18n.tsx';
+import { isNativeApp } from '../lib/native.ts';
 import { AuthView } from './AuthView.tsx';
 import { BrandMark, Button } from './ui/index.ts';
 
@@ -89,9 +90,16 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
   };
 
   if (step === 'auth') {
+    const native = isNativeApp();
     return (
-      <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
-        <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/95 backdrop-blur">
+      <div className={native ? 'min-h-screen flex flex-col' : 'min-h-screen md:bg-[#F8FAFC] md:text-[#0F172A] flex flex-col'}>
+        <header
+          className={
+            native
+              ? 'hidden'
+              : 'hidden md:block sticky top-0 z-20 border-b border-slate-200/80 bg-white/95 backdrop-blur'
+          }
+        >
           <div className="mx-auto max-w-5xl px-4 h-14 flex items-center justify-between gap-3">
             <button
               type="button"
@@ -113,8 +121,14 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
           </div>
         </header>
 
-        <main className="flex-1 flex items-center justify-center px-4 py-6 sm:py-10 animate-panel-enter">
-          <div className="w-full max-w-lg">
+        <main
+          className={
+            native
+              ? 'flex-1 flex flex-col'
+              : 'flex-1 flex flex-col md:items-center md:justify-center md:px-4 md:py-10 animate-panel-enter'
+          }
+        >
+          <div className={native ? 'w-full flex-1 flex flex-col' : 'w-full flex-1 flex flex-col md:flex-none md:max-w-lg'}>
             <AuthView
               dataMode={dataMode}
               cities={cities}

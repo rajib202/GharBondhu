@@ -18,6 +18,8 @@ import {
   type PendingPhoneOtpSession,
 } from '../lib/firebaseClient.ts';
 import { LanguageSwitcher, useI18n } from '../lib/i18n.tsx';
+import { isNativeApp } from '../lib/native.ts';
+import { MobileAuthLayout } from './auth/MobileAuthLayout.tsx';
 import {
   BrandMark,
   Button,
@@ -66,10 +68,18 @@ export const AuthView: React.FC<AuthViewProps> = ({
   onOpenProfessionalPortal,
 }) => {
   const { t } = useI18n();
+  const [isMobileOrNative, setIsMobileOrNative] = useState<boolean>(() => {
+    if (isNativeApp()) return true;
+    if (typeof window === 'undefined') return false;
+    return window.matchMedia('(max-width: 767px)').matches;
+  });
   const [mode, setMode] = useState<CustomerAuthMode>(initialMode);
-  const [step, setStep] = useState<'lookup' | 'not_found' | 'login' | 'register'>(
-    initialMode === 'register' ? 'register' : 'lookup'
-  );
+  const [step, setStep] = useState<'lookup' | 'not_found' | 'login' | 'register'>(() => {
+    const mobile =
+      isNativeApp() || (typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches);
+    if (mobile) return 'lookup';
+    return initialMode === 'register' ? 'register' : 'lookup';
+  });
   const [lookupInput, setLookupInput] = useState('');
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupMethods, setLookupMethods] = useState<{ password: boolean; otp: boolean; google: boolean } | null>(null);
@@ -134,11 +144,23 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const anyOtpEnabled = firebaseEnabled || backendSmsEnabled;
 
   useEffect(() => {
+    if (isNativeApp()) {
+      setIsMobileOrNative(true);
+      return;
+    }
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onChange = () => setIsMobileOrNative(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
     setMode(initialMode);
-    setStep(initialMode === 'register' ? 'register' : 'lookup');
+    setStep(isMobileOrNative ? 'lookup' : initialMode === 'register' ? 'register' : 'lookup');
     setError('');
     setInfoNotice('');
-  }, [initialMode]);
+  }, [initialMode, isMobileOrNative]);
 
   useEffect(() => {
     return () => clearRecaptchaVerifier();
@@ -186,6 +208,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
         setMode('login');
         setLoginMethod(res.methods.otp && !res.methods.password ? 'otp' : 'password');
         setStep('login');
+      } else if (isMobileOrNative) {
+        setMode('register');
+        setStep('register');
+        setPassword('');
+        setInfoNotice('');
       } else {
         setStep('not_found');
       }
@@ -574,6 +601,143 @@ export const AuthView: React.FC<AuthViewProps> = ({
       setForgotBusy(false);
     }
   };
+
+  const resetToMobileLookup = () => {
+    setStep('lookup');
+    setMode('login');
+    setError('');
+    setInfoNotice('');
+    setPendingGoogleToken(null);
+    setPassword('');
+    setOtpInput('');
+    setLoginOtpInput('');
+    setOtpSession(null);
+    setLoginOtpSession(null);
+    setSmsRegChallengeId(null);
+    setSmsLoginChallengeId(null);
+    setFirebasePhoneIdToken(null);
+    setSmsRegToken(null);
+    setForgotOpen(false);
+    setForgotError('');
+    setForgotSuccess('');
+  };
+
+  if (isMobileOrNative) {
+    return (
+      <MobileAuthLayout
+        dataMode={dataMode}
+        cities={cities}
+        demoHints={demoHints}
+        embedded={embedded}
+        onSkip={onSkip}
+        onBack={onBack}
+        onOpenProviderRegister={onOpenProviderRegister}
+        onOpenProfessionalPortal={onOpenProfessionalPortal}
+        step={step}
+        onResetToLookup={resetToMobileLookup}
+        lookupInput={lookupInput}
+        onLookupInputChange={setLookupInput}
+        lookupLoading={lookupLoading}
+        onLookupSubmit={handleLookupSubmit}
+        identifier={identifier}
+        onIdentifierChange={setIdentifier}
+        password={password}
+        onPasswordChange={setPassword}
+        fullName={fullName}
+        onFullNameChange={setFullName}
+        phone={phone}
+        onPhoneChange={(val) => {
+          setPhone(val);
+          setFirebasePhoneIdToken(null);
+          setSmsRegToken(null);
+          setSmsRegChallengeId(null);
+          setOtpSession(null);
+        }}
+        emailOptional={emailOptional}
+        onEmailOptionalChange={setEmailOptional}
+        city={city}
+        onCityChange={setCity}
+        isNri={isNri}
+        onIsNriChange={setIsNri}
+        lookupMethods={lookupMethods}
+        loginMethod={loginMethod}
+        onLoginMethodChange={(next) => {
+          setLoginMethod(next);
+          setError('');
+        }}
+        firebaseEnabled={firebaseEnabled}
+        anyOtpEnabled={anyOtpEnabled}
+        googleLoading={googleLoading}
+        onGoogleSignIn={handleGoogleSignIn}
+        loading={loading}
+        otpSending={otpSending}
+        otpVerifying={otpVerifying}
+        error={error}
+        onClearError={() => setError('')}
+        infoNotice={infoNotice}
+        otpSession={otpSession}
+        smsRegChallengeId={smsRegChallengeId}
+        otpInput={otpInput}
+        onOtpInputChange={setOtpInput}
+        firebasePhoneIdToken={firebasePhoneIdToken}
+        smsRegToken={smsRegToken}
+        onSendRegisterOtp={handleSendRegisterOtp}
+        onConfirmRegisterOtp={handleConfirmRegisterOtp}
+        loginPhone={loginPhone}
+        onLoginPhoneChange={(val) => {
+          setLoginPhone(val);
+          setLoginOtpSession(null);
+          setSmsLoginChallengeId(null);
+        }}
+        loginOtpSession={loginOtpSession}
+        smsLoginChallengeId={smsLoginChallengeId}
+        loginOtpInput={loginOtpInput}
+        onLoginOtpInputChange={setLoginOtpInput}
+        onSendLoginOtp={handleSendLoginOtp}
+        onConfirmLoginOtp={handleConfirmLoginOtp}
+        pendingGoogleToken={pendingGoogleToken}
+        onSubmitForm={handleSubmit}
+        forgotOpen={forgotOpen}
+        onToggleForgotOpen={(next) => {
+          const opening = next ?? !forgotOpen;
+          if (opening) {
+            setForgotPhone(identifier.includes('@') ? '' : identifier);
+            setForgotError('');
+            setForgotSuccess('');
+          }
+          setForgotOpen(opening);
+        }}
+        forgotPhone={forgotPhone}
+        onForgotPhoneChange={(val) => {
+          setForgotPhone(val);
+          setForgotOtpSession(null);
+          setForgotSmsChallengeId(null);
+        }}
+        forgotOtpSession={forgotOtpSession}
+        forgotSmsChallengeId={forgotSmsChallengeId}
+        forgotOtp={forgotOtp}
+        onForgotOtpChange={setForgotOtp}
+        forgotNewPassword={forgotNewPassword}
+        onForgotNewPasswordChange={setForgotNewPassword}
+        forgotBusy={forgotBusy}
+        forgotError={forgotError}
+        onClearForgotError={() => setForgotError('')}
+        forgotSuccess={forgotSuccess}
+        onSendForgotOtp={handleSendForgotOtp}
+        onCompleteForgotReset={handleCompleteForgotReset}
+        onFillDemoLogin={() => {
+          if (!demoHints) return;
+          setLookupInput(demoHints.customerEmail);
+          setIdentifier(demoHints.customerEmail);
+          setPassword('Demo@1234');
+          setLoginMethod('password');
+          setMode('login');
+          setStep('login');
+          setError('');
+        }}
+      />
+    );
+  }
 
   return (
     <div className={embedded ? 'flex flex-col' : 'min-h-screen bg-[#F4F6F9] text-[#0F172A] flex flex-col'}>
