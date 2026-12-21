@@ -5,9 +5,9 @@ import {
   ChevronRight,
   Eye,
   Lock,
-  Search,
   UserPlus,
 } from 'lucide-react';
+import { LiveDebouncedSearchInput } from '../LiveSearchBar.tsx';
 import {
   BOOKING_STATUS_FLOW,
   type BookingRecord,
@@ -57,6 +57,7 @@ export const AdminBookingsTab: React.FC<{
   onNotify,
   onError,
 }) => {
+  const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('All');
   const [cityFilter, setCityFilter] = useState<string>('All');
@@ -127,6 +128,7 @@ export const AdminBookingsTab: React.FC<{
   };
 
   const resetFilters = () => {
+    setSearchInput('');
     setSearch('');
     setStatusFilter('All');
     setCityFilter('All');
@@ -149,15 +151,19 @@ export const AdminBookingsTab: React.FC<{
 
       <SurfaceCard className="p-4 sm:p-5 space-y-3">
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-          <div className="md:col-span-4 relative">
-            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" aria-hidden="true" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+          <div className="md:col-span-4">
+            <LiveDebouncedSearchInput
+              value={searchInput}
+              onChange={(val) => {
+                setSearchInput(val);
+                setPage(1);
+              }}
+              onDebouncedChange={(val) => {
+                setSearch(val);
+                setPage(1);
+              }}
               placeholder="Search Booking ID, customer, phone, provider…"
-              aria-label="Search bookings"
-              className={`${inputClassName} pl-9 py-2 text-xs`}
+              ariaLabel="Search bookings"
             />
           </div>
           <select

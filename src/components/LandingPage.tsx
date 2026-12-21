@@ -335,7 +335,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               {cms.heroSubtitle || t('hero.subtitle')}
             </p>
 
-            {/* Single Clean Search Input — NO dropdown, NO popular/recent lists below */}
+            {/* Debounced Live Search-As-You-Type Bar */}
             <LiveSearchBar
               value={searchInput}
               onChange={setSearchInput}
@@ -343,6 +343,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               searching={searching}
               onSearchingChange={setSearching}
               onSubmitSearch={handleSubmitSearch}
+              onSelectService={(svc) => setInspectedService(svc)}
+              onSelectProvider={(pro) => setActiveProviderId(pro.id)}
               onClearSearch={handleClearSearch}
             />
 

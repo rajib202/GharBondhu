@@ -2,7 +2,12 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-export const PORT = Number(process.env.PORT) || 3000;
+const rawPort = Number(process.env.PORT);
+export const PORT = Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 3000;
+export const HAS_EXPLICIT_PORT_ENV = Boolean((process.env.PORT || '').trim());
+export const IS_PORT_ENV_VALID =
+  !HAS_EXPLICIT_PORT_ENV || (Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535);
+export const HOST = (process.env.HOST || '0.0.0.0').trim() || '0.0.0.0';
 export const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
 // Never hardcode session secrets; require SESSION_SECRET in production.
@@ -44,6 +49,18 @@ export const BUSINESS_CONFIG = {
   upiId: (process.env.UPI_ID || 'gharbondhu@upi').trim(),
   upiMerchantName: (process.env.UPI_MERCHANT_NAME || 'GharBondhu Marketplace').trim(),
 };
+
+const rawSmtpPort = Number(process.env.SMTP_PORT);
+export const SMTP_ENV = {
+  host: (process.env.SMTP_HOST || '').trim(),
+  port: Number.isInteger(rawSmtpPort) && rawSmtpPort > 0 && rawSmtpPort <= 65535 ? rawSmtpPort : 587,
+  secure: String(process.env.SMTP_SECURE || '').trim().toLowerCase() === 'true',
+  user: (process.env.SMTP_USER || '').trim(),
+  pass: process.env.SMTP_PASS || '',
+  from: (process.env.SMTP_FROM || process.env.SMTP_USER || '').trim(),
+};
+
+export const HAS_SMTP_ENV = Boolean(SMTP_ENV.host && SMTP_ENV.from);
 
 // Firebase Admin SDK configuration (server-side only; never commit private keys)
 const firebasePrivateKeyRaw = process.env.FIREBASE_PRIVATE_KEY || '';
@@ -108,7 +125,29 @@ export function ensureUploadsDir(targetDir: string = UPLOADS_DIR): string {
 }
 
 export const UPLOADS_DIR = resolveUploadsDir();
-ensureUploadsDir(UPLOADS_DIR);
+let uploadsDirReady = false;
+try {
+  ensureUploadsDir(UPLOADS_DIR);
+  uploadsDirReady = true;
+} catch (err) {
+  console.error(
+    '[GharBondhu] Upload directory initialization error:',
+    err instanceof Error ? err.message : err
+  );
+}
+
+export function checkUploadsDirHealth(): boolean {
+  try {
+    if (!uploadsDirReady) {
+      ensureUploadsDir(UPLOADS_DIR);
+      uploadsDirReady = true;
+    }
+    fs.accessSync(UPLOADS_DIR, fs.constants.R_OK | fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export const ALLOWED_UPLOAD_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 
@@ -196,6 +235,7 @@ export function safeUploadPath(filename: string, baseDir: string = UPLOADS_DIR):
 
 export function getMissingProductionEnvVars(): string[] {
   const missing: string[] = [];
+  if (!IS_PORT_ENV_VALID) missing.push('PORT (must be an integer between 1 and 65535)');
   if (!MYSQL_CONFIG.host) missing.push('MYSQL_HOST');
   if (!MYSQL_CONFIG.database) missing.push('MYSQL_DATABASE');
   if (!MYSQL_CONFIG.user) missing.push('MYSQL_USER');
@@ -203,6 +243,24 @@ export function getMissingProductionEnvVars(): string[] {
   if (!HAS_SESSION_SECRET_ENV) missing.push('SESSION_SECRET (min 16 characters)');
   missing.push(...validateCookieEnv(process.env.COOKIE_SAME_SITE, process.env.COOKIE_SECURE, true));
   return missing;
+}
+
+export function getServiceConfigStatus(): {
+  coreEnvReady: boolean;
+  firebaseConfigured: boolean;
+  firebaseAdminCertConfigured: boolean;
+  fast2SmsEnvConfigured: boolean;
+  completionOtpDedicatedSecret: boolean;
+  smtpEnvConfigured: boolean;
+} {
+  return {
+    coreEnvReady: !IS_PRODUCTION || getMissingProductionEnvVars().length === 0,
+    firebaseConfigured: HAS_FIREBASE_PROJECT && HAS_FIREBASE_CLIENT_ENV,
+    firebaseAdminCertConfigured: HAS_FIREBASE_ADMIN_CERT,
+    fast2SmsEnvConfigured: Boolean((process.env.FAST2SMS_API_KEY || '').trim()),
+    completionOtpDedicatedSecret: HAS_COMPLETION_OTP_SECRET_ENV,
+    smtpEnvConfigured: HAS_SMTP_ENV,
+  };
 }
 
 export function formatDateISO(date: Date = new Date()): string {

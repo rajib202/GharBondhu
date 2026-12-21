@@ -32,6 +32,7 @@ import {
   verifyBackendPhoneVerificationToken,
   verifyBackendSmsOtp,
 } from '../services/smsOtpService.ts';
+import { dispatchMarketplaceEventEmails } from '../services/emailNotificationService.ts';
 import { translateDatabaseError } from '../utils/errors.ts';
 
 const router = Router();
@@ -609,6 +610,76 @@ router.post('/account/delete', requireAuth, authRateLimiter, async (req: AuthReq
   }
 });
 
+// Customer self-service password reset using verified mobile OTP or Firebase token
+router.post('/password/reset', loginRateLimiter, authRateLimiter, async (req: AuthRequest, res) => {
+  try {
+    const parsed = z
+      .object({
+        phone: z.string().trim().min(10).max(24),
+        newPassword: strongUserPassword,
+        smsVerificationToken: z.string().trim().min(20).max(2048).optional(),
+        firebaseIdToken: z.string().trim().min(20).max(8192).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a valid mobile number and new password.' });
+    }
+    const inputDigits = normalizeIndianPhoneDigits(parsed.data.phone);
+    if (!inputDigits) {
+      return res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number.' });
+    }
+
+    let verifiedProvider = '';
+    if (parsed.data.smsVerificationToken) {
+      const verified = verifyBackendPhoneVerificationToken(parsed.data.smsVerificationToken, [
+        'customer_login',
+        'phone_verify',
+      ]);
+      if (verified.phoneDigits !== inputDigits) {
+        return res.status(400).json({ error: 'Verified OTP number does not match the mobile number entered.' });
+      }
+      await consumeBackendPhoneVerificationToken(verified.challengeId);
+      verifiedProvider = verified.provider;
+    } else if (parsed.data.firebaseIdToken) {
+      const identity = await verifyFirebaseIdToken(parsed.data.firebaseIdToken);
+      const tokenDigits = identity.phoneNumber ? normalizeIndianPhoneDigits(identity.phoneNumber) : null;
+      if (!tokenDigits || tokenDigits !== inputDigits) {
+        return res.status(400).json({ error: 'Verified Firebase phone number does not match the mobile number entered.' });
+      }
+      verifiedProvider = 'firebase';
+    } else {
+      return res.status(400).json({ error: 'Mobile OTP verification is required before resetting your password.' });
+    }
+
+    const store = getAuthStore();
+    const found = await store.findUserByPhone(`+91${inputDigits}`);
+    if (!found || !found.isActive || found.role !== 'customer') {
+      return res.status(404).json({
+        error: 'No active customer account was found for this verified mobile number.',
+      });
+    }
+
+    await store.updateUserPassword(found.id, parsed.data.newPassword);
+    await store.logAuthEvent({
+      userId: found.id,
+      actorRole: found.role,
+      eventType: 'customer_password_reset',
+      identifier: inputDigits,
+      ipAddress: req.ip,
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+      outcome: 'success',
+      reason: `Password reset via ${verifiedProvider} verification.`,
+    });
+
+    return res.json({
+      ok: true,
+      message: 'Your password has been updated. Please sign in with your new password.',
+    });
+  } catch (err) {
+    return handleError(res, err);
+  }
+});
+
 // Customer registration (always assigns role='customer'; never trusts client verification flags)
 router.post('/register', authRateLimiter, async (req: AuthRequest, res) => {
   try {
@@ -683,6 +754,22 @@ router.post('/register', authRateLimiter, async (req: AuthRequest, res) => {
       : await demoStore.createSession(user.id, SESSION_TTL_MS);
 
     setSessionCookie(req, res, sid);
+
+    dispatchMarketplaceEventEmails({
+      eventType: 'provider_registered',
+      dedupSeed: `${user.id}`,
+      cityId: user.partnerProfile?.cityId ?? null,
+      subject: `New Provider Application: ${user.fullName}`,
+      lines: [
+        `Provider: ${user.fullName} (${user.phone})`,
+        `Primary Skill: ${user.partnerProfile?.primarySkill || parsed.data.primarySkill}`,
+        `Service Area: ${user.partnerProfile?.serviceArea || parsed.data.serviceArea}`,
+        `Verification Status: ${user.partnerProfile?.approvalStatus || 'pending'}`,
+      ],
+      ctaLabel: 'Review KYC & approve in the GharBondhu Admin Providers Console.',
+      directUserIds: [user.id],
+    });
+
     return res.status(201).json({ user, dataMode: getDataMode() });
   } catch (err) {
     return handleError(res, err);

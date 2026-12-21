@@ -10,7 +10,9 @@ import {
   HelpCircle,
   IndianRupee,
   LayoutDashboard,
+  Loader2,
   LogOut,
+  Mail,
   MapPin,
   MessageSquareCode,
   Palette,
@@ -78,6 +80,7 @@ import { AdminProvidersTab } from './admin/AdminProvidersTab.tsx';
 import { AdminReviewsTab } from './admin/AdminReviewsTab.tsx';
 import { AdminWebsiteTab } from './admin/AdminWebsiteTab.tsx';
 import { AdminOtpSettingsTab } from './admin/AdminOtpSettingsTab.tsx';
+import { AdminEmailSettingsTab } from './admin/AdminEmailSettingsTab.tsx';
 import { AdminPhase3Panel } from './phase3/AdminPhase3Panel.tsx';
 import {
   Button,
@@ -115,6 +118,7 @@ type AdminTab =
   | 'complaints'
   | 'website'
   | 'otp_sms'
+  | 'email_smtp'
   | 'operations'
   | 'logs';
 
@@ -161,6 +165,13 @@ export const AdminDashboard: React.FC<{
   // Shell UI state: quick search, notifications, profile menu (sidebar collapse & drawer handled by DashboardShell)
   const [globalSearch, setGlobalSearch] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [serverSearching, setServerSearching] = useState(false);
+  const [serverSearchResults, setServerSearchResults] = useState<{
+    bookings: BookingRecord[];
+    partners: SafeUser[];
+    customers: SafeUser[];
+    invoices: InvoiceRecord[];
+  } | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
@@ -686,13 +697,48 @@ export const AdminDashboard: React.FC<{
             { id: 'commissions' as const, label: 'Commission Rules', group: 'Finance' as const, icon: Percent },
             { id: 'website' as const, label: 'Website & Themes', group: 'Marketplace' as const, icon: Palette },
             { id: 'otp_sms' as const, label: 'OTP & SMS Settings', group: 'Finance' as const, icon: MessageSquareCode },
+            { id: 'email_smtp' as const, label: 'Email & SMTP', group: 'Finance' as const, icon: Mail },
           ]
         : []),
-      { id: 'operations', label: 'Operations & Disputes', group: 'Finance', icon: ShieldCheck },
+      { id: 'operations', label: 'Operations & Policies', group: 'Finance', icon: ShieldCheck },
       { id: 'logs', label: 'Activity Logs', group: 'Finance', icon: Activity },
     ];
     return items;
   }, [isSuperAdmin, canManagePricing, data?.stats]);
+
+  // Debounced live search against role-scoped GET /api/admin/search
+  useEffect(() => {
+    const q = globalSearch.trim();
+    if (!q) {
+      setServerSearchResults(null);
+      setServerSearching(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    setServerSearching(true);
+    const t = setTimeout(async () => {
+      try {
+        const res = await apiFetch<{
+          bookings: BookingRecord[];
+          partners: SafeUser[];
+          customers: SafeUser[];
+          invoices: InvoiceRecord[];
+        }>(`/api/admin/search?q=${encodeURIComponent(q)}`, { signal: ctrl.signal });
+        if (!ctrl.signal.aborted) {
+          setServerSearchResults(res);
+          setServerSearching(false);
+        }
+      } catch {
+        if (!ctrl.signal.aborted) {
+          setServerSearching(false);
+        }
+      }
+    }, 300);
+    return () => {
+      clearTimeout(t);
+      ctrl.abort();
+    };
+  }, [globalSearch]);
 
   const unreadCount = useMemo(
     () => notifications.filter((n) => !n.isRead).length,
@@ -739,77 +785,102 @@ export const AdminDashboard: React.FC<{
         });
       });
 
-    if (data) {
-      data.bookings
-        .filter(
-          (b) =>
-            b.bookingCode.toLowerCase().includes(q) ||
-            b.customerName.toLowerCase().includes(q) ||
-            b.serviceName.toLowerCase().includes(q) ||
-            (b.cityName || '').toLowerCase().includes(q)
-        )
-        .slice(0, 4)
-        .forEach((b) => {
-          results.push({
-            id: `bk-${b.id}`,
-            kind: 'Booking',
-            title: `${b.bookingCode} · ${b.serviceName}`,
-            subtitle: `${b.customerName} · ${b.cityName || 'Assam'} · ${b.status}`,
-            onSelect: () => {
-              setTab('bookings');
-              setGlobalSearch('');
-              setSearchOpen(false);
-            },
-          });
-        });
+    const sourceBookings = serverSearchResults?.bookings ?? data?.bookings ?? [];
+    const sourcePartners = serverSearchResults?.partners ?? data?.partners ?? [];
+    const sourceCustomers = serverSearchResults?.customers ?? data?.customers ?? [];
+    const sourceInvoices = serverSearchResults?.invoices ?? data?.invoices ?? [];
 
-      data.partners
-        .filter(
-          (p) =>
-            p.fullName.toLowerCase().includes(q) ||
-            p.email.toLowerCase().includes(q) ||
-            (p.partnerProfile?.primarySkill || '').toLowerCase().includes(q)
-        )
-        .slice(0, 3)
-        .forEach((p) => {
-          results.push({
-            id: `pt-${p.id}`,
-            kind: 'Provider',
-            title: p.fullName,
-            subtitle: `${p.partnerProfile?.primarySkill || 'Provider'} · ${p.partnerProfile?.cityName || 'Assam'} · ${p.partnerProfile?.approvalStatus || ''}`,
-            onSelect: () => {
-              setTab('partners');
-              setGlobalSearch('');
-              setSearchOpen(false);
-            },
-          });
+    sourceBookings
+      .filter(
+        (b) =>
+          b.bookingCode.toLowerCase().includes(q) ||
+          b.customerName.toLowerCase().includes(q) ||
+          b.serviceName.toLowerCase().includes(q) ||
+          (b.cityName || '').toLowerCase().includes(q)
+      )
+      .slice(0, 4)
+      .forEach((b) => {
+        results.push({
+          id: `bk-${b.id}`,
+          kind: 'Booking',
+          title: `${b.bookingCode} · ${b.serviceName}`,
+          subtitle: `${b.customerName} · ${b.cityName || 'Assam'} · ${b.status}`,
+          onSelect: () => {
+            setTab('bookings');
+            setGlobalSearch('');
+            setSearchOpen(false);
+          },
         });
+      });
 
-      data.customers
-        .filter(
-          (c) =>
-            c.fullName.toLowerCase().includes(q) ||
-            c.email.toLowerCase().includes(q) ||
-            c.phone.toLowerCase().includes(q)
-        )
-        .slice(0, 3)
-        .forEach((c) => {
-          results.push({
-            id: `cu-${c.id}`,
-            kind: 'Customer',
-            title: c.fullName,
-            subtitle: `${c.email} · ${c.phone}`,
-            onSelect: () => {
-              setTab('customers');
-              setGlobalSearch('');
-              setSearchOpen(false);
-            },
-          });
+    sourcePartners
+      .filter(
+        (p) =>
+          p.fullName.toLowerCase().includes(q) ||
+          p.email.toLowerCase().includes(q) ||
+          (p.partnerProfile?.primarySkill || '').toLowerCase().includes(q)
+      )
+      .slice(0, 3)
+      .forEach((p) => {
+        results.push({
+          id: `pt-${p.id}`,
+          kind: 'Provider',
+          title: p.fullName,
+          subtitle: `${p.partnerProfile?.primarySkill || 'Provider'} · ${p.partnerProfile?.cityName || 'Assam'} · ${p.partnerProfile?.approvalStatus || ''}`,
+          onSelect: () => {
+            setTab('partners');
+            setGlobalSearch('');
+            setSearchOpen(false);
+          },
         });
-    }
+      });
 
-    return results.slice(0, 10);
-  }, [globalSearch, navItems, data]);
+    sourceCustomers
+      .filter(
+        (c) =>
+          c.fullName.toLowerCase().includes(q) ||
+          c.email.toLowerCase().includes(q) ||
+          c.phone.toLowerCase().includes(q)
+      )
+      .slice(0, 3)
+      .forEach((c) => {
+        results.push({
+          id: `cu-${c.id}`,
+          kind: 'Customer',
+          title: c.fullName,
+          subtitle: `${c.email} · ${c.phone}`,
+          onSelect: () => {
+            setTab('customers');
+            setGlobalSearch('');
+            setSearchOpen(false);
+          },
+        });
+      });
+
+    sourceInvoices
+      .filter(
+        (inv) =>
+          inv.invoiceNumber.toLowerCase().includes(q) ||
+          inv.customerName.toLowerCase().includes(q) ||
+          inv.description.toLowerCase().includes(q)
+      )
+      .slice(0, 2)
+      .forEach((inv) => {
+        results.push({
+          id: `inv-${inv.id}`,
+          kind: 'Invoice',
+          title: `${inv.invoiceNumber} · ${formatINR(inv.totalAmount)}`,
+          subtitle: `${inv.customerName} · ${inv.status}`,
+          onSelect: () => {
+            setTab('invoices');
+            setGlobalSearch('');
+            setSearchOpen(false);
+          },
+        });
+      });
+
+    return results.slice(0, 12);
+  }, [globalSearch, navItems, data, serverSearchResults]);
 
   const activeTabLabel = navItems.find((i) => i.id === tab)?.label || 'Overview';
 
@@ -850,7 +921,11 @@ export const AdminDashboard: React.FC<{
               {/* Global Quick Search */}
               <div ref={searchRef} className="relative hidden md:block">
                 <div className="relative flex items-center">
-                  <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  {serverSearching ? (
+                    <Loader2 className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[#EA580C] animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  )}
                   <input
                     type="search"
                     value={globalSearch}
@@ -859,7 +934,7 @@ export const AdminDashboard: React.FC<{
                       setGlobalSearch(e.target.value);
                       setSearchOpen(true);
                     }}
-                    placeholder="Search bookings, pros, sections…"
+                    placeholder="Search bookings, pros, invoices…"
                     aria-label="Quick search"
                     className="w-56 xl:w-72 rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 py-1.5 text-xs text-[#0F2342] placeholder:text-slate-400 focus:border-[#0F2342] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0F2342]/10 transition-colors"
                   />
@@ -1792,8 +1867,15 @@ export const AdminDashboard: React.FC<{
                 {tab === 'otp_sms' && isSuperAdmin && (
                   <AdminOtpSettingsTab onMaintenanceChanged={() => void onCatalogRefresh()} />
                 )}
+                {tab === 'email_smtp' && isSuperAdmin && (
+                  <AdminEmailSettingsTab />
+                )}
                 {tab === 'operations' && (
-                  <AdminPhase3Panel isSuperAdmin={isSuperAdmin} />
+                  <AdminPhase3Panel
+                    isSuperAdmin={isSuperAdmin}
+                    cities={data.cities}
+                    services={data.services}
+                  />
                 )}
                 {tab === 'logs' && <AdminLogsTab logs={data.logs} />}
               </>

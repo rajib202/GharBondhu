@@ -15,7 +15,9 @@ import {
   addProviderBlockedDate,
   addProviderDocument,
   applyReferralCode,
+  cancelBookingByProviderUnable,
   cancelBookingWithPolicy,
+  createCancellationPolicyRule,
   createCoupon,
   createRefundDispute,
   decideRefundDispute,
@@ -28,12 +30,14 @@ import {
   getProviderAvailability,
   listBookingMessages,
   listBookingReschedules,
+  listCancellationLiabilities,
   listCancellationPolicyRules,
   listCoupons,
   listNoShowReports,
   listProviderDocuments,
   listRefundDisputes,
   listRefundLedgerEntries,
+  payCancellationLiability,
   redeemCouponOnBooking,
   reportNoShow,
   requestBookingReschedule,
@@ -45,7 +49,9 @@ import {
   toggleCouponActive,
   updateCancellationPolicyRule,
   validateCouponForOrder,
+  waiveCancellationLiability,
 } from '../services/phase3Service.ts';
+import { dispatchMarketplaceEventEmails } from '../services/emailNotificationService.ts';
 import { translateDatabaseError } from '../utils/errors.ts';
 
 const router = Router();
@@ -324,6 +330,41 @@ router.get('/cancellation-policies', async (_req, res) => {
   }
 });
 
+router.post('/admin/cancellation-policies', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const parsed = z
+      .object({
+        name: z.string().trim().min(2).max(120),
+        appliesToStatus: z.string().trim().min(2).max(60).default('ANY'),
+        cityId: z.coerce.number().int().positive().nullable().optional(),
+        serviceId: z.coerce.number().int().positive().nullable().optional(),
+        minHoursBefore: z.coerce.number().int().min(0).max(720).default(0),
+        freeWindowHours: z.coerce.number().int().min(0).max(720).default(6),
+        feeType: z.enum(['percent', 'flat']).default('percent'),
+        feePercent: z.coerce.number().min(0).max(100).default(0),
+        flatFee: z.coerce.number().min(0).max(50000).default(0),
+        refundPercent: z.coerce.number().min(0).max(100).default(100),
+        providerCompensationPercent: z.coerce.number().min(0).max(100).default(0),
+        maxReschedulesPerBooking: z.coerce.number().int().min(0).max(10).default(2),
+        rescheduleFreeHoursBefore: z.coerce.number().int().min(0).max(168).default(6),
+        rescheduleFee: z.coerce.number().min(0).max(5000).default(0),
+        description: z.string().trim().max(320).default(''),
+        isActive: z.boolean().default(true),
+        priority: z.coerce.number().int().min(1).max(1000).default(25),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid policy configuration.' });
+    const rule = await createCancellationPolicyRule(req.user!, {
+      ...parsed.data,
+      cityId: parsed.data.cityId ?? null,
+      serviceId: parsed.data.serviceId ?? null,
+    });
+    res.status(201).json({ rule });
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
 router.put('/admin/cancellation-policies/:id', requireRole('admin'), async (req: AuthRequest, res) => {
   try {
     const id = asId(req.params.id);
@@ -331,7 +372,12 @@ router.put('/admin/cancellation-policies/:id', requireRole('admin'), async (req:
     const parsed = z
       .object({
         name: z.string().trim().min(2).max(120).optional(),
+        appliesToStatus: z.string().trim().min(2).max(60).optional(),
+        cityId: z.coerce.number().int().positive().nullable().optional(),
+        serviceId: z.coerce.number().int().positive().nullable().optional(),
         minHoursBefore: z.coerce.number().int().min(0).max(720).optional(),
+        freeWindowHours: z.coerce.number().int().min(0).max(720).optional(),
+        feeType: z.enum(['percent', 'flat']).optional(),
         feePercent: z.coerce.number().min(0).max(100).optional(),
         flatFee: z.coerce.number().min(0).max(50000).optional(),
         refundPercent: z.coerce.number().min(0).max(100).optional(),
@@ -341,6 +387,7 @@ router.put('/admin/cancellation-policies/:id', requireRole('admin'), async (req:
         rescheduleFee: z.coerce.number().min(0).max(5000).optional(),
         description: z.string().trim().max(320).optional(),
         isActive: z.boolean().optional(),
+        priority: z.coerce.number().int().min(1).max(1000).optional(),
       })
       .safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid policy configuration.' });
@@ -366,10 +413,91 @@ router.post('/bookings/:id/cancel-with-policy', requireAuth, async (req: AuthReq
   try {
     const id = asId(req.params.id);
     if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
-    const parsed = z.object({ reason: z.string().trim().min(3).max(320) }).safeParse(req.body);
+    const parsed = z
+      .object({
+        reason: z.string().trim().max(320).optional(),
+        reasonCode: z.string().trim().max(60).optional(),
+        reasonText: z.string().trim().max(320).optional(),
+      })
+      .safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Please provide a cancellation reason.' });
-    const result = await cancelBookingWithPolicy(req.user!, id, parsed.data.reason);
+    const input = parsed.data.reasonCode
+      ? { reasonCode: parsed.data.reasonCode, reasonText: parsed.data.reasonText }
+      : (parsed.data.reason || parsed.data.reasonText || '');
+    if (typeof input === 'string' && input.trim().length < 3) {
+      return res.status(400).json({ error: 'Please select or enter a cancellation reason.' });
+    }
+    const result = await cancelBookingWithPolicy(req.user!, id, input);
     res.json(result);
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
+router.post('/partner/jobs/:id/cancel', requireRole('partner'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job ID.' });
+    const parsed = z
+      .object({
+        reasonCode: z.string().trim().min(2).max(60),
+        reasonText: z.string().trim().max(320).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Select the reason you are unable to fulfil this booking.' });
+    }
+    const result = await cancelBookingByProviderUnable(req.user!, id, parsed.data);
+    res.json(result);
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
+router.get('/cancellation-liabilities', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const liabilities = await listCancellationLiabilities(req.user!);
+    res.json({ liabilities });
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
+router.post('/customer/cancellation-liabilities/:id/pay', requireRole('customer'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid cancellation liability ID.' });
+    const parsed = z
+      .object({
+        method: z.enum(['upi_manual', 'cash']).default('upi_manual'),
+        utrOrReference: z.string().trim().min(3).max(120),
+        notes: z.string().trim().max(240).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Provide a valid payment UTR or reference.' });
+    }
+    const liability = await payCancellationLiability(req.user!, id, parsed.data);
+    res.json({ liability });
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
+router.post('/admin/cancellation-liabilities/:id/waive', requireRole('admin', 'city_admin'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid cancellation liability ID.' });
+    const parsed = z
+      .object({
+        waiverReason: z.string().trim().min(4, 'Enter a short reason for waiving this cancellation fee.').max(340),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a waiver reason.' });
+    }
+    const liability = await waiveCancellationLiability(req.user!, id, parsed.data.waiverReason);
+    res.json({ liability });
   } catch (err) {
     handleErr(res, err);
   }
@@ -403,6 +531,21 @@ router.post('/bookings/:id/disputes', requireAuth, async (req: AuthRequest, res)
       return res.status(403).json({ error: 'You do not have permission to attach this evidence file.' });
     }
     const dispute = await createRefundDispute(req.user!, id, parsed.data);
+    const bkCityId = mysqlStore
+      ? (await mysqlStore.getBookingDetail(req.user!, id))?.cityId ?? null
+      : demoStore.bookings.find((b) => b.id === id)?.cityId ?? null;
+    dispatchMarketplaceEventEmails({
+      eventType: 'refund_dispute_opened',
+      dedupSeed: `${dispute.id}`,
+      cityId: bkCityId,
+      subject: `Dispute Opened (${dispute.bookingCode || `#${id}`})`,
+      lines: [
+        `${req.user!.fullName} opened a ${dispute.disputeType.replace(/_/g, ' ')} dispute on booking ${dispute.bookingCode}.`,
+        `Requested Amount: ₹${dispute.requestedAmount}`,
+        `Reason: ${dispute.reason}`,
+      ],
+      ctaLabel: 'Review and adjudicate in the GharBondhu Refund & Dispute Ledger.',
+    });
     res.status(201).json({ dispute });
   } catch (err) {
     handleErr(res, err);

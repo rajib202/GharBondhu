@@ -22,9 +22,9 @@ const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
 };
 
 const BUTTON_SIZES: Record<ButtonSize, string> = {
-  sm: 'px-3 py-1.5 text-xs gap-1.5 min-h-[34px]',
-  md: 'px-4 py-2 text-sm gap-2 min-h-[40px]',
-  lg: 'px-5 py-2.5 text-sm gap-2 min-h-[44px]',
+  sm: 'px-3 py-1.5 text-xs gap-1.5 min-h-[38px] sm:min-h-[36px]',
+  md: 'px-4 py-2 text-sm gap-2 min-h-[44px] sm:min-h-[40px]',
+  lg: 'px-5 py-2.5 text-sm gap-2 min-h-[48px] sm:min-h-[44px]',
 };
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -54,7 +54,7 @@ export const SurfaceCard: React.FC<{
   padded?: boolean;
 }> = ({ children, className = '', padded = true }) => (
   <div
-    className={`rounded-xl border border-slate-200 bg-white ${padded ? 'p-5 sm:p-6' : ''} ${className}`}
+    className={`rounded-xl border border-slate-200 bg-white ${padded ? 'p-4 sm:p-6' : ''} ${className}`}
   >
     {children}
   </div>
@@ -87,17 +87,27 @@ export const KpiMetricCard: React.FC<{
   helper?: string;
   icon?: React.ComponentType<{ className?: string }>;
   onClick?: () => void;
-}> = ({ label, value, helper, icon: Icon, onClick }) => {
+  active?: boolean;
+}> = ({ label, value, helper, icon: Icon, onClick, active = false }) => {
   const content = (
     <>
       <div className="flex items-start justify-between gap-3">
         <p className="text-xs font-medium text-slate-500">{label}</p>
-        {Icon && <Icon className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />}
+        {Icon && (
+          <Icon
+            className={`h-4 w-4 shrink-0 ${active ? 'text-[#EA580C]' : 'text-slate-400'}`}
+            aria-hidden="true"
+          />
+        )}
       </div>
       <p className="mt-2 font-display text-2xl font-bold tracking-tight text-[#0F2342] tabular-nums">
         {value}
       </p>
-      {helper && <p className="mt-1 text-xs text-slate-500 truncate">{helper}</p>}
+      {helper && (
+        <p className="mt-1 text-xs text-slate-500 truncate">
+          {helper}
+        </p>
+      )}
     </>
   );
 
@@ -106,7 +116,11 @@ export const KpiMetricCard: React.FC<{
       <button
         type="button"
         onClick={onClick}
-        className="w-full text-left rounded-xl border border-slate-200 bg-white p-5 hover:border-slate-300 transition-colors duration-150"
+        className={`w-full min-h-[44px] text-left rounded-xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer hover:-translate-y-0.5 active:translate-y-0 focus-visible:ring-2 focus-visible:ring-[#0F2342]/20 ${
+          active
+            ? 'border-[#0F2342] bg-[#F8FAFC]'
+            : 'border-slate-200 bg-white hover:border-[#0F2342]/40'
+        }`}
       >
         {content}
       </button>
@@ -114,7 +128,7 @@ export const KpiMetricCard: React.FC<{
   }
 
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-5">
+    <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
       {content}
     </div>
   );

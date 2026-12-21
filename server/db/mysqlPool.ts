@@ -13,6 +13,8 @@ import type {
   BookingEstimateItem,
   BookingEstimateRecord,
   BookingMediaEntry,
+  BookingPaymentPreview,
+  BookingPaymentStatus,
   BookingRecord,
   BookingStatus,
   CityAdminPermissions,
@@ -40,6 +42,7 @@ import type {
   PartnerCommissionRecord,
   PartsExpectation,
   PaymentMethod,
+  PaymentPolicyRule,
   PayoutMethod,
   PayoutRequestStatus,
   PricingType,
@@ -73,6 +76,7 @@ import type {
 } from '../../src/shared/types.ts';
 import { ADMIN_ENV, BCRYPT_ROUNDS, MYSQL_CONFIG, OTP_CONFIG, formatDateOnly } from '../config.ts';
 import { AppError } from '../utils/errors.ts';
+import { computeBookingPaymentPreview } from '../../src/shared/cancellations.ts';
 import {
   decryptCustomerOtp,
   encryptCustomerOtp,
@@ -169,7 +173,7 @@ export class MySQLDataStore {
   }
 
   async healthPing(): Promise<void> {
-    await this.pool.query('SELECT 1');
+    await this.pool.query({ sql: 'SELECT 1', timeout: 5000 });
   }
 
   getPool(): Pool {
@@ -759,6 +763,226 @@ export class MySQLDataStore {
       );
     }
     return this.getUserById(user.id);
+  }
+
+  async updateUserPassword(userId: number, newPassword: string): Promise<boolean> {
+    const hash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
+    const [res] = await this.pool.query<ResultSetHeader>(
+      'UPDATE users SET password_hash = ? WHERE id = ?',
+      [hash, userId]
+    );
+    return res.affectedRows > 0;
+  }
+
+  private defaultPaymentPolicyRule(): PaymentPolicyRule {
+    return {
+      id: 1,
+      ruleKey: 'default_global',
+      name: 'Standard Marketplace Checkout',
+      cityId: null,
+      cityName: null,
+      serviceId: null,
+      serviceName: null,
+      advanceType: 'none',
+      advanceValue: 0,
+      advanceCompulsory: false,
+      payOnSiteAllowed: true,
+      upiManualAllowed: true,
+      onlineAllowed: false,
+      platformFeeFlat: 0,
+      platformFeePercent: 0,
+      description: 'Customers may pay on site after inspection/completion or pay via manual UPI QR.',
+      isActive: true,
+      priority: 100,
+    };
+  }
+
+  async listPaymentPolicyRules(): Promise<PaymentPolicyRule[]> {
+    try {
+      const [rows] = await this.pool.query<RowDataPacket[]>(
+        `SELECT r.*, c.name AS city_name, s.name AS service_name
+         FROM payment_policy_rules r
+         LEFT JOIN cities c ON c.id = r.city_id
+         LEFT JOIN services s ON s.id = r.service_id
+         ORDER BY r.priority ASC, r.id ASC`
+      );
+      if (!rows.length) return [this.defaultPaymentPolicyRule()];
+      return rows.map((r) => ({
+        id: Number(r.id),
+        ruleKey: String(r.rule_key),
+        name: String(r.name),
+        cityId: r.city_id !== null && r.city_id !== undefined ? Number(r.city_id) : null,
+        cityName: r.city_name ? String(r.city_name) : null,
+        serviceId: r.service_id !== null && r.service_id !== undefined ? Number(r.service_id) : null,
+        serviceName: r.service_name ? String(r.service_name) : null,
+        advanceType: (r.advance_type || 'none') as PaymentPolicyRule['advanceType'],
+        advanceValue: Number(r.advance_value || 0),
+        advanceCompulsory: Boolean(Number(r.advance_compulsory)),
+        payOnSiteAllowed: Boolean(Number(r.pay_on_site_allowed)),
+        upiManualAllowed: Boolean(Number(r.upi_manual_allowed)),
+        onlineAllowed: Boolean(Number(r.online_allowed)),
+        platformFeeFlat: Number(r.platform_fee_flat || 0),
+        platformFeePercent: Number(r.platform_fee_percent || 0),
+        description: String(r.description || ''),
+        isActive: Boolean(Number(r.is_active)),
+        priority: Number(r.priority || 100),
+        updatedAt: r.updated_at ? new Date(r.updated_at as string).toISOString() : undefined,
+      }));
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'ER_NO_SUCH_TABLE' || code === '42S02') {
+        return [this.defaultPaymentPolicyRule()];
+      }
+      throw err;
+    }
+  }
+
+  async resolvePaymentPolicyForBooking(cityId?: number | null, serviceId?: number | null): Promise<PaymentPolicyRule> {
+    const rules = (await this.listPaymentPolicyRules()).filter((r) => r.isActive);
+    const sortFn = (a: PaymentPolicyRule, b: PaymentPolicyRule) => a.priority - b.priority || a.id - b.id;
+    const candidates = [
+      rules.filter((r) => cityId && serviceId && r.cityId === cityId && r.serviceId === serviceId).sort(sortFn),
+      rules.filter((r) => serviceId && r.cityId === null && r.serviceId === serviceId).sort(sortFn),
+      rules.filter((r) => cityId && r.cityId === cityId && r.serviceId === null).sort(sortFn),
+      rules.filter((r) => r.cityId === null && r.serviceId === null).sort(sortFn),
+    ];
+    for (const bucket of candidates) {
+      if (bucket.length > 0) return bucket[0];
+    }
+    return this.defaultPaymentPolicyRule();
+  }
+
+  async previewBookingPayment(input: {
+    cityId?: number | null;
+    serviceId: number;
+    baseAmount?: number;
+  }): Promise<BookingPaymentPreview> {
+    let baseAmt = input.baseAmount !== undefined && Number.isFinite(input.baseAmount) ? Number(input.baseAmount) : 0;
+    if (!baseAmt) {
+      const [svcs] = await this.pool.query<RowDataPacket[]>(
+        'SELECT base_price FROM services WHERE id = ? LIMIT 1',
+        [input.serviceId]
+      );
+      if (svcs.length) baseAmt = Number(svcs[0].base_price || 0);
+      if (input.cityId) {
+        const [cpRows] = await this.pool.query<RowDataPacket[]>(
+          'SELECT starting_price FROM city_service_pricing WHERE city_id = ? AND service_id = ? LIMIT 1',
+          [input.cityId, input.serviceId]
+        );
+        if (cpRows.length) baseAmt = Number(cpRows[0].starting_price || baseAmt);
+      }
+    }
+    const rule = await this.resolvePaymentPolicyForBooking(input.cityId ?? null, input.serviceId);
+    return computeBookingPaymentPreview(rule, baseAmt);
+  }
+
+  async upsertPaymentPolicyRule(
+    actor: SafeUser,
+    id: number | null,
+    input: {
+      name: string;
+      cityId?: number | null;
+      serviceId?: number | null;
+      advanceType: 'none' | 'flat' | 'percent';
+      advanceValue: number;
+      advanceCompulsory: boolean;
+      payOnSiteAllowed: boolean;
+      upiManualAllowed: boolean;
+      onlineAllowed?: boolean;
+      platformFeeFlat: number;
+      platformFeePercent: number;
+      description?: string;
+      isActive: boolean;
+      priority?: number;
+    }
+  ): Promise<PaymentPolicyRule> {
+    if (actor.role !== 'admin') throw new AppError(403, 'Only Super Admin can configure payment policies.');
+    if (!input.payOnSiteAllowed && !input.upiManualAllowed && !input.onlineAllowed) {
+      throw new AppError(400, 'At least one payment method (Pay on Site or UPI) must remain enabled.');
+    }
+    if (id) {
+      await this.pool.query(
+        `UPDATE payment_policy_rules SET
+           name = ?,
+           city_id = ?,
+           service_id = ?,
+           advance_type = ?,
+           advance_value = ?,
+           advance_compulsory = ?,
+           pay_on_site_allowed = ?,
+           upi_manual_allowed = ?,
+           online_allowed = ?,
+           platform_fee_flat = ?,
+           platform_fee_percent = ?,
+           description = ?,
+           is_active = ?,
+           priority = COALESCE(?, priority),
+           updated_by = ?
+         WHERE id = ?`,
+        [
+          input.name.trim(),
+          input.cityId ?? null,
+          input.serviceId ?? null,
+          input.advanceType,
+          Math.max(0, roundCurrency(input.advanceValue)),
+          input.advanceCompulsory ? 1 : 0,
+          input.payOnSiteAllowed ? 1 : 0,
+          input.upiManualAllowed ? 1 : 0,
+          input.onlineAllowed ? 1 : 0,
+          Math.max(0, roundCurrency(input.platformFeeFlat)),
+          Math.max(0, Math.min(30, roundCurrency(input.platformFeePercent))),
+          String(input.description || '').trim(),
+          input.isActive ? 1 : 0,
+          input.priority ?? null,
+          actor.id,
+          id,
+        ]
+      );
+      const list = await this.listPaymentPolicyRules();
+      const updated = list.find((r) => r.id === id);
+      if (!updated) throw new AppError(404, 'Payment policy rule not found.');
+      return updated;
+    }
+    const ruleKey = `policy_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const [res] = await this.pool.query<ResultSetHeader>(
+      `INSERT INTO payment_policy_rules
+       (rule_key, name, city_id, service_id, advance_type, advance_value, advance_compulsory, pay_on_site_allowed, upi_manual_allowed, online_allowed, platform_fee_flat, platform_fee_percent, description, is_active, priority, updated_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        ruleKey,
+        input.name.trim(),
+        input.cityId ?? null,
+        input.serviceId ?? null,
+        input.advanceType,
+        Math.max(0, roundCurrency(input.advanceValue)),
+        input.advanceCompulsory ? 1 : 0,
+        input.payOnSiteAllowed ? 1 : 0,
+        input.upiManualAllowed ? 1 : 0,
+        input.onlineAllowed ? 1 : 0,
+        Math.max(0, roundCurrency(input.platformFeeFlat)),
+        Math.max(0, Math.min(30, roundCurrency(input.platformFeePercent))),
+        String(input.description || '').trim(),
+        input.isActive ? 1 : 0,
+        input.priority ?? 50,
+        actor.id,
+      ]
+    );
+    const list = await this.listPaymentPolicyRules();
+    return list.find((r) => r.id === res.insertId)!;
+  }
+
+  async deletePaymentPolicyRule(actor: SafeUser, id: number): Promise<boolean> {
+    if (actor.role !== 'admin') throw new AppError(403, 'Only Super Admin can delete payment policies.');
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT rule_key FROM payment_policy_rules WHERE id = ? LIMIT 1',
+      [id]
+    );
+    if (!rows.length) return false;
+    if (rows[0].rule_key === 'default_global') {
+      throw new AppError(400, 'Default global payment rule cannot be deleted; edit it instead.');
+    }
+    const [res] = await this.pool.query<ResultSetHeader>('DELETE FROM payment_policy_rules WHERE id = ?', [id]);
+    return res.affectedRows > 0;
   }
 
   async listUsersByRole(role: UserRole, scopedCityId?: number | null): Promise<SafeUser[]> {
@@ -1462,6 +1686,15 @@ export class MySQLDataStore {
         baseAmount: r.base_amount !== null && r.base_amount !== undefined ? Number(r.base_amount) : Number(r.quoted_amount),
         approvedAdditionalAmount: Number(r.approved_additional_amount || 0),
         pricingType: (r.pricing_type || r.service_pricing_type || 'fixed') as PricingType,
+        selectedPaymentMethod: (r.selected_payment_method || 'cash') as PaymentMethod,
+        paymentStatus: (r.payment_status || 'unpaid') as BookingPaymentStatus,
+        minimumAdvanceAmount: Number(r.minimum_advance_amount || 0),
+        advancePaidAmount: Number(r.advance_paid_amount || 0),
+        remainingPayableAmount:
+          r.remaining_payable_amount !== null && r.remaining_payable_amount !== undefined
+            ? Number(r.remaining_payable_amount)
+            : Number(r.quoted_amount || 0),
+        platformFeeAmount: Number(r.platform_fee_amount || 0),
         needsLocationReview: Boolean(r.needs_location_review),
         customerNotes: r.customer_notes || '',
         problemDescription: r.problem_description || '',
@@ -1477,6 +1710,11 @@ export class MySQLDataStore {
             ? null
             : Boolean(Number(r.original_scope_safe)),
         unresolvedReason: r.unresolved_reason || null,
+        cancellationReasonCode: r.cancellation_reason_code || null,
+        cancellationReasonText: r.cancellation_reason_text || null,
+        cancelledByRole: r.cancelled_by_role || null,
+        cancellationFeeAmount: Number(r.cancellation_fee_amount || 0),
+        refundableAmount: Number(r.refundable_amount || 0),
         completionNotes: r.completion_notes || '',
         beforePhotoUrl: r.before_photo_url || null,
         afterPhotoUrl: r.after_photo_url || null,
@@ -1560,11 +1798,34 @@ export class MySQLDataStore {
       partsExpectation?: PartsExpectation;
       knownPartName?: string | null;
       requirementPhotoUrl?: string | null;
+      idempotencyKey?: string | null;
+      selectedPaymentMethod?: PaymentMethod;
+      advancePaymentReference?: string | null;
+      payFullNow?: boolean;
     }
   ): Promise<BookingRecord> {
+    const cleanIdem = input.idempotencyKey ? String(input.idempotencyKey).trim().slice(0, 80) : '';
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
+      const [colCheck] = await conn.query<RowDataPacket[]>(
+        `SELECT COUNT(*) AS cnt FROM information_schema.columns
+         WHERE table_schema = DATABASE() AND table_name = 'bookings' AND column_name = 'idempotency_key'`
+      );
+      const has018Cols = Number(colCheck[0]?.cnt || 0) > 0;
+
+      if (has018Cols && cleanIdem) {
+        const [dupRows] = await conn.query<RowDataPacket[]>(
+          'SELECT id FROM bookings WHERE customer_id = ? AND idempotency_key = ? LIMIT 1',
+          [customer.id, cleanIdem]
+        );
+        if (dupRows.length) {
+          await conn.rollback();
+          const list = await this.listBookings({ bookingId: Number(dupRows[0].id) });
+          if (list[0]) return list[0];
+        }
+      }
+
       const [props] = await conn.query<RowDataPacket[]>(
         'SELECT id, label, city_id, service_area_id FROM properties WHERE id = ? AND customer_id = ? LIMIT 1',
         [input.propertyId, customer.id]
@@ -1627,6 +1888,38 @@ export class MySQLDataStore {
         }
         preferredProviderNote = ` (Preferred: ${provRows[0].full_name})`;
       }
+
+      const policyRule = await this.resolvePaymentPolicyForBooking(
+        prop.city_id ? Number(prop.city_id) : null,
+        input.serviceId
+      );
+      const paymentPreview = computeBookingPaymentPreview(policyRule, amount);
+      const chosenMethod: PaymentMethod =
+        input.selectedPaymentMethod || (paymentPreview.payOnSiteAllowed ? 'cash' : 'upi_manual');
+      if (chosenMethod === 'cash' && !paymentPreview.payOnSiteAllowed) {
+        throw new AppError(400, 'Pay on Site is currently disabled for this service/city policy. Please use UPI checkout.');
+      }
+      if (chosenMethod === 'upi_manual' && !paymentPreview.upiManualAllowed) {
+        throw new AppError(400, 'UPI checkout is currently disabled for this service/city policy. Please choose Pay on Site.');
+      }
+      const cleanRef = input.advancePaymentReference ? String(input.advancePaymentReference).trim().slice(0, 120) : '';
+      if (paymentPreview.advanceCompulsory && chosenMethod === 'cash' && cleanRef.length < 4) {
+        throw new AppError(
+          400,
+          `A minimum booking advance of ₹${paymentPreview.minimumAdvanceAmount} via UPI is required before confirming this booking.`
+        );
+      }
+
+      const totalPayable = paymentPreview.totalPayable;
+      const submittedPayAmount =
+        cleanRef.length >= 4
+          ? input.payFullNow || paymentPreview.minimumAdvanceAmount <= 0
+            ? totalPayable
+            : paymentPreview.minimumAdvanceAmount
+          : 0;
+      const initialPaymentStatus: BookingPaymentStatus =
+        submittedPayAmount > 0 ? 'payment_verification_pending' : 'unpaid';
+
       const partsExpectation: PartsExpectation = input.partsExpectation || 'unsure';
       const initialPrep: ProviderPrepStatus =
         partsExpectation === 'no'
@@ -1634,44 +1927,106 @@ export class MySQLDataStore {
           : partsExpectation === 'yes'
             ? 'parts_may_be_required'
             : 'inspection_required';
-      const [res] = await conn.query<ResultSetHeader>(
-        `INSERT INTO bookings (booking_code, customer_id, property_id, city_id, service_area_id, service_id, preferred_date, preferred_slot, status, quoted_amount, base_amount, approved_additional_amount, pricing_type, customer_notes, problem_description, parts_expectation, known_part_name, requirement_photo_url, provider_prep_status, active_estimate_status, needs_location_review)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'none', ?)`,
-        [
-          code,
-          customer.id,
-          input.propertyId,
-          prop.city_id ?? null,
-          prop.service_area_id ?? null,
-          input.serviceId,
-          input.preferredDate,
-          input.preferredSlot,
-          amount,
-          amount,
-          pricingType,
-          `${input.customerNotes}${preferredProviderNote}`.trim(),
-          String(input.problemDescription || '').trim() || null,
-          partsExpectation,
-          input.knownPartName ? String(input.knownPartName).trim().slice(0, 200) : null,
-          input.requirementPhotoUrl ? String(input.requirementPhotoUrl).trim().slice(0, 500) : null,
-          initialPrep,
-          prop.city_id ? 0 : 1,
-        ]
-      );
+
+      let insertId = 0;
+      if (has018Cols) {
+        const [res] = await conn.query<ResultSetHeader>(
+          `INSERT INTO bookings (booking_code, idempotency_key, customer_id, property_id, city_id, service_area_id, service_id, preferred_date, preferred_slot, status, quoted_amount, base_amount, approved_additional_amount, pricing_type, selected_payment_method, payment_status, minimum_advance_amount, advance_paid_amount, remaining_payable_amount, platform_fee_amount, customer_notes, problem_description, parts_expectation, known_part_name, requirement_photo_url, provider_prep_status, active_estimate_status, needs_location_review)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?)`,
+          [
+            code,
+            cleanIdem || null,
+            customer.id,
+            input.propertyId,
+            prop.city_id ?? null,
+            prop.service_area_id ?? null,
+            input.serviceId,
+            input.preferredDate,
+            input.preferredSlot,
+            amount,
+            amount,
+            pricingType,
+            chosenMethod,
+            initialPaymentStatus,
+            paymentPreview.minimumAdvanceAmount,
+            totalPayable,
+            paymentPreview.platformFeeAmount,
+            `${input.customerNotes}${preferredProviderNote}`.trim(),
+            String(input.problemDescription || '').trim() || null,
+            partsExpectation,
+            input.knownPartName ? String(input.knownPartName).trim().slice(0, 200) : null,
+            input.requirementPhotoUrl ? String(input.requirementPhotoUrl).trim().slice(0, 500) : null,
+            initialPrep,
+            prop.city_id ? 0 : 1,
+          ]
+        );
+        insertId = res.insertId;
+      } else {
+        const [res] = await conn.query<ResultSetHeader>(
+          `INSERT INTO bookings (booking_code, customer_id, property_id, city_id, service_area_id, service_id, preferred_date, preferred_slot, status, quoted_amount, base_amount, approved_additional_amount, pricing_type, customer_notes, problem_description, parts_expectation, known_part_name, requirement_photo_url, provider_prep_status, active_estimate_status, needs_location_review)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'none', ?)`,
+          [
+            code,
+            customer.id,
+            input.propertyId,
+            prop.city_id ?? null,
+            prop.service_area_id ?? null,
+            input.serviceId,
+            input.preferredDate,
+            input.preferredSlot,
+            amount,
+            amount,
+            pricingType,
+            `${input.customerNotes}${preferredProviderNote}`.trim(),
+            String(input.problemDescription || '').trim() || null,
+            partsExpectation,
+            input.knownPartName ? String(input.knownPartName).trim().slice(0, 200) : null,
+            input.requirementPhotoUrl ? String(input.requirementPhotoUrl).trim().slice(0, 500) : null,
+            initialPrep,
+            prop.city_id ? 0 : 1,
+          ]
+        );
+        insertId = res.insertId;
+      }
       await conn.query(
         "INSERT INTO booking_status_history (booking_id, from_status, to_status, changed_by, note) VALUES (?, NULL, 'Pending', ?, 'Booking submitted by customer')",
-        [res.insertId, customer.id]
+        [insertId, customer.id]
       );
-      const invNum = `INV-${new Date().getFullYear()}-${String(res.insertId).padStart(4, '0')}`;
-      await conn.query(
+      const invNum = `INV-${new Date().getFullYear()}-${String(insertId).padStart(4, '0')}`;
+      const [invRes] = await conn.query<ResultSetHeader>(
         `INSERT INTO invoices (invoice_number, customer_id, booking_id, description, subtotal, tax_amount, total_amount, status, due_date)
-         VALUES (?, ?, ?, ?, ?, 0, ?, 'Unpaid', ?)`,
-        [invNum, customer.id, res.insertId, `${svcs[0].name} — ${prop.label} (${code})`, amount, amount, input.preferredDate]
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          invNum,
+          customer.id,
+          insertId,
+          `${svcs[0].name} — ${prop.label} (${code})`,
+          amount,
+          paymentPreview.platformFeeAmount,
+          totalPayable,
+          submittedPayAmount > 0 ? 'Verification Pending' : 'Unpaid',
+          input.preferredDate,
+        ]
       );
+      if (submittedPayAmount > 0) {
+        await conn.query(
+          `INSERT INTO payments (invoice_id, customer_id, amount, method, utr_or_reference, verification_status, notes)
+           VALUES (?, ?, ?, 'upi_manual', ?, 'Pending Verification', ?)`,
+          [
+            invRes.insertId,
+            customer.id,
+            submittedPayAmount,
+            cleanRef,
+            submittedPayAmount < totalPayable
+              ? 'Booking advance payment submitted at checkout'
+              : 'Full booking payment submitted at checkout',
+          ]
+        );
+      }
       await conn.commit();
       await this.addNotification(customer.id, `Booking ${code} Received`, `Your ${svcs[0].name} request is pending confirmation.`);
       const list = await this.listBookings({ customerId: customer.id });
-      return list.find((b) => b.id === res.insertId)!;
+      return list.find((b) => b.id === insertId)!;
     } catch (err) {
       await conn.rollback();
       throw err;
@@ -3045,7 +3400,14 @@ export class MySQLDataStore {
     });
   }
 
-  async submitPayment(customer: SafeUser, invoiceId: number, method: PaymentMethod, utrOrReference: string, notes: string): Promise<InvoiceRecord> {
+  async submitPayment(
+    customer: SafeUser,
+    invoiceId: number,
+    method: PaymentMethod,
+    utrOrReference: string,
+    notes: string,
+    amount?: number
+  ): Promise<InvoiceRecord> {
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
@@ -3055,11 +3417,28 @@ export class MySQLDataStore {
       );
       if (!invs.length) throw new Error('Invoice not found.');
       if (invs[0].status === 'Paid') throw new Error('Invoice is already paid.');
+      const [paidRows] = await conn.query<RowDataPacket[]>(
+        "SELECT COALESCE(SUM(amount), 0) AS paid_sum FROM payments WHERE invoice_id = ? AND verification_status = 'Verified'",
+        [invoiceId]
+      );
+      const alreadyVerified = Number(paidRows[0]?.paid_sum || 0);
+      const remaining = Math.max(0, roundCurrency(Number(invs[0].total_amount) - alreadyVerified));
+      const payAmount =
+        amount !== undefined && Number.isFinite(amount) && amount > 0
+          ? Math.min(remaining || Number(invs[0].total_amount), roundCurrency(amount))
+          : remaining || Number(invs[0].total_amount);
+
       await conn.query(
         "INSERT INTO payments (invoice_id, customer_id, amount, method, utr_or_reference, verification_status, notes) VALUES (?, ?, ?, ?, ?, 'Pending Verification', ?)",
-        [invoiceId, customer.id, invs[0].total_amount, method, utrOrReference, notes]
+        [invoiceId, customer.id, payAmount, method, utrOrReference, notes]
       );
       await conn.query("UPDATE invoices SET status = 'Verification Pending' WHERE id = ?", [invoiceId]);
+      if (invs[0].booking_id) {
+        await conn.query(
+          "UPDATE bookings SET payment_status = 'payment_verification_pending' WHERE id = ?",
+          [invs[0].booking_id]
+        ).catch(() => undefined);
+      }
       await conn.commit();
     } catch (err) {
       await conn.rollback();
@@ -3098,10 +3477,11 @@ export class MySQLDataStore {
         throw new Error('Forbidden');
       }
       const [pRows] = await conn.query<RowDataPacket[]>(
-        'SELECT method, verification_status FROM payments WHERE id = ? AND invoice_id = ? LIMIT 1 FOR UPDATE',
+        'SELECT amount, method, verification_status FROM payments WHERE id = ? AND invoice_id = ? LIMIT 1 FOR UPDATE',
         [paymentId, invoiceId]
       );
       if (!pRows.length) throw new Error('Payment record not found.');
+      const payAmount = Number(pRows[0].amount || 0);
       const payMethod = String(pRows[0].method) as PaymentMethod;
       const currentPayStatus = String(pRows[0].verification_status || '');
 
@@ -3119,68 +3499,109 @@ export class MySQLDataStore {
         'UPDATE payments SET verification_status = ?, verified_by = ?, verified_at = NOW(), notes = COALESCE(?, notes) WHERE id = ? AND invoice_id = ?',
         [approve ? 'Verified' : 'Rejected', admin.id, notes || null, paymentId, invoiceId]
       );
+
+      const [sumRows] = await conn.query<RowDataPacket[]>(
+        "SELECT COALESCE(SUM(amount), 0) AS paid_sum FROM payments WHERE invoice_id = ? AND verification_status = 'Verified'",
+        [invoiceId]
+      );
+      const totalVerified = roundCurrency(Number(sumRows[0]?.paid_sum || 0));
+      const invTotal = roundCurrency(Number(inv.total_amount));
+      const isFullyPaid = totalVerified + 0.01 >= invTotal;
+
       if (approve) {
-        await conn.query("UPDATE invoices SET status = 'Paid', paid_at = NOW() WHERE id = ?", [invoiceId]);
-        if (inv.subscription_id) {
-          await conn.query("UPDATE subscriptions SET status = 'Active' WHERE id = ?", [inv.subscription_id]);
-        }
-        if (inv.booking_id) {
-          const [earnRows] = await conn.query<RowDataPacket[]>(
-            'SELECT * FROM provider_earnings WHERE booking_id = ? LIMIT 1 FOR UPDATE',
-            [inv.booking_id]
-          );
-          if (earnRows.length > 0) {
-            const e = earnRows[0];
-            if (e.customer_payment_mode && e.customer_payment_mode !== 'unsettled') {
-              throw new Error('Booking earning payment mode is already settled and cannot be overwritten.');
-            }
-            if (payMethod === 'upi_manual') {
-              await conn.query(
-                `UPDATE provider_earnings
-                 SET customer_payment_mode = 'upi_platform',
-                     platform_fee_status = 'collected',
-                     platform_fee_settled_at = NOW()
-                 WHERE id = ?`,
-                [e.id]
-              );
-              await this.accrueManagerCommissionIfEligibleTx(conn, Number(e.id));
-            } else if (payMethod === 'cash') {
-              if (e.payment_status === 'Paid' || Number(e.settled_amount ?? 0) > 0) {
-                throw new Error('Cannot mark booking as cash-collected after provider payout settlement has already begun.');
+        if (isFullyPaid) {
+          await conn.query("UPDATE invoices SET status = 'Paid', paid_at = NOW() WHERE id = ?", [invoiceId]);
+          if (inv.booking_id) {
+            await conn.query(
+              "UPDATE bookings SET payment_status = 'paid', advance_paid_amount = ?, remaining_payable_amount = 0 WHERE id = ?",
+              [totalVerified, inv.booking_id]
+            ).catch(() => undefined);
+          }
+          if (inv.subscription_id) {
+            await conn.query("UPDATE subscriptions SET status = 'Active' WHERE id = ?", [inv.subscription_id]);
+          }
+          if (inv.booking_id) {
+            const [earnRows] = await conn.query<RowDataPacket[]>(
+              'SELECT * FROM provider_earnings WHERE booking_id = ? LIMIT 1 FOR UPDATE',
+              [inv.booking_id]
+            );
+            if (earnRows.length > 0) {
+              const e = earnRows[0];
+              if (e.customer_payment_mode && e.customer_payment_mode !== 'unsettled') {
+                throw new Error('Booking earning payment mode is already settled and cannot be overwritten.');
               }
-              const providerEarning = Number(e.provider_earning);
-              const platformComm = Number(e.platform_commission);
-              await conn.query(
-                `UPDATE provider_earnings
-                 SET customer_payment_mode = 'cash_provider',
-                     platform_fee_status = 'unsettled',
-                     payment_status = 'Paid',
-                     settled_amount = ?
-                 WHERE id = ?`,
-                [providerEarning, e.id]
-              );
-              if (platformComm > 0) {
+              if (payMethod === 'upi_manual' || payMethod === 'online') {
                 await conn.query(
-                  `INSERT IGNORE INTO provider_cash_liabilities
-                   (booking_id, earning_id, provider_id, city_id, gross_cash_received, platform_commission_due, amount_collected, status)
-                   VALUES (?, ?, ?, ?, ?, ?, 0.00, 'outstanding')`,
-                  [Number(inv.booking_id), Number(e.id), Number(e.provider_id), e.city_id ?? null, Number(e.gross_amount), platformComm]
+                  `UPDATE provider_earnings
+                   SET customer_payment_mode = 'upi_platform',
+                       platform_fee_status = 'collected',
+                       platform_fee_settled_at = NOW()
+                   WHERE id = ?`,
+                  [e.id]
                 );
+                await this.accrueManagerCommissionIfEligibleTx(conn, Number(e.id));
+              } else if (payMethod === 'cash') {
+                if (e.payment_status === 'Paid' || Number(e.settled_amount ?? 0) > 0) {
+                  throw new Error('Cannot mark booking as cash-collected after provider payout settlement has already begun.');
+                }
+                const providerEarning = Number(e.provider_earning);
+                const platformComm = Number(e.platform_commission);
+                await conn.query(
+                  `UPDATE provider_earnings
+                   SET customer_payment_mode = 'cash_provider',
+                       platform_fee_status = 'unsettled',
+                       payment_status = 'Paid',
+                       settled_amount = ?
+                   WHERE id = ?`,
+                  [providerEarning, e.id]
+                );
+                if (platformComm > 0) {
+                  await conn.query(
+                    `INSERT IGNORE INTO provider_cash_liabilities
+                     (booking_id, earning_id, provider_id, city_id, gross_cash_received, platform_commission_due, amount_collected, status)
+                     VALUES (?, ?, ?, ?, ?, ?, 0.00, 'outstanding')`,
+                    [Number(inv.booking_id), Number(e.id), Number(e.provider_id), e.city_id ?? null, Number(e.gross_amount), platformComm]
+                  );
+                }
               }
             }
           }
+          await conn.query(
+            'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
+            [
+              Number(inv.customer_id),
+              invCityId,
+              `Payment Verified: ${inv.invoice_number}`.slice(0, 140),
+              `₹${inv.total_amount} verified. Thank you for choosing GharBondhu.`.slice(0, 360),
+            ]
+          );
+        } else {
+          const remaining = Math.max(0, roundCurrency(invTotal - totalVerified));
+          await conn.query("UPDATE invoices SET status = 'Unpaid' WHERE id = ?", [invoiceId]);
+          if (inv.booking_id) {
+            await conn.query(
+              "UPDATE bookings SET payment_status = 'partially_paid', advance_paid_amount = ?, remaining_payable_amount = ? WHERE id = ?",
+              [totalVerified, remaining, inv.booking_id]
+            ).catch(() => undefined);
+          }
+          await conn.query(
+            'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
+            [
+              Number(inv.customer_id),
+              invCityId,
+              `Advance Verified: ${inv.invoice_number}`.slice(0, 140),
+              `₹${payAmount} advance verified. Remaining ₹${remaining} due upon service completion.`.slice(0, 360),
+            ]
+          );
         }
-        await conn.query(
-          'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
-          [
-            Number(inv.customer_id),
-            invCityId,
-            `Payment Verified: ${inv.invoice_number}`.slice(0, 140),
-            `₹${inv.total_amount} verified. Thank you for choosing GharBondhu.`.slice(0, 360),
-          ]
-        );
       } else {
         await conn.query("UPDATE invoices SET status = 'Unpaid' WHERE id = ?", [invoiceId]);
+        if (inv.booking_id) {
+          await conn.query(
+            'UPDATE bookings SET payment_status = ? WHERE id = ?',
+            [totalVerified > 0 ? 'partially_paid' : 'unpaid', inv.booking_id]
+          ).catch(() => undefined);
+        }
         await conn.query(
           'INSERT INTO notifications (user_id, city_id, title, message) VALUES (?, ?, ?, ?)',
           [
@@ -3193,7 +3614,7 @@ export class MySQLDataStore {
       }
       await conn.query(
         'INSERT INTO admin_activity_logs (admin_id, action, entity_type, entity_id, details) VALUES (?, ?, ?, ?, ?)',
-        [admin.id, approve ? 'PAYMENT_VERIFIED' : 'PAYMENT_REJECTED', 'invoice', invoiceId, `${inv.invoice_number} — ₹${inv.total_amount}`.slice(0, 360)]
+        [admin.id, approve ? 'PAYMENT_VERIFIED' : 'PAYMENT_REJECTED', 'invoice', invoiceId, `${inv.invoice_number} — ₹${payAmount}`.slice(0, 360)]
       );
       await conn.commit();
       const scoped = admin.role === 'city_admin' ? (admin.cityAdminProfile?.cityId ?? -1) : null;

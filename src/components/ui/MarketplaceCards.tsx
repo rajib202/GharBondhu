@@ -121,10 +121,10 @@ export const CategoryTileCard: React.FC<{
       type="button"
       onClick={onClick}
       aria-pressed={active}
-      className={`min-h-[44px] w-[148px] sm:w-auto shrink-0 sm:shrink snap-start rounded-xl border p-3.5 sm:p-5 text-left transition-colors duration-150 ${
+      className={`min-h-[44px] w-[160px] sm:w-auto shrink-0 sm:shrink snap-start rounded-xl border p-4 sm:p-5 text-left transition-all duration-150 focus-visible:ring-2 focus-visible:ring-[#0F2342]/20 ${
         active
-          ? 'border-[#0F2342] bg-[#0F2342] text-white'
-          : 'border-slate-200 bg-white hover:border-slate-300'
+          ? 'border-[#0F2342] bg-[#0F2342] text-white shadow-xs'
+          : 'border-slate-200 bg-white hover:border-[#0F2342]/35 hover:-translate-y-0.5'
       }`}
       style={
         active
@@ -134,23 +134,23 @@ export const CategoryTileCard: React.FC<{
     >
       <div className="flex items-center justify-between gap-2">
         <div
-          className={`h-9 w-9 sm:h-10 sm:w-10 rounded-lg flex items-center justify-center shrink-0 ${
+          className={`h-10 w-10 rounded-lg flex items-center justify-center shrink-0 ${
             active ? 'bg-white/15' : 'gb-theme-accent-soft bg-[#FFF7ED]'
           }`}
           style={{ color: active ? '#FFFFFF' : 'var(--gb-accent, #EA580C)' }}
         >
-          <Icon className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
+          <Icon className="h-5 w-5" aria-hidden="true" />
         </div>
         <span
           className={`text-[11px] sm:text-xs font-medium tabular-nums whitespace-nowrap ${
-            active ? 'text-white/80' : 'text-slate-500'
+            active ? 'text-white/85 font-semibold' : 'text-slate-500'
           }`}
         >
           {count} {t('cat.servicesCount')}
         </span>
       </div>
       <p
-        className={`mt-2.5 sm:mt-3.5 font-display text-xs sm:text-base font-bold leading-snug line-clamp-2 ${
+        className={`mt-3 sm:mt-3.5 font-display text-sm sm:text-base font-bold leading-snug line-clamp-2 ${
           active ? 'text-white' : 'text-[#0F2342]'
         }`}
         style={active ? undefined : { color: 'var(--gb-primary, #0F2342)' }}

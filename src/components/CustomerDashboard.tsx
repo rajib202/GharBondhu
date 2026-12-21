@@ -1,14 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   Bell,
   Building2,
   CalendarPlus,
+  CheckCircle2,
   ClipboardCheck,
   Copy,
+  CreditCard,
   FileText,
   HelpCircle,
   LayoutDashboard,
+  Mail,
   MapPin,
   MessageSquare,
   Pencil,
@@ -20,12 +24,16 @@ import {
   Trash2,
   Upload,
   User,
+  Wallet,
 } from 'lucide-react';
 import {
   MARKETPLACE_CATEGORIES,
+  type BookingPaymentPreview,
   type BookingRecord,
+  type CancellationQuote,
   type CatalogResponse,
   type ComplaintRecord,
+  type CustomerCancellationLiabilityRecord,
   type InspectionReportRecord,
   type InvoiceRecord,
   type LocationPreference,
@@ -37,7 +45,12 @@ import {
   type SafeUser,
   type ServiceRecord,
   type SubscriptionRecord,
+  type UserNotificationPreferenceRecord,
 } from '../shared/types.ts';
+import {
+  CUSTOMER_CANCELLATION_REASONS,
+  validateStructuredCancellationReason,
+} from '../shared/cancellations.ts';
 import {
   PROVIDER_PREP_LABELS,
   formatPricingModelLabel,
@@ -54,7 +67,7 @@ import {
 import { useI18n } from '../lib/i18n.tsx';
 import { PWAInstallButton } from '../lib/pwa.tsx';
 import { InspectionReportCard } from './InspectionReportView.tsx';
-import { LiveSearchBar } from './LiveSearchBar.tsx';
+import { LiveDebouncedSearchInput, LiveSearchBar } from './LiveSearchBar.tsx';
 import { LocationTriggerButton } from './LocationSelector.tsx';
 import { PublicProviderProfileModal } from './PublicProviderProfileModal.tsx';
 import { BookingRequirementsFields } from './pricing/BookingRequirementsFields.tsx';
@@ -153,6 +166,31 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [homeSearchQuery, setHomeSearchQuery] = useState('');
   const [propertyCityCatalogLoading, setPropertyCityCatalogLoading] = useState(false);
   const [previewProviderId, setPreviewProviderId] = useState<number | null>(null);
+  const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
+  const [notifPrefs, setNotifPrefs] = useState<UserNotificationPreferenceRecord | null>(null);
+  const [liabilities, setLiabilities] = useState<CustomerCancellationLiabilityRecord[]>([]);
+  const [payingLiability, setPayingLiability] = useState<CustomerCancellationLiabilityRecord | null>(null);
+  const [liabilityPayMethod, setLiabilityPayMethod] = useState<'upi_manual' | 'cash'>('upi_manual');
+  const [liabilityPayRef, setLiabilityPayRef] = useState('');
+  const [liabilityPayNotes, setLiabilityPayNotes] = useState('');
+  const [liabilityPayBusy, setLiabilityPayBusy] = useState(false);
+
+  // Debounced Customer Portal Live Search (/api/customer/search)
+  const [portalSearchQuery, setPortalSearchQuery] = useState('');
+  const [portalSearchBusy, setPortalSearchBusy] = useState(false);
+  const [portalSearchRes, setPortalSearchRes] = useState<{
+    bookings: BookingRecord[];
+    properties: PropertyRecord[];
+    invoices: InvoiceRecord[];
+  } | null>(null);
+
+  // Structured Cancellation Modal
+  const [cancellingBooking, setCancellingBooking] = useState<BookingRecord | null>(null);
+  const [cancelQuote, setCancelQuote] = useState<CancellationQuote | null>(null);
+  const [cancelQuoteLoading, setCancelQuoteLoading] = useState(false);
+  const [cancelReasonCode, setCancelReasonCode] = useState('');
+  const [cancelReasonText, setCancelReasonText] = useState('');
+  const [cancelBusy, setCancelBusy] = useState(false);
 
   const defaultCity = useMemo(() => {
     if (location?.cityId) {
@@ -203,7 +241,12 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [deleteAccountReason, setDeleteAccountReason] = useState('');
   const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
 
-  // Booking form + Stage 3 optional requirement fields
+  // Booking form + Stage 3/4 payment & idempotency state
+  const makeIdemKey = () =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `bk-${crypto.randomUUID()}`
+      : `bk-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
   const [bookPropId, setBookPropId] = useState('');
   const [bookServiceId, setBookServiceId] = useState(initialServiceId ? String(initialServiceId) : '');
   const [bookProviderId, setBookProviderId] = useState(initialProviderId ? String(initialProviderId) : '');
@@ -232,12 +275,20 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [bookPartsExpectation, setBookPartsExpectation] = useState<PartsExpectation>('unsure');
   const [bookKnownPart, setBookKnownPart] = useState('');
   const [bookReqPhoto, setBookReqPhoto] = useState<string | null>(null);
+  const [selectedPayMethod, setSelectedPayMethod] = useState<'upi_manual' | 'cash'>('cash');
+  const [advanceUtrRef, setAdvanceUtrRef] = useState('');
+  const [payFullNow, setPayFullNow] = useState(false);
+  const [paymentPreview, setPaymentPreview] = useState<BookingPaymentPreview | null>(null);
+  const [paymentPreviewLoading, setPaymentPreviewLoading] = useState(false);
+  const [bookingIdempotencyKey, setBookingIdempotencyKey] = useState<string>(() => makeIdemKey());
+  const [confirmedBooking, setConfirmedBooking] = useState<BookingRecord | null>(null);
   const [submittingBooking, setSubmittingBooking] = useState(false);
 
   // Payment modal
   const [payingInvoice, setPayingInvoice] = useState<InvoiceRecord | null>(null);
   const [payMethod, setPayMethod] = useState<PaymentMethod>('upi_manual');
   const [payRef, setPayRef] = useState('');
+  const [payAmount, setPayAmount] = useState('');
   const [payNotes, setPayNotes] = useState('');
 
   // Subscription modal
@@ -275,21 +326,34 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     setLoading(true);
     setError('');
     try {
-      const res = await apiFetch<CustomerOverviewPayload>('/api/customer/overview');
+      const [res, liabRes, prefRes] = await Promise.all([
+        apiFetch<CustomerOverviewPayload>('/api/customer/overview'),
+        apiFetch<{ liabilities: CustomerCancellationLiabilityRecord[] }>('/api/cancellation-liabilities').catch(
+          () => ({ liabilities: [] as CustomerCancellationLiabilityRecord[] })
+        ),
+        apiFetch<{ preferences: UserNotificationPreferenceRecord }>('/api/notifications/preferences').catch(
+          () => ({ preferences: null })
+        ),
+      ]);
       setData(res);
+      setLiabilities(liabRes.liabilities || []);
+      if (prefRes.preferences) setNotifPrefs(prefRes.preferences);
       if (res.properties.length && !bookPropId) setBookPropId(String(res.properties[0].id));
       if (res.properties.length && !subPropId) setSubPropId(String(res.properties[0].id));
-      if (catalog.services.length && !bookServiceId) {
-        const firstAvailable =
-          catalog.services.find((s) => s.isAvailableInCity !== false) || catalog.services[0];
-        setBookServiceId(String(firstAvailable.id));
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load dashboard data.');
     } finally {
       setLoading(false);
     }
-  }, [bookPropId, bookServiceId, subPropId, catalog.services]);
+  }, [bookPropId, subPropId]);
+
+  useEffect(() => {
+    if (initialServiceId) {
+      setBookServiceId(String(initialServiceId));
+      setBookingStep(2);
+      setTab('book');
+    }
+  }, [initialServiceId]);
 
   useEffect(() => {
     loadData();
@@ -386,6 +450,61 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   }, [propertyCityCatalog, selectedBookingCityId, catalog.services]);
 
   const selectedService = bookingServices.find((s) => String(s.id) === bookServiceId);
+  const selectedEffectivePrice = selectedService
+    ? (selectedService.cityPrice ?? selectedService.basePrice)
+    : 0;
+
+  useEffect(() => {
+    if (!bookServiceId) {
+      setPaymentPreview(null);
+      return;
+    }
+    let cancelled = false;
+    setPaymentPreviewLoading(true);
+    const qs = new URLSearchParams({
+      serviceId: String(bookServiceId),
+      amount: String(selectedEffectivePrice),
+    });
+    if (selectedBookingCityId) qs.set('cityId', String(selectedBookingCityId));
+    apiFetch<{ preview: BookingPaymentPreview }>(`/api/payment-policies/preview?${qs.toString()}`)
+      .then((res) => {
+        if (cancelled) return;
+        setPaymentPreview(res.preview);
+        if (res.preview.advanceCompulsory || !res.preview.payOnSiteAllowed) {
+          setSelectedPayMethod('upi_manual');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPaymentPreview(null);
+      })
+      .finally(() => {
+        if (!cancelled) setPaymentPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bookServiceId, selectedBookingCityId, selectedEffectivePrice]);
+
+  const handlePortalSearch = useCallback(async (q: string) => {
+    const clean = q.trim();
+    if (!clean) {
+      setPortalSearchRes(null);
+      return;
+    }
+    setPortalSearchBusy(true);
+    try {
+      const res = await apiFetch<{
+        bookings: BookingRecord[];
+        properties: PropertyRecord[];
+        invoices: InvoiceRecord[];
+      }>(`/api/customer/search?q=${encodeURIComponent(clean)}`);
+      setPortalSearchRes(res);
+    } catch {
+      // Non-blocking search
+    } finally {
+      setPortalSearchBusy(false);
+    }
+  }, []);
 
   const eligibleProviders = useMemo(() => {
     if (!selectedBookingProperty || !bookServiceId) return [];
@@ -474,10 +593,24 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
 
   const handleCreateBooking = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!bookServiceId || !bookPropId) {
+      setError('Please select both a service and a saved property.');
+      return;
+    }
+    if (paymentPreview?.advanceCompulsory && !advanceUtrRef.trim()) {
+      setError(
+        `Advance payment of ${formatINR(paymentPreview.minimumAdvanceAmount)} via UPI is required before confirming this booking.`
+      );
+      return;
+    }
     setSubmittingBooking(true);
+    setError('');
     try {
-      await apiFetch('/api/customer/bookings', {
+      const res = await apiFetch<{ booking: BookingRecord }>('/api/customer/bookings', {
         method: 'POST',
+        headers: {
+          'X-Idempotency-Key': bookingIdempotencyKey,
+        },
         body: JSON.stringify({
           propertyId: Number(bookPropId),
           serviceId: Number(bookServiceId),
@@ -489,17 +622,23 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
           partsExpectation: bookPartsExpectation,
           knownPartName: bookKnownPart.trim() || null,
           requirementPhotoUrl: bookReqPhoto,
+          idempotencyKey: bookingIdempotencyKey,
+          selectedPaymentMethod: selectedPayMethod,
+          advancePaymentReference: advanceUtrRef.trim() || null,
+          payFullNow,
         }),
       });
+      setConfirmedBooking(res.booking);
       setBookNotes('');
       setBookProblem('');
       setBookPartsExpectation('unsure');
       setBookKnownPart('');
       setBookReqPhoto(null);
+      setAdvanceUtrRef('');
+      setPayFullNow(false);
       setBookProviderId('');
-      setBookingStep(1);
-      setTab('bookings');
-      showNotice('Service request submitted. We will confirm your local provider shortly.');
+      setBookingIdempotencyKey(makeIdemKey());
+      showNotice(`Booking ${res.booking.bookingCode} confirmed.`);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Booking failed.');
@@ -508,34 +647,133 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     }
   };
 
-  const handleCancelBooking = async (id: number) => {
+  const openCancelBookingModal = async (booking: BookingRecord) => {
+    setCancellingBooking(booking);
+    setCancelReasonCode('');
+    setCancelReasonText('');
+    setCancelQuote(null);
+    setCancelQuoteLoading(true);
     try {
-      await apiFetch(`/api/customer/bookings/${id}/cancel`, {
+      const res = await apiFetch<{ quote: CancellationQuote }>(
+        `/api/bookings/${booking.id}/cancellation-quote`
+      );
+      setCancelQuote(res.quote);
+    } catch {
+      setCancelQuote(null);
+    } finally {
+      setCancelQuoteLoading(false);
+    }
+  };
+
+  const handleConfirmStructuredCancel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancellingBooking) return;
+    const valid = validateStructuredCancellationReason('customer', cancelReasonCode, cancelReasonText);
+    if (!valid.ok) {
+      setError(valid.error);
+      return;
+    }
+    setCancelBusy(true);
+    setError('');
+    try {
+      const res = await apiFetch<{
+        booking: BookingRecord | null;
+        cancellationFee: number;
+        refundAmount: number;
+        liability?: CustomerCancellationLiabilityRecord | null;
+      }>(`/api/customer/bookings/${cancellingBooking.id}/cancel`, {
         method: 'POST',
-        body: JSON.stringify({ note: 'Cancelled by homeowner' }),
+        body: JSON.stringify({
+          reasonCode: valid.reasonCode,
+          reasonText: valid.reasonText,
+        }),
       });
-      showNotice('Booking cancelled.');
+      setCancellingBooking(null);
+      if (res.refundAmount > 0) {
+        showNotice(`Booking cancelled. Refund of ${formatINR(res.refundAmount)} initiated per policy.`);
+      } else if (res.liability && res.liability.amount > 0) {
+        showNotice(
+          `Booking cancelled. A cancellation fee of ${formatINR(res.liability.amount)} has been recorded in Invoices.`
+        );
+      } else {
+        showNotice('Booking cancelled.');
+      }
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not cancel booking.');
+    } finally {
+      setCancelBusy(false);
     }
   };
 
   const handleSubmitPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!payingInvoice) return;
+    const amtNum = payAmount.trim() ? Number(payAmount) : undefined;
     try {
       await apiFetch(`/api/customer/invoices/${payingInvoice.id}/pay`, {
         method: 'POST',
-        body: JSON.stringify({ method: payMethod, utrOrReference: payRef, notes: payNotes }),
+        body: JSON.stringify({
+          method: payMethod,
+          utrOrReference: payRef,
+          amount: amtNum,
+          notes: payNotes,
+        }),
       });
       setPayingInvoice(null);
       setPayRef('');
+      setPayAmount('');
       setPayNotes('');
       showNotice('Payment details submitted for admin verification.');
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not submit payment.');
+    }
+  };
+
+  const handlePayLiability = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!payingLiability) return;
+    setLiabilityPayBusy(true);
+    setError('');
+    try {
+      await apiFetch(`/api/customer/cancellation-liabilities/${payingLiability.id}/pay`, {
+        method: 'POST',
+        body: JSON.stringify({
+          method: liabilityPayMethod,
+          utrOrReference: liabilityPayRef.trim(),
+          notes: liabilityPayNotes.trim(),
+        }),
+      });
+      setPayingLiability(null);
+      setLiabilityPayRef('');
+      setLiabilityPayNotes('');
+      showNotice('Cancellation fee payment submitted.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not settle cancellation fee.');
+    } finally {
+      setLiabilityPayBusy(false);
+    }
+  };
+
+  const handleToggleNotifPref = async (field: 'emailEnabled' | 'inAppEnabled', nextVal: boolean) => {
+    const payload = {
+      emailEnabled: field === 'emailEnabled' ? nextVal : notifPrefs?.emailEnabled ?? true,
+      inAppEnabled: field === 'inAppEnabled' ? nextVal : notifPrefs?.inAppEnabled ?? true,
+    };
+    try {
+      const res = await apiFetch<{ preferences: UserNotificationPreferenceRecord }>(
+        '/api/notifications/preferences',
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }
+      );
+      setNotifPrefs(res.preferences);
+      showNotice('Notification preferences saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update notification preferences.');
     }
   };
 
@@ -713,6 +951,11 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     ? (selectedService.cityPrice ?? selectedService.basePrice)
     : 0;
 
+  const outstandingLiabilities = useMemo(
+    () => liabilities.filter((l) => l.status === 'outstanding' || l.status === 'invoiced'),
+    [liabilities]
+  );
+
   return (
     <>
       <DashboardShell<CustomerTab>
@@ -724,7 +967,10 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
         navItems={navItems}
         navGroupOrder={['Home', 'Services', 'Billing', 'Account']}
         activeTab={tab}
-        onSelectTab={setTab}
+        onSelectTab={(next) => {
+          setTab(next);
+          if (next === 'book') setConfirmedBooking(null);
+        }}
         mobileQuickItems={mobileQuickItems}
         userName={user.fullName}
         userSubtitle={user.email}
@@ -732,16 +978,95 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
         onLogout={onLogout}
         maxWidthClass="max-w-6xl"
         topBarRight={
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 relative">
             <LocationTriggerButton location={location} onClick={onOpenLocationModal} />
             <div className="hidden sm:block">
               <PWAInstallButton variant="light" />
             </div>
+            <button
+              type="button"
+              onClick={() => setNotifDrawerOpen((o) => !o)}
+              aria-label="Notifications"
+              title="Notifications"
+              className="relative min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-[#0F2342] transition-colors shrink-0"
+            >
+              <Bell className="h-4 w-4" aria-hidden="true" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#EA580C] px-1 font-mono text-[10px] font-bold text-white tabular-nums">
+                  {unreadCount > 9 ? '9+' : unreadCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('profile')}
+              aria-label="My Profile"
+              title="Profile & Settings"
+              className="hidden sm:inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0F2342] hover:bg-slate-50 transition-colors shrink-0"
+            >
+              <User className="h-3.5 w-3.5 text-[#EA580C]" aria-hidden="true" />
+              <span className="max-w-[96px] truncate">{user.fullName.split(' ')[0]}</span>
+            </button>
             <WhatsAppLink
               phone={catalog.whatsappNumber}
               message={`Hello GharBondhu, I am ${user.fullName} and need assistance.`}
               label="WhatsApp"
             />
+            {notifDrawerOpen && data && (
+              <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 rounded-xl border border-slate-200 bg-white shadow-lg overflow-hidden z-40">
+                <div className="flex items-center justify-between px-4 py-3 border-b border-slate-100">
+                  <p className="text-xs font-bold text-[#0F2342]">
+                    Notifications {unreadCount > 0 ? `(${unreadCount} unread)` : ''}
+                  </p>
+                  <div className="flex items-center gap-3">
+                    {unreadCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={markAllRead}
+                        className="text-[11px] font-semibold text-[#EA580C] hover:underline"
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setNotifDrawerOpen(false)}
+                      className="text-[11px] font-semibold text-slate-500 hover:text-[#0F2342]"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+                  {data.notifications.length === 0 ? (
+                    <p className="px-4 py-6 text-center text-xs text-slate-500">
+                      You are all caught up.
+                    </p>
+                  ) : (
+                    data.notifications.slice(0, 10).map((n) => (
+                      <button
+                        key={n.id}
+                        type="button"
+                        onClick={async () => {
+                          setNotifDrawerOpen(false);
+                          if (!n.isRead) await markAllRead();
+                          setTab(n.title.toLowerCase().includes('invoice') ? 'invoices' : 'bookings');
+                        }}
+                        className={`w-full text-left px-4 py-3 text-xs hover:bg-slate-50 transition-colors ${
+                          n.isRead ? 'bg-white text-slate-600' : 'bg-amber-50/40 text-[#0F2342]'
+                        }`}
+                      >
+                        <p className="font-semibold text-[#0F2342]">{n.title}</p>
+                        <p className="mt-0.5 line-clamp-2 text-slate-600">{n.message}</p>
+                        <p className="mt-1 font-mono text-[10px] text-slate-400 tabular-nums">
+                          {formatDateTimeShort(n.createdAt)}
+                        </p>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         }
       >
@@ -773,6 +1098,160 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
             <>
               {tab === 'overview' && (
                 <div className="space-y-6">
+                  {/* Personalized Greeting & Quick Action Header */}
+                  <SurfaceCard className="space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold uppercase tracking-wide text-[#EA580C]">
+                          Homeowner Workspace
+                        </p>
+                        <h2 className="mt-0.5 font-display text-xl sm:text-2xl font-bold text-[#0F2342]">
+                          Hello, {user.fullName}
+                        </h2>
+                        <p className="mt-1 text-xs text-slate-500">
+                          {location
+                            ? `${t('hero.serving')} ${location.cityName}${
+                                location.serviceAreaName ? ` · ${location.serviceAreaName}` : ''
+                              }`
+                            : t('hero.servingDefault')}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          className="min-h-[44px]"
+                          onClick={() => setNotifDrawerOpen((o) => !o)}
+                        >
+                          <Bell className="h-4 w-4 text-[#EA580C]" aria-hidden="true" />
+                          Alerts{unreadCount > 0 ? ` (${unreadCount})` : ''}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          className="min-h-[44px]"
+                          onClick={() => setTab('profile')}
+                        >
+                          <User className="h-4 w-4" aria-hidden="true" />
+                          Profile
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          className="min-h-[44px]"
+                          onClick={() => {
+                            setConfirmedBooking(null);
+                            setBookingStep(1);
+                            setTab('book');
+                          }}
+                        >
+                          <CalendarPlus className="h-4 w-4" aria-hidden="true" />
+                          Book Service
+                        </Button>
+                      </div>
+                    </div>
+
+                    {/* Quick Action Buttons */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                      {[
+                        { label: 'My Bookings', sub: `${activeBookingsCount} active`, target: 'bookings' as CustomerTab, icon: FileText },
+                        { label: 'My Properties', sub: `${data.properties.length} saved`, target: 'properties' as CustomerTab, icon: Building2 },
+                        { label: 'Invoices & Dues', sub: formatINR(pendingDues), target: 'invoices' as CustomerTab, icon: Receipt },
+                        { label: 'Support Help', sub: 'Tickets & chat', target: 'support' as CustomerTab, icon: HelpCircle },
+                      ].map((qa) => {
+                        const Icon = qa.icon;
+                        return (
+                          <button
+                            key={qa.label}
+                            type="button"
+                            onClick={() => setTab(qa.target)}
+                            className="min-h-[52px] flex items-center gap-3 rounded-xl border border-slate-200 bg-[#F8FAFC] px-3.5 py-2.5 text-left hover:border-[#0F2342] hover:bg-white transition-colors"
+                          >
+                            <Icon className="h-4 w-4 text-[#EA580C] shrink-0" aria-hidden="true" />
+                            <span className="min-w-0">
+                              <span className="block text-xs font-bold text-[#0F2342] truncate">{qa.label}</span>
+                              <span className="block text-[11px] text-slate-500 tabular-nums truncate">{qa.sub}</span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Debounced Search across Customer Bookings, Properties & Invoices */}
+                    <div className="space-y-2">
+                      <LiveDebouncedSearchInput
+                        value={portalSearchQuery}
+                        onChange={setPortalSearchQuery}
+                        onDebouncedChange={handlePortalSearch}
+                        loading={portalSearchBusy}
+                        placeholder="Search your bookings (code/service), saved properties, or invoices…"
+                        ariaLabel="Search your bookings, properties, and invoices"
+                      />
+                      {portalSearchQuery.trim() && portalSearchRes && (
+                        <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100 text-xs overflow-hidden">
+                          {portalSearchRes.bookings.length === 0 &&
+                          portalSearchRes.properties.length === 0 &&
+                          portalSearchRes.invoices.length === 0 ? (
+                            <p className="px-4 py-3 text-slate-500">
+                              No bookings, properties, or invoices matching &ldquo;{portalSearchQuery.trim()}&rdquo;.
+                            </p>
+                          ) : (
+                            <>
+                              {portalSearchRes.bookings.slice(0, 4).map((b) => (
+                                <button
+                                  key={`ps-bk-${b.id}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setBookingFilter('all');
+                                    setTab('bookings');
+                                    setActionsBooking(b);
+                                  }}
+                                  className="w-full min-h-[44px] px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
+                                >
+                                  <span className="min-w-0">
+                                    <strong className="font-mono text-[#0F2342]">{b.bookingCode}</strong> · {b.serviceName}
+                                    <span className="block text-[11px] text-slate-500 truncate">{b.propertyLabel} · {formatDateShort(b.preferredDate)}</span>
+                                  </span>
+                                  <StatusLabel status={b.status} />
+                                </button>
+                              ))}
+                              {portalSearchRes.properties.slice(0, 3).map((p) => (
+                                <button
+                                  key={`ps-pr-${p.id}`}
+                                  type="button"
+                                  onClick={() => setTab('properties')}
+                                  className="w-full min-h-[44px] px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
+                                >
+                                  <span className="min-w-0">
+                                    <strong className="text-[#0F2342]">{p.label}</strong>
+                                    <span className="block text-[11px] text-slate-500 truncate">{p.addressLine}, {p.city}</span>
+                                  </span>
+                                  <span className="text-[11px] font-semibold text-[#EA580C] shrink-0">Property →</span>
+                                </button>
+                              ))}
+                              {portalSearchRes.invoices.slice(0, 3).map((inv) => (
+                                <button
+                                  key={`ps-inv-${inv.id}`}
+                                  type="button"
+                                  onClick={() => setTab('invoices')}
+                                  className="w-full min-h-[44px] px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
+                                >
+                                  <span className="min-w-0">
+                                    <strong className="font-mono text-[#0F2342]">{inv.invoiceNumber}</strong> · {inv.description}
+                                  </span>
+                                  <span className="font-mono font-bold text-[#0F2342] shrink-0 tabular-nums">{formatINR(inv.totalAmount)}</span>
+                                </button>
+                              ))}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </SurfaceCard>
+
                   {pendingApprovals.length > 0 && (
                     <NoticeBanner tone="warning">
                       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -795,44 +1274,52 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     </NoticeBanner>
                   )}
 
-                  {/* Mobile-First Home Discovery Strip */}
+                  {outstandingLiabilities.length > 0 && (
+                    <NoticeBanner tone="warning">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <span className="inline-flex items-center gap-2 font-semibold">
+                          <Wallet className="h-4 w-4 shrink-0" aria-hidden="true" />
+                          You have {outstandingLiabilities.length} unpaid cancellation fee
+                          {outstandingLiabilities.length === 1 ? '' : 's'} totaling{' '}
+                          {formatINR(outstandingLiabilities.reduce((s, l) => s + Math.max(0, l.amount - l.paidAmount), 0))}.
+                        </span>
+                        <Button type="button" size="sm" onClick={() => setTab('invoices')}>
+                          Settle in Invoices
+                        </Button>
+                      </div>
+                    </NoticeBanner>
+                  )}
+
+                  {/* Service Discovery Strip */}
                   <SurfaceCard className="space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <h2 className="hidden sm:block font-display text-lg font-bold text-[#0F2342]">
-                          {t('hero.headline')}
-                        </h2>
-                        <p className="text-xs font-medium text-slate-600 sm:text-slate-500 sm:mt-0.5">
-                          {location
-                            ? `${t('hero.serving')} ${location.cityName}${
-                                location.serviceAreaName ? ` · ${location.serviceAreaName}` : ''
-                              }`
-                            : t('hero.servingDefault')}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="font-display text-base font-bold text-[#0F2342]">
+                          Find Services &amp; Verified Professionals
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Search directly or pick a category below to start a booking.
                         </p>
                       </div>
-                      <Button
-                        type="button"
-                        size="sm"
-                        className="min-h-[40px]"
-                        onClick={() => {
-                          setBookingStep(1);
-                          setTab('book');
-                        }}
-                      >
-                        <CalendarPlus className="h-4 w-4" aria-hidden="true" />
-                        Book Service
-                      </Button>
                     </div>
 
                     <LiveSearchBar
                       value={homeSearchQuery}
                       onChange={setHomeSearchQuery}
                       location={location}
+                      onSelectService={(svc) => {
+                        setBookServiceId(String(svc.id));
+                        setConfirmedBooking(null);
+                        setBookingStep(2);
+                        setTab('book');
+                      }}
+                      onSelectProvider={(pro) => setPreviewProviderId(pro.id)}
                       onSubmitSearch={(query) => {
                         const trimmed = query.trim();
                         if (!trimmed) return;
                         setBookingServiceQuery(trimmed);
                         setBookingCategoryFilter('ALL');
+                        setConfirmedBooking(null);
                         setBookingStep(1);
                         setTab('book');
                       }}
@@ -848,6 +1335,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                           active={false}
                           onClick={() => {
                             setBookingCategoryFilter(cat);
+                            setConfirmedBooking(null);
                             setBookingStep(1);
                             setTab('book');
                           }}
@@ -856,26 +1344,38 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     </div>
                   </SurfaceCard>
 
+                  {/* All Overview KPIs Interactive */}
                   <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
                     <KpiMetricCard
                       label="Saved Properties"
                       value={data.properties.length}
+                      helper="Manage homes"
                       icon={Building2}
+                      onClick={() => setTab('properties')}
                     />
                     <KpiMetricCard
                       label="Active Bookings"
                       value={activeBookingsCount}
+                      helper="Track progress"
                       icon={FileText}
+                      onClick={() => {
+                        setBookingFilter('active');
+                        setTab('bookings');
+                      }}
                     />
                     <KpiMetricCard
                       label="Inspection Reports"
                       value={data.inspections.length}
+                      helper="View reports"
                       icon={ClipboardCheck}
+                      onClick={() => setTab('inspections')}
                     />
                     <KpiMetricCard
                       label="Pending Dues"
                       value={formatINR(pendingDues)}
+                      helper="Invoices & fees"
                       icon={Receipt}
+                      onClick={() => setTab('invoices')}
                     />
                   </div>
 
@@ -883,10 +1383,10 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     <SurfaceCard className="lg:col-span-7">
                       <SectionHeader
                         title="Recent Bookings"
-                        subtitle="Track status, preparation updates, and estimate approvals."
+                        subtitle="Click any booking to open timeline, chat, or cancellation options."
                         action={
-                          <Button type="button" size="sm" onClick={() => setTab('book')}>
-                            Book Service
+                          <Button type="button" size="sm" onClick={() => setTab('bookings')}>
+                            View All
                           </Button>
                         }
                       />
@@ -897,9 +1397,14 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                       ) : (
                         <div className="divide-y divide-slate-100 mt-3">
                           {data.bookings.slice(0, 5).map((b) => (
-                            <div
+                            <button
                               key={b.id}
-                              className="py-3 flex flex-wrap items-center justify-between gap-3"
+                              type="button"
+                              onClick={() => {
+                                setBookingFilter('all');
+                                setTab('bookings');
+                              }}
+                              className="w-full py-3 px-2 -mx-2 rounded-lg flex flex-wrap items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
                             >
                               <div className="min-w-0">
                                 <p className="text-sm font-semibold text-[#0F2342] truncate">
@@ -922,8 +1427,9 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                     : formatINR(b.quotedAmount)}
                                 </span>
                                 <StatusLabel status={b.status} />
+                                <ArrowRight className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
                               </div>
-                            </div>
+                            </button>
                           ))}
                         </div>
                       )}
@@ -937,7 +1443,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                             <button
                               type="button"
                               onClick={markAllRead}
-                              className="text-xs font-semibold text-slate-600 hover:text-[#0F2342]"
+                              className="text-xs font-semibold text-[#EA580C] hover:underline"
                             >
                               Mark all read
                             </button>
@@ -952,9 +1458,14 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                       ) : (
                         <div className="space-y-2.5 mt-3">
                           {data.notifications.slice(0, 5).map((n) => (
-                            <div
+                            <button
                               key={n.id}
-                              className={`rounded-lg border p-3 text-xs ${
+                              type="button"
+                              onClick={() => {
+                                if (!n.isRead) void markAllRead();
+                                setTab(n.title.toLowerCase().includes('invoice') ? 'invoices' : 'bookings');
+                              }}
+                              className={`w-full text-left rounded-lg border p-3 text-xs transition-colors hover:border-[#0F2342] ${
                                 n.isRead
                                   ? 'border-slate-100 bg-slate-50/50 text-slate-600'
                                   : 'border-amber-200 bg-amber-50/50 text-slate-800'
@@ -965,7 +1476,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               <p className="mt-1 font-mono text-[11px] text-slate-400 tabular-nums">
                                 {formatDateTimeShort(n.createdAt)}
                               </p>
-                            </div>
+                            </button>
                           ))}
                         </div>
                       )}
@@ -1067,7 +1578,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                 <SurfaceCard>
                   <SectionHeader
                     title="Book a Home Service or Inspection"
-                    subtitle="Choose your service, location, requirement details, and preferred provider with transparent upfront pricing."
+                    subtitle="Select a service, property & schedule, provider & payment option, then confirm."
                   />
                   {data.properties.length === 0 ? (
                     <div className="mt-5">
@@ -1081,42 +1592,140 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                         }}
                       />
                     </div>
+                  ) : confirmedBooking ? (
+                    <div className="mt-6 rounded-2xl border border-emerald-200 bg-emerald-50/40 p-6 space-y-5">
+                      <div className="flex items-start gap-3">
+                        <CheckCircle2 className="h-7 w-7 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
+                        <div>
+                          <p className="text-xs font-bold uppercase tracking-wide text-emerald-800">
+                            Booking Submitted
+                          </p>
+                          <h3 className="font-display text-xl font-bold text-[#0F2342] mt-0.5">
+                            {confirmedBooking.serviceName}
+                          </h3>
+                          <p className="text-sm text-slate-600 mt-1">
+                            Reference{' '}
+                            <strong className="font-mono text-[#0F2342]">{confirmedBooking.bookingCode}</strong> ·{' '}
+                            {formatDateShort(confirmedBooking.preferredDate)} · {confirmedBooking.preferredSlot}
+                          </p>
+                        </div>
+                      </div>
+
+                      <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl border border-slate-200 bg-white p-4 text-xs">
+                        <div>
+                          <dt className="text-slate-500">Property</dt>
+                          <dd className="font-semibold text-[#0F2342] mt-0.5">
+                            {confirmedBooking.propertyLabel} ({confirmedBooking.cityName || confirmedBooking.propertyLocality})
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-500">Payable &amp; Option</dt>
+                          <dd className="font-mono font-bold text-[#0F2342] mt-0.5 tabular-nums">
+                            {confirmedBooking.pricingType === 'quotation' && confirmedBooking.quotedAmount === 0
+                              ? 'On quote'
+                              : formatINR(confirmedBooking.quotedAmount + (confirmedBooking.platformFeeAmount || 0))}{' '}
+                            ·{' '}
+                            {confirmedBooking.selectedPaymentMethod === 'upi_manual'
+                              ? 'UPI Payment'
+                              : 'Pay on Site'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-500">Payment Status</dt>
+                          <dd className="font-semibold text-[#0F2342] mt-0.5 capitalize">
+                            {(confirmedBooking.paymentStatus || 'unpaid').replace(/_/g, ' ')}
+                          </dd>
+                        </div>
+                      </dl>
+
+                      <div className="flex flex-wrap gap-3">
+                        <Button
+                          type="button"
+                          variant="primary"
+                          className="min-h-[44px]"
+                          onClick={() => {
+                            setConfirmedBooking(null);
+                            setBookingStep(1);
+                            setBookingFilter('all');
+                            setTab('bookings');
+                          }}
+                        >
+                          View in My Bookings
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          className="min-h-[44px]"
+                          onClick={() => {
+                            setConfirmedBooking(null);
+                            setBookServiceId('');
+                            setBookingStep(1);
+                          }}
+                        >
+                          Book Another Service
+                        </Button>
+                      </div>
+                    </div>
                   ) : (
                     <form onSubmit={handleCreateBooking} className="mt-6 space-y-6">
-                      {/* 6-Step Progress Bar */}
-                      <ol className="grid grid-cols-3 sm:grid-cols-6 gap-2" aria-label="Booking steps">
-                        {[
-                          { num: 1, label: t('booking.stepService') },
-                          { num: 2, label: t('booking.stepLocation') },
-                          { num: 3, label: t('booking.stepDetails') },
-                          { num: 4, label: t('booking.stepProvider') },
-                          { num: 5, label: t('booking.stepReview') },
-                          { num: 6, label: t('booking.stepConfirm') },
-                        ].map((st) => {
-                          const active = bookingStep === st.num;
-                          const done = bookingStep > st.num;
-                          return (
-                            <li key={st.num}>
-                              <button
-                                type="button"
-                                onClick={() => setBookingStep(st.num)}
-                                className={`w-full rounded-lg border px-2 py-2 text-center text-xs font-semibold transition-colors ${
-                                  active
-                                    ? 'border-[#0F2342] bg-[#0F2342] text-white'
-                                    : done
-                                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                                      : 'border-slate-200 bg-slate-50 text-slate-500 hover:text-[#0F2342]'
-                                }`}
-                              >
-                                <span className="font-mono tabular-nums mr-1">{st.num}.</span>
-                                <span className="truncate">{st.label}</span>
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ol>
+                      {/* Non-overlapping Compact 4-Step Mobile-First Progress Header */}
+                      {(() => {
+                        const steps = [
+                          { num: 1, label: 'Service' },
+                          { num: 2, label: 'Location & Scope' },
+                          { num: 3, label: 'Provider & Payment' },
+                          { num: 4, label: 'Confirm' },
+                        ];
+                        const current = steps.find((s) => s.num === bookingStep) || steps[0];
+                        return (
+                          <div className="space-y-3" aria-label="Booking progress">
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="font-bold text-[#0F2342]">
+                                Step {current.num} of 4:{' '}
+                                <span className="text-[#EA580C]">{current.label}</span>
+                              </span>
+                              <span className="font-mono text-slate-500 tabular-nums">
+                                {Math.round((bookingStep / 4) * 100)}%
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-[#0F2342] transition-all duration-200"
+                                style={{ width: `${(bookingStep / 4) * 100}%` }}
+                              />
+                            </div>
+                            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                              {steps.map((st) => {
+                                const active = bookingStep === st.num;
+                                const done = bookingStep > st.num;
+                                const canJump = st.num < bookingStep || (st.num === 2 && Boolean(selectedService));
+                                return (
+                                  <button
+                                    key={st.num}
+                                    type="button"
+                                    disabled={!canJump && !active}
+                                    onClick={() => {
+                                      if (canJump) setBookingStep(st.num);
+                                    }}
+                                    className={`min-h-[36px] rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                                      active
+                                        ? 'border-[#0F2342] bg-[#0F2342] text-white'
+                                        : done
+                                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                          : 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed'
+                                    }`}
+                                  >
+                                    <span className="font-mono tabular-nums mr-1">{st.num}.</span>
+                                    {st.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
 
-                      {/* Step 1: Choose Service */}
+                      {/* Step 1: Choose Service (never auto-selected unless deep-linked) */}
                       {bookingStep === 1 && (
                         <div className="space-y-4">
                           <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -1150,13 +1759,18 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                             })}
                           </div>
 
-                          <input
-                            type="text"
+                          <LiveDebouncedSearchInput
                             value={bookingServiceQuery}
-                            onChange={(e) => setBookingServiceQuery(e.target.value)}
+                            onChange={setBookingServiceQuery}
                             placeholder={t('booking.searchPlaceholder')}
-                            className={`${inputClassName} min-h-[44px]`}
+                            ariaLabel={t('booking.searchPlaceholder')}
                           />
+
+                          {!bookServiceId && (
+                            <p className="text-xs font-medium text-slate-500">
+                              Select a service card below to continue to property, schedule &amp; requirements.
+                            </p>
+                          )}
 
                           {propertyCityCatalogLoading ? (
                             <BookingStepSkeleton variant="services" />
@@ -1234,9 +1848,9 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                         </div>
                       )}
 
-                      {/* Step 2: Select Location & Schedule */}
+                      {/* Step 2: Property, Schedule & Scope Requirements */}
                       {bookingStep === 2 && (
-                        <div className="space-y-5">
+                        <div className="space-y-6">
                           <div className="space-y-2.5">
                             <div className="flex items-center justify-between gap-2">
                               <p className="text-sm font-semibold text-[#0F2342]">
@@ -1390,144 +2004,264 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               </div>
                             )}
                           </div>
-                        </div>
-                      )}
 
-                      {/* Step 3: Describe Requirement (Stage 3 Component Reused) */}
-                      {bookingStep === 3 && (
-                        <BookingRequirementsFields
-                          problemDescription={bookProblem}
-                          onProblemChange={setBookProblem}
-                          partsExpectation={bookPartsExpectation}
-                          onPartsExpectationChange={setBookPartsExpectation}
-                          knownPartName={bookKnownPart}
-                          onKnownPartNameChange={setBookKnownPart}
-                          requirementPhotoUrl={bookReqPhoto}
-                          onRequirementPhotoChange={setBookReqPhoto}
-                          customerNotes={bookNotes}
-                          onCustomerNotesChange={setBookNotes}
-                          onError={(msg) => setError(msg)}
-                        />
-                      )}
-
-                      {/* Step 4: Provider Selection */}
-                      {bookingStep === 4 && (
-                        <div className="space-y-3">
-                          <button
-                            type="button"
-                            onClick={() => setBookProviderId('')}
-                            className={`min-h-[48px] w-full rounded-xl border p-4 text-left transition-colors ${
-                              bookProviderId === ''
-                                ? 'border-[#0F2342] bg-[#F8FAFC] ring-1 ring-[#0F2342]'
-                                : 'border-slate-200 bg-white hover:border-slate-300'
-                            }`}
-                          >
-                            <p className="text-sm font-bold text-[#0F2342]">{t('booking.autoMatch')}</p>
-                            <p className="text-xs text-slate-500 mt-0.5">{t('booking.autoMatchDesc')}</p>
-                          </button>
-
-                          {eligibleProviders.length > 0 && (
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                              {eligibleProviders.map((pr) => {
-                                const selected = bookProviderId === String(pr.id);
-                                return (
-                                  <div
-                                    key={pr.id}
-                                    className={`rounded-xl border p-4 space-y-2.5 transition-colors ${
-                                      selected
-                                        ? 'border-[#0F2342] bg-[#F8FAFC] ring-1 ring-[#0F2342]'
-                                        : 'border-slate-200 bg-white'
-                                    }`}
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() => setBookProviderId(String(pr.id))}
-                                      className="w-full text-left flex items-start gap-3"
-                                    >
-                                      <div className="h-11 w-11 rounded-xl overflow-hidden shrink-0 bg-slate-100">
-                                        <SafeImage
-                                          src={pr.profilePhotoUrl}
-                                          alt={pr.fullName}
-                                          fallbackTitle={pr.fullName[0]}
-                                        />
-                                      </div>
-                                      <div className="min-w-0 flex-1">
-                                        <p className="text-sm font-bold text-[#0F2342] flex items-center gap-1.5 truncate">
-                                          <span className="truncate">{pr.fullName}</span>
-                                          <ShieldCheck className="h-3.5 w-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
-                                        </p>
-                                        <p className="text-xs text-slate-500 truncate">
-                                          {pr.primarySkill} ·{' '}
-                                          {pr.ratingCount > 0
-                                            ? `${pr.ratingAvg.toFixed(1)} ★ (${pr.ratingCount})`
-                                            : t('providers.newProvider')}{' '}
-                                          · {pr.availabilityStatus}
-                                        </p>
-                                      </div>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setPreviewProviderId(pr.id)}
-                                      className="min-h-[36px] text-xs font-semibold text-[#EA580C] hover:underline"
-                                    >
-                                      {t('providers.viewProfile')}
-                                    </button>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                          {bookProviderId && selectedSlotStatus && !selectedSlotStatus.available && (
-                            <NoticeBanner tone="warning">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span>
-                                  This provider is unavailable for {bookDate} ({bookSlot}): {selectedSlotStatus.reason || 'conflict'}.
-                                </span>
-                                <Button size="sm" variant="secondary" type="button" onClick={() => setBookingStep(2)}>
-                                  Change Date / Slot
-                                </Button>
-                              </div>
-                            </NoticeBanner>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Step 5: Review Price */}
-                      {bookingStep === 5 && selectedService && (
-                        <div className="rounded-xl border border-slate-200 bg-slate-50 p-5 space-y-4 text-sm">
-                          <div className="flex flex-wrap items-center justify-between gap-3">
-                            <div>
-                              <p className="text-xs font-medium text-slate-500">{t('booking.originalCharge')}</p>
-                              <p className="font-display text-lg font-bold text-[#0F2342]">
-                                {selectedService.name}
-                              </p>
-                              <p className="text-xs text-slate-500">
-                                {formatPricingTypeShort(selectedService.pricingType)} · {selectedService.durationLabel}
-                              </p>
-                            </div>
-                            <PricingLabel
-                              pricingType={selectedService.pricingType}
-                              price={effectiveServicePrice}
-                              priceUnit={selectedService.priceUnit}
-                              className="text-right"
+                          <div className="border-t border-slate-100 pt-5">
+                            <p className="text-sm font-semibold text-[#0F2342] mb-3">
+                              Describe Requirement &amp; Parts Expectation
+                            </p>
+                            <BookingRequirementsFields
+                              problemDescription={bookProblem}
+                              onProblemChange={setBookProblem}
+                              partsExpectation={bookPartsExpectation}
+                              onPartsExpectationChange={setBookPartsExpectation}
+                              knownPartName={bookKnownPart}
+                              onKnownPartNameChange={setBookKnownPart}
+                              requirementPhotoUrl={bookReqPhoto}
+                              onRequirementPhotoChange={setBookReqPhoto}
+                              customerNotes={bookNotes}
+                              onCustomerNotesChange={setBookNotes}
+                              onError={(msg) => setError(msg)}
                             />
                           </div>
-                          <p className="text-xs text-slate-600 leading-relaxed border-t border-slate-200 pt-3">
-                            {selectedService.pricingType === 'fixed'
-                              ? t('pricing.partsSeparateNote')
-                              : selectedService.pricingType === 'minimum'
-                                ? t('pricing.minimumNote')
-                                : t('pricing.quotationNote')}
-                          </p>
-                          <p className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-900">
-                            <ShieldCheck className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
-                            <span>{t('booking.trustGuarantee')}</span>
-                          </p>
                         </div>
                       )}
 
-                      {/* Step 6: Confirm Booking */}
-                      {bookingStep === 6 && selectedService && (
+                      {/* Step 3: Provider Selection & Payment Policy Breakdown */}
+                      {bookingStep === 3 && (
+                        <div className="space-y-6">
+                          <div className="space-y-3">
+                            <p className="text-sm font-semibold text-[#0F2342]">
+                              Choose Service Professional (Optional)
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => setBookProviderId('')}
+                              className={`min-h-[48px] w-full rounded-xl border p-4 text-left transition-colors ${
+                                bookProviderId === ''
+                                  ? 'border-[#0F2342] bg-[#F8FAFC] ring-1 ring-[#0F2342]'
+                                  : 'border-slate-200 bg-white hover:border-slate-300'
+                              }`}
+                            >
+                              <p className="text-sm font-bold text-[#0F2342]">{t('booking.autoMatch')}</p>
+                              <p className="text-xs text-slate-500 mt-0.5">{t('booking.autoMatchDesc')}</p>
+                            </button>
+
+                            {eligibleProviders.length > 0 && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                {eligibleProviders.map((pr) => {
+                                  const selected = bookProviderId === String(pr.id);
+                                  return (
+                                    <div
+                                      key={pr.id}
+                                      className={`rounded-xl border p-4 space-y-2.5 transition-colors ${
+                                        selected
+                                          ? 'border-[#0F2342] bg-[#F8FAFC] ring-1 ring-[#0F2342]'
+                                          : 'border-slate-200 bg-white'
+                                      }`}
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => setBookProviderId(String(pr.id))}
+                                        className="w-full text-left flex items-start gap-3"
+                                      >
+                                        <div className="h-11 w-11 rounded-xl overflow-hidden shrink-0 bg-slate-100">
+                                          <SafeImage
+                                            src={pr.profilePhotoUrl}
+                                            alt={pr.fullName}
+                                            fallbackTitle={pr.fullName[0]}
+                                          />
+                                        </div>
+                                        <div className="min-w-0 flex-1">
+                                          <p className="text-sm font-bold text-[#0F2342] flex items-center gap-1.5 truncate">
+                                            <span className="truncate">{pr.fullName}</span>
+                                            <ShieldCheck className="h-3.5 w-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+                                          </p>
+                                          <p className="text-xs text-slate-500 truncate">
+                                            {pr.primarySkill} ·{' '}
+                                            {pr.ratingCount > 0
+                                              ? `${pr.ratingAvg.toFixed(1)} ★ (${pr.ratingCount})`
+                                              : t('providers.newProvider')}{' '}
+                                            · {pr.availabilityStatus}
+                                          </p>
+                                        </div>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewProviderId(pr.id)}
+                                        className="min-h-[36px] text-xs font-semibold text-[#EA580C] hover:underline"
+                                      >
+                                        {t('providers.viewProfile')}
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            {bookProviderId && selectedSlotStatus && !selectedSlotStatus.available && (
+                              <NoticeBanner tone="warning">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span>
+                                    This provider is unavailable for {bookDate} ({bookSlot}): {selectedSlotStatus.reason || 'conflict'}.
+                                  </span>
+                                  <Button size="sm" variant="secondary" type="button" onClick={() => setBookingStep(2)}>
+                                    Change Date / Slot
+                                  </Button>
+                                </div>
+                              </NoticeBanner>
+                            )}
+                          </div>
+
+                          {/* Payment Option & Advance Policy Breakdown */}
+                          {selectedService && (
+                            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 sm:p-5 space-y-4">
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="text-sm font-bold text-[#0F2342] flex items-center gap-2">
+                                  <CreditCard className="h-4 w-4 text-[#EA580C]" aria-hidden="true" />
+                                  Payment Options &amp; Price Breakdown
+                                </p>
+                                {paymentPreviewLoading && (
+                                  <span className="text-xs text-slate-500">Refreshing terms…</span>
+                                )}
+                              </div>
+
+                              <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-xl border border-slate-200 bg-white p-3.5 text-xs">
+                                <div>
+                                  <dt className="text-slate-500">Service Estimate</dt>
+                                  <dd className="font-mono font-bold text-[#0F2342] mt-0.5 tabular-nums">
+                                    {selectedService.pricingType === 'quotation' && effectiveServicePrice === 0
+                                      ? 'On inspection'
+                                      : formatINR(paymentPreview?.subtotal ?? effectiveServicePrice)}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="text-slate-500">Platform Fee</dt>
+                                  <dd className="font-mono font-bold text-[#0F2342] mt-0.5 tabular-nums">
+                                    {formatINR(paymentPreview?.platformFeeAmount ?? 0)}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="text-slate-500">Minimum Advance</dt>
+                                  <dd className="font-mono font-bold text-[#EA580C] mt-0.5 tabular-nums">
+                                    {paymentPreview && paymentPreview.minimumAdvanceAmount > 0
+                                      ? formatINR(paymentPreview.minimumAdvanceAmount)
+                                      : '₹0 (Optional)'}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="text-slate-500">Total Payable</dt>
+                                  <dd className="font-mono font-bold text-[#0F2342] mt-0.5 tabular-nums">
+                                    {selectedService.pricingType === 'quotation' && effectiveServicePrice === 0
+                                      ? 'After quote'
+                                      : formatINR(paymentPreview?.totalPayable ?? effectiveServicePrice)}
+                                  </dd>
+                                </div>
+                              </dl>
+
+                              {paymentPreview?.description && (
+                                <p className="text-xs text-slate-600">{paymentPreview.description}</p>
+                              )}
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                {(!paymentPreview || paymentPreview.payOnSiteAllowed) && (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(paymentPreview?.advanceCompulsory)}
+                                    onClick={() => setSelectedPayMethod('cash')}
+                                    className={`min-h-[56px] rounded-xl border p-3.5 text-left transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                                      selectedPayMethod === 'cash'
+                                        ? 'border-[#0F2342] bg-white ring-1 ring-[#0F2342]'
+                                        : 'border-slate-200 bg-white hover:border-slate-300'
+                                    }`}
+                                  >
+                                    <p className="text-sm font-bold text-[#0F2342]">Pay on Site (After Service)</p>
+                                    <p className="text-xs text-slate-500 mt-0.5">
+                                      {paymentPreview?.advanceCompulsory
+                                        ? 'Disabled: advance payment is required for this service.'
+                                        : 'Pay cash or UPI once service is completed.'}
+                                    </p>
+                                  </button>
+                                )}
+
+                                {(!paymentPreview || paymentPreview.upiManualAllowed) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedPayMethod('upi_manual')}
+                                    className={`min-h-[56px] rounded-xl border p-3.5 text-left transition-colors ${
+                                      selectedPayMethod === 'upi_manual'
+                                        ? 'border-[#0F2342] bg-white ring-1 ring-[#0F2342]'
+                                        : 'border-slate-200 bg-white hover:border-slate-300'
+                                    }`}
+                                  >
+                                    <p className="text-sm font-bold text-[#0F2342]">Pay via UPI (Manual UTR)</p>
+                                    <p className="text-xs text-slate-500 mt-0.5">
+                                      Pay advance or full amount via UPI and enter your UTR reference.
+                                    </p>
+                                  </button>
+                                )}
+                              </div>
+
+                              {selectedPayMethod === 'upi_manual' && (
+                                <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 text-xs">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                      <span className="text-slate-500">Transfer to UPI ID: </span>
+                                      <code className="font-mono font-bold text-[#0F2342]">{catalog.upiId}</code>{' '}
+                                      <span className="text-slate-500">({catalog.upiMerchantName})</span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        navigator.clipboard?.writeText(catalog.upiId);
+                                        showNotice('UPI ID copied.');
+                                      }}
+                                      className="font-semibold text-[#EA580C] hover:underline"
+                                    >
+                                      Copy UPI ID
+                                    </button>
+                                  </div>
+                                  {paymentPreview &&
+                                    paymentPreview.minimumAdvanceAmount > 0 &&
+                                    paymentPreview.minimumAdvanceAmount < paymentPreview.totalPayable && (
+                                      <label className="flex items-center gap-2 text-slate-700 cursor-pointer">
+                                        <input
+                                          type="checkbox"
+                                          checked={payFullNow}
+                                          onChange={(e) => setPayFullNow(e.target.checked)}
+                                          className="h-4 w-4 rounded"
+                                        />
+                                        <span>
+                                          Pay full amount now ({formatINR(paymentPreview.totalPayable)}) instead of minimum advance (
+                                          {formatINR(paymentPreview.minimumAdvanceAmount)})
+                                        </span>
+                                      </label>
+                                    )}
+                                  <FormField
+                                    label={
+                                      paymentPreview?.advanceCompulsory
+                                        ? 'UPI UTR / Transaction Reference (Required)'
+                                        : 'UPI UTR / Reference (Enter now or pay from Invoices later)'
+                                    }
+                                    htmlFor="bk-utr-ref"
+                                    required={Boolean(paymentPreview?.advanceCompulsory)}
+                                  >
+                                    <input
+                                      id="bk-utr-ref"
+                                      required={Boolean(paymentPreview?.advanceCompulsory)}
+                                      value={advanceUtrRef}
+                                      onChange={(e) => setAdvanceUtrRef(e.target.value)}
+                                      placeholder="e.g. 435012345678"
+                                      className={`${inputClassName} font-mono`}
+                                    />
+                                  </FormField>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Step 4: Review & Confirm */}
+                      {bookingStep === 4 && selectedService && (
                         <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4 text-sm">
                           <h4 className="font-display text-base font-bold text-[#0F2342]">
                             Review Your Booking Summary
@@ -1538,13 +2272,16 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               <dd className="font-semibold text-[#0F2342]">{selectedService.name}</dd>
                             </div>
                             <div>
-                              <dt className="text-slate-500">{t('booking.originalCharge')}</dt>
+                              <dt className="text-slate-500">Total Estimate</dt>
                               <dd className="font-mono font-bold text-[#0F2342] tabular-nums">
                                 {formatPricingModelLabel(
                                   selectedService.pricingType,
-                                  effectiveServicePrice,
+                                  paymentPreview?.totalPayable ?? effectiveServicePrice,
                                   selectedService.priceUnit
                                 )}
+                                {paymentPreview && paymentPreview.platformFeeAmount > 0
+                                  ? ` (incl. ${formatINR(paymentPreview.platformFeeAmount)} platform fee)`
+                                  : ''}
                               </dd>
                             </div>
                             <div>
@@ -1571,10 +2308,13 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               </dd>
                             </div>
                             <div>
-                              <dt className="text-slate-500">Parts Expectation</dt>
-                              <dd className="font-semibold text-[#0F2342] capitalize">
-                                {bookPartsExpectation}
-                                {bookKnownPart ? ` (${bookKnownPart})` : ''}
+                              <dt className="text-slate-500">Payment Mode</dt>
+                              <dd className="font-semibold text-[#0F2342]">
+                                {selectedPayMethod === 'upi_manual'
+                                  ? advanceUtrRef.trim()
+                                    ? `UPI Manual (UTR: ${advanceUtrRef.trim()})`
+                                    : 'UPI Manual (Pay via Invoices)'
+                                  : 'Pay on Site (After Service)'}
                               </dd>
                             </div>
                           </dl>
@@ -1583,7 +2323,14 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               <strong className="text-[#0F2342]">Problem note:</strong> {bookProblem}
                             </p>
                           )}
-                          <p className="flex items-start gap-2 rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-600">
+                          <p className="text-xs text-slate-600 leading-relaxed border-t border-slate-100 pt-2">
+                            {selectedService.pricingType === 'fixed'
+                              ? t('pricing.partsSeparateNote')
+                              : selectedService.pricingType === 'minimum'
+                                ? t('pricing.minimumNote')
+                                : t('pricing.quotationNote')}
+                          </p>
+                          <p className="flex items-start gap-2 rounded-lg bg-emerald-50/70 border border-emerald-200 px-3 py-2 text-xs text-emerald-900">
                             <ShieldCheck className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
                             <span>{t('booking.trustGuarantee')}</span>
                           </p>
@@ -1601,16 +2348,19 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                         >
                           {t('booking.back')}
                         </Button>
-                        {bookingStep < 6 ? (
+                        {bookingStep < 4 ? (
                           <Button
                             type="button"
                             variant="navy"
                             className="min-h-[44px]"
                             disabled={
                               (bookingStep === 1 && (!selectedService || selectedService.isAvailableInCity === false)) ||
-                              (bookingStep === 2 && !bookPropId)
+                              (bookingStep === 2 && (!bookPropId || allSlotsUnavailable)) ||
+                              (bookingStep === 3 &&
+                                Boolean(paymentPreview?.advanceCompulsory) &&
+                                !advanceUtrRef.trim())
                             }
-                            onClick={() => setBookingStep((s) => Math.min(6, s + 1))}
+                            onClick={() => setBookingStep((s) => Math.min(4, s + 1))}
                           >
                             {t('booking.next')}
                           </Button>
@@ -1622,7 +2372,8 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                             disabled={
                               submittingBooking ||
                               !selectedService ||
-                              selectedService.isAvailableInCity === false
+                              selectedService.isAvailableInCity === false ||
+                              (Boolean(paymentPreview?.advanceCompulsory) && !advanceUtrRef.trim())
                             }
                           >
                             {submittingBooking ? t('booking.submitting') : t('booking.confirmBtn')}
@@ -1797,7 +2548,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                               type="button"
                               variant="danger"
                               size="sm"
-                              onClick={() => handleCancelBooking(b.id)}
+                              onClick={() => void openCancelBookingModal(b)}
                             >
                               Cancel Booking
                             </Button>
@@ -1970,6 +2721,59 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     </Button>
                   </SurfaceCard>
 
+                  {liabilities.length > 0 && (
+                    <SurfaceCard className="space-y-3 border-amber-200 bg-amber-50/40">
+                      <SectionHeader
+                        title="Cancellation Fee Liabilities"
+                        subtitle="Policy fees applied when a confirmed unpaid booking is cancelled past the free window."
+                      />
+                      <div className="space-y-2.5">
+                        {liabilities.map((l) => {
+                          const remaining = Math.max(0, l.amount - l.paidAmount);
+                          return (
+                            <div
+                              key={l.id}
+                              className="rounded-xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                            >
+                              <div className="space-y-0.5 min-w-0">
+                                <p className="font-semibold text-[#0F2342]">
+                                  Booking <span className="font-mono">{l.bookingCode || `#${l.bookingId}`}</span>{' '}
+                                  {l.serviceName ? `· ${l.serviceName}` : ''}
+                                </p>
+                                <p className="text-slate-600">
+                                  Reason: {l.reasonText} · Status:{' '}
+                                  <strong className="capitalize">{l.status}</strong>
+                                </p>
+                                {l.waiverReason && (
+                                  <p className="text-emerald-700">Waiver note: {l.waiverReason}</p>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-3 shrink-0">
+                                <span className="font-mono text-sm font-bold text-[#0F2342] tabular-nums">
+                                  {formatINR(remaining > 0 ? remaining : l.amount)}
+                                </span>
+                                {(l.status === 'outstanding' || l.status === 'invoiced') && remaining > 0 && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    onClick={() => {
+                                      setPayingLiability(l);
+                                      setLiabilityPayMethod('upi_manual');
+                                      setLiabilityPayRef('');
+                                      setLiabilityPayNotes('');
+                                    }}
+                                  >
+                                    Pay Fee
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </SurfaceCard>
+                  )}
+
                   {data.invoices.length === 0 ? (
                     <EmptyState
                       title="No invoices yet"
@@ -2016,7 +2820,10 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                                 <Button
                                   type="button"
                                   size="sm"
-                                  onClick={() => setPayingInvoice(inv)}
+                                  onClick={() => {
+                                    setPayingInvoice(inv);
+                                    setPayAmount(String(inv.totalAmount));
+                                  }}
                                 >
                                   Submit Payment
                                 </Button>
@@ -2212,6 +3019,38 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
 
                   <CustomerPhoneLinkCard user={user} onUserUpdated={onUserUpdated} />
 
+                  <SurfaceCard className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Mail className="h-4 w-4 text-[#EA580C]" aria-hidden="true" />
+                      <h3 className="font-display text-base font-bold text-[#0F2342]">
+                        Notification Preferences
+                      </h3>
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      Control how GharBondhu notifies you about bookings, provider assignments, and refunds.
+                    </p>
+                    <div className="space-y-2.5 pt-1 text-xs">
+                      <label className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 px-3.5 py-2.5 cursor-pointer">
+                        <span className="font-semibold text-[#0F2342]">Email Alerts</span>
+                        <input
+                          type="checkbox"
+                          checked={notifPrefs?.emailEnabled ?? true}
+                          onChange={(e) => void handleToggleNotifPref('emailEnabled', e.target.checked)}
+                          className="h-4 w-4 rounded"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 px-3.5 py-2.5 cursor-pointer">
+                        <span className="font-semibold text-[#0F2342]">In-App Notifications</span>
+                        <input
+                          type="checkbox"
+                          checked={notifPrefs?.inAppEnabled ?? true}
+                          onChange={(e) => void handleToggleNotifPref('inAppEnabled', e.target.checked)}
+                          className="h-4 w-4 rounded"
+                        />
+                      </label>
+                    </div>
+                  </SurfaceCard>
+
                   <SurfaceCard className="border-rose-200/80 space-y-3">
                     <h3 className="font-display text-base font-bold text-rose-900">
                       Account Deletion
@@ -2406,7 +3245,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
         {payingInvoice && (
           <form onSubmit={handleSubmitPayment} className="space-y-4">
             <p className="text-sm text-slate-600">
-              Amount due:{' '}
+              Invoice total:{' '}
               <strong className="font-mono text-[#0F2342] tabular-nums">
                 {formatINR(payingInvoice.totalAmount)}
               </strong>
@@ -2416,6 +3255,19 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               <code className="font-mono font-semibold text-[#0F2342]">{catalog.upiId}</code> ·{' '}
               {catalog.upiMerchantName}
             </div>
+            <FormField label="Amount Paid (₹)" htmlFor="pay-amount" required>
+              <input
+                id="pay-amount"
+                type="number"
+                min={1}
+                max={payingInvoice.totalAmount}
+                step="0.01"
+                required
+                value={payAmount}
+                onChange={(e) => setPayAmount(e.target.value)}
+                className={`${inputClassName} font-mono tabular-nums`}
+              />
+            </FormField>
             <FormField label="Payment Method" htmlFor="pay-method">
               <select
                 id="pay-method"
@@ -2453,8 +3305,162 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                 className={inputClassName}
               />
             </FormField>
-            <Button type="submit" className="w-full">
+            <Button type="submit" className="w-full min-h-[44px]">
               Submit for Verification
+            </Button>
+          </form>
+        )}
+      </Modal>
+
+      {/* Structured Cancellation Modal with Policy Fee/Refund Quote */}
+      <Modal
+        open={Boolean(cancellingBooking)}
+        onClose={() => setCancellingBooking(null)}
+        title={`Cancel Booking ${cancellingBooking?.bookingCode || ''}`}
+      >
+        {cancellingBooking && (
+          <form onSubmit={handleConfirmStructuredCancel} className="space-y-4">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs space-y-1.5">
+              {cancelQuoteLoading ? (
+                <p className="text-slate-500">Calculating cancellation policy terms…</p>
+              ) : cancelQuote ? (
+                <>
+                  <p className="font-bold text-[#0F2342]">Policy: {cancelQuote.ruleName}</p>
+                  <p className="text-slate-600">{cancelQuote.ruleDescription}</p>
+                  <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200 mt-2">
+                    <div>
+                      <span className="text-slate-500 block">Policy Fee</span>
+                      <strong className="font-mono text-[#0F2342] tabular-nums">
+                        {formatINR(cancelQuote.cancellationFee)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Refund</span>
+                      <strong className="font-mono text-emerald-700 tabular-nums">
+                        {formatINR(cancelQuote.refundAmount)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Liability Due</span>
+                      <strong className="font-mono text-rose-700 tabular-nums">
+                        {formatINR(cancelQuote.outstandingLiabilityAmount ?? 0)}
+                      </strong>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <p className="text-slate-600">Standard cancellation policy applies.</p>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-xs font-semibold text-[#0F2342]">
+                Select Reason for Cancellation <span className="text-rose-600">*</span>
+              </p>
+              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                {CUSTOMER_CANCELLATION_REASONS.map((r) => (
+                  <label
+                    key={r.code}
+                    className={`flex items-start gap-2.5 rounded-xl border p-3 text-xs cursor-pointer transition-colors ${
+                      cancelReasonCode === r.code
+                        ? 'border-[#0F2342] bg-[#F8FAFC] ring-1 ring-[#0F2342]'
+                        : 'border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="cust-cancel-reason"
+                      checked={cancelReasonCode === r.code}
+                      onChange={() => setCancelReasonCode(r.code)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      <strong className="text-[#0F2342] block">{r.label}</strong>
+                      <span className="text-slate-500">{r.description}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <FormField
+              label={cancelReasonCode === 'other' ? 'Please explain your reason' : 'Additional Details (Optional)'}
+              htmlFor="cust-cancel-note"
+              required={cancelReasonCode === 'other'}
+            >
+              <textarea
+                id="cust-cancel-note"
+                rows={2}
+                required={cancelReasonCode === 'other'}
+                value={cancelReasonText}
+                onChange={(e) => setCancelReasonText(e.target.value)}
+                placeholder="Share a quick note…"
+                className={textareaClassName}
+              />
+            </FormField>
+
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="secondary" onClick={() => setCancellingBooking(null)}>
+                Keep Booking
+              </Button>
+              <Button type="submit" variant="danger" disabled={cancelBusy || !cancelReasonCode}>
+                {cancelBusy ? 'Cancelling…' : 'Confirm Cancellation'}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Settle Cancellation Liability Modal */}
+      <Modal
+        open={Boolean(payingLiability)}
+        onClose={() => setPayingLiability(null)}
+        title={`Settle Cancellation Fee (${payingLiability?.bookingCode || ''})`}
+      >
+        {payingLiability && (
+          <form onSubmit={handlePayLiability} className="space-y-4">
+            <p className="text-sm text-slate-600">
+              Outstanding fee:{' '}
+              <strong className="font-mono text-[#0F2342] tabular-nums">
+                {formatINR(Math.max(0, payingLiability.amount - payingLiability.paidAmount))}
+              </strong>
+            </p>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+              UPI ID:{' '}
+              <code className="font-mono font-semibold text-[#0F2342]">{catalog.upiId}</code> ·{' '}
+              {catalog.upiMerchantName}
+            </div>
+            <FormField label="Payment Method" htmlFor="liab-pay-method">
+              <select
+                id="liab-pay-method"
+                value={liabilityPayMethod}
+                onChange={(e) => setLiabilityPayMethod(e.target.value as 'upi_manual' | 'cash')}
+                className={selectClassName}
+              >
+                <option value="upi_manual">UPI Transfer (UTR)</option>
+                <option value="cash">Cash Receipt</option>
+              </select>
+            </FormField>
+            <FormField label="UTR / Reference" htmlFor="liab-pay-ref" required>
+              <input
+                id="liab-pay-ref"
+                required
+                value={liabilityPayRef}
+                onChange={(e) => setLiabilityPayRef(e.target.value)}
+                placeholder="e.g. 435099887766"
+                className={`${inputClassName} font-mono`}
+              />
+            </FormField>
+            <FormField label="Notes (Optional)" htmlFor="liab-pay-notes">
+              <input
+                id="liab-pay-notes"
+                value={liabilityPayNotes}
+                onChange={(e) => setLiabilityPayNotes(e.target.value)}
+                className={inputClassName}
+              />
+            </FormField>
+            <Button type="submit" className="w-full min-h-[44px]" disabled={liabilityPayBusy}>
+              {liabilityPayBusy ? 'Submitting…' : 'Submit Fee Payment'}
             </Button>
           </form>
         )}
@@ -2554,7 +3560,9 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
         onBookProvider={(serviceId, providerId) => {
           setBookServiceId(String(serviceId));
           setBookProviderId(String(providerId));
-          setBookingStep(5);
+          setConfirmedBooking(null);
+          setBookingStep(3);
+          setTab('book');
         }}
       />
 

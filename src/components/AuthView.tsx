@@ -113,6 +113,17 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [smsRegToken, setSmsRegToken] = useState<string | null>(null);
   const [smsLoginChallengeId, setSmsLoginChallengeId] = useState<string | null>(null);
 
+  // Self-service Forgot Password via verified OTP
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [forgotPhone, setForgotPhone] = useState('');
+  const [forgotOtpSession, setForgotOtpSession] = useState<PendingPhoneOtpSession | null>(null);
+  const [forgotSmsChallengeId, setForgotSmsChallengeId] = useState<string | null>(null);
+  const [forgotOtp, setForgotOtp] = useState('');
+  const [forgotNewPassword, setForgotNewPassword] = useState('');
+  const [forgotBusy, setForgotBusy] = useState(false);
+  const [forgotError, setForgotError] = useState('');
+  const [forgotSuccess, setForgotSuccess] = useState('');
+
   const firebaseEnabled = Boolean(
     firebaseAuth?.enabled && hasClientFirebaseEnv() && (otpSettings?.firebaseEnabled ?? true)
   );
@@ -474,6 +485,96 @@ export const AuthView: React.FC<AuthViewProps> = ({
     }
   };
 
+  const handleSendForgotOtp = async () => {
+    setForgotError('');
+    setForgotSuccess('');
+    setForgotBusy(true);
+    try {
+      if (preferBackendSms) {
+        const res = await apiFetch<{
+          mode: 'backend_otp' | 'fallback_firebase';
+          challengeId?: string;
+          message: string;
+        }>('/api/auth/sms-otp/send', {
+          method: 'POST',
+          body: JSON.stringify({ phone: forgotPhone, purpose: 'phone_verify' }),
+        });
+        if (res.mode === 'backend_otp' && res.challengeId) {
+          setForgotSmsChallengeId(res.challengeId);
+          setForgotOtpSession(null);
+          setForgotOtp('');
+          setForgotSuccess(res.message);
+          return;
+        }
+      }
+      if (!firebaseEnabled && !backendSmsEnabled) {
+        throw new Error('Mobile OTP is not configured yet. Please contact GharBondhu support for password assistance.');
+      }
+      const session = await startFirebasePhoneOtp(forgotPhone, 'gb-customer-recaptcha');
+      setForgotSmsChallengeId(null);
+      setForgotOtpSession(session);
+      setForgotOtp('');
+      setForgotSuccess(`6-digit reset OTP requested for ${session.e164Phone}.`);
+    } catch (err) {
+      setForgotError(err instanceof Error ? err.message : 'Unable to send password reset OTP.');
+    } finally {
+      setForgotBusy(false);
+    }
+  };
+
+  const handleCompleteForgotReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForgotError('');
+    setForgotSuccess('');
+    setForgotBusy(true);
+    try {
+      let smsVerificationToken: string | undefined;
+      let firebaseIdToken: string | undefined;
+
+      if (forgotSmsChallengeId) {
+        const verified = await apiFetch<{ phoneVerificationToken: string }>('/api/auth/sms-otp/verify', {
+          method: 'POST',
+          body: JSON.stringify({
+            challengeId: forgotSmsChallengeId,
+            phone: forgotPhone,
+            otp: forgotOtp,
+            purpose: 'phone_verify',
+          }),
+        });
+        smsVerificationToken = verified.phoneVerificationToken;
+      } else if (forgotOtpSession) {
+        firebaseIdToken = await forgotOtpSession.confirm(forgotOtp);
+      } else {
+        throw new Error('Send and enter your 6-digit SMS OTP first.');
+      }
+
+      const res = await apiFetch<{ ok: boolean; message: string }>('/api/auth/password/reset', {
+        method: 'POST',
+        body: JSON.stringify({
+          phone: forgotPhone,
+          newPassword: forgotNewPassword,
+          smsVerificationToken,
+          firebaseIdToken,
+        }),
+      });
+      setInfoNotice(res.message || 'Password updated. Sign in below with your new password.');
+      setIdentifier(forgotPhone);
+      setPassword('');
+      setForgotOpen(false);
+      setForgotOtpSession(null);
+      setForgotSmsChallengeId(null);
+      setForgotOtp('');
+      setForgotNewPassword('');
+      setMode('login');
+      setStep('login');
+      setLoginMethod('password');
+    } catch (err) {
+      setForgotError(err instanceof Error ? err.message : 'Unable to reset password.');
+    } finally {
+      setForgotBusy(false);
+    }
+  };
+
   return (
     <div className={embedded ? 'flex flex-col' : 'min-h-screen bg-[#F4F6F9] text-[#0F172A] flex flex-col'}>
       {!embedded && <DemoModeNotice dataMode={dataMode} />}
@@ -503,8 +604,8 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
       <main className={embedded ? 'w-full' : 'flex-1 flex items-center justify-center p-4 sm:p-8'}>
         <div className={embedded ? 'w-full max-w-lg mx-auto' : 'w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch'}>
-          {/* Calm Editorial Light Summary Column (hidden in embedded mobile onboarding) */}
-          <div className={embedded ? 'hidden' : 'lg:col-span-5 rounded-xl border border-slate-200 bg-white p-7 sm:p-8 flex flex-col justify-between'}>
+          {/* Calm Editorial Light Summary Column — hidden on mobile (< lg) so mobile shows only the clean auth card */}
+          <div className={embedded ? 'hidden' : 'hidden lg:flex lg:col-span-5 rounded-xl border border-slate-200 bg-white p-7 sm:p-8 flex-col justify-between'}>
             <div>
               <p className="text-xs font-semibold text-[#EA580C]">{t('auth.customerBadge')}</p>
               <h1 className="mt-2 font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#0F2342] text-balance">
@@ -997,45 +1098,151 @@ export const AuthView: React.FC<AuthViewProps> = ({
                     </div>
                   </>
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <FormField label={t('auth.emailOrMobile')} htmlFor="cust-identifier" required>
-                      <input
-                        id="cust-identifier"
-                        type="text"
-                        required
-                        autoComplete="username"
-                        value={identifier}
-                        onChange={(e) => setIdentifier(e.target.value)}
-                        placeholder="+91 98640 00000 or email"
-                        className={inputClassName}
-                      />
-                    </FormField>
-                    <FormField label={t('auth.password')} htmlFor="cust-password-login" required>
-                      <input
-                        id="cust-password-login"
-                        type="password"
-                        required
-                        autoComplete="current-password"
-                        minLength={6}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="••••••••"
-                        className={inputClassName}
-                      />
-                    </FormField>
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <FormField label={t('auth.emailOrMobile')} htmlFor="cust-identifier" required>
+                        <input
+                          id="cust-identifier"
+                          type="text"
+                          required
+                          autoComplete="username"
+                          value={identifier}
+                          onChange={(e) => setIdentifier(e.target.value)}
+                          placeholder="+91 98640 00000 or email"
+                          className={`${inputClassName} min-h-[44px]`}
+                        />
+                      </FormField>
+                      <FormField label={t('auth.password')} htmlFor="cust-password-login" required>
+                        <input
+                          id="cust-password-login"
+                          type="password"
+                          required
+                          autoComplete="current-password"
+                          minLength={6}
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="••••••••"
+                          className={`${inputClassName} min-h-[44px]`}
+                        />
+                      </FormField>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setForgotPhone(identifier.includes('@') ? '' : identifier);
+                          setForgotError('');
+                          setForgotSuccess('');
+                          setForgotOpen((prev) => !prev);
+                        }}
+                        className="text-xs font-semibold text-[#0F2342] hover:text-[#EA580C] hover:underline py-1"
+                      >
+                        {forgotOpen ? 'Back to sign in' : 'Forgot password?'}
+                      </button>
+                    </div>
                   </div>
                 )}
 
-                {error && <ErrorBanner message={error} onDismiss={() => setError('')} />}
+                {forgotOpen && mode === 'login' ? (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-[#0F2342]">Reset Customer Password via Mobile OTP</p>
+                      <button
+                        type="button"
+                        onClick={() => setForgotOpen(false)}
+                        className="text-xs font-medium text-slate-500 hover:text-slate-800"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <FormField label="Registered 10-digit mobile number" htmlFor="forgot-phone" required>
+                      <div className="flex gap-2">
+                        <input
+                          id="forgot-phone"
+                          type="tel"
+                          value={forgotPhone}
+                          onChange={(e) => {
+                            setForgotPhone(e.target.value);
+                            setForgotOtpSession(null);
+                            setForgotSmsChallengeId(null);
+                          }}
+                          placeholder="+91 98640 00000"
+                          className={`${inputClassName} min-h-[44px]`}
+                        />
+                        <Button
+                          type="button"
+                          variant="navy"
+                          size="sm"
+                          disabled={forgotBusy || !forgotPhone.trim()}
+                          onClick={handleSendForgotOtp}
+                        >
+                          {forgotBusy ? 'Sending…' : forgotOtpSession || forgotSmsChallengeId ? 'Resend OTP' : 'Send OTP'}
+                        </Button>
+                      </div>
+                    </FormField>
 
-                {!pendingGoogleToken && (
-                  <Button type="submit" variant="primary" size="lg" fullWidth disabled={loading}>
-                    {loading
-                      ? t('booking.submitting')
-                      : mode === 'login'
-                        ? t('auth.signInBtn')
-                        : t('auth.registerBtn')}
-                  </Button>
+                    {(forgotOtpSession || forgotSmsChallengeId) && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <FormField label="6-Digit SMS OTP" htmlFor="forgot-otp" required>
+                          <input
+                            id="forgot-otp"
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={forgotOtp}
+                            onChange={(e) => setForgotOtp(e.target.value.replace(/\D/g, ''))}
+                            placeholder="123456"
+                            className={`${inputClassName} font-mono tracking-widest min-h-[44px]`}
+                          />
+                        </FormField>
+                        <FormField label="New Password" htmlFor="forgot-new-pass" required hint="Min 8 chars, letters + numbers">
+                          <input
+                            id="forgot-new-pass"
+                            type="password"
+                            minLength={8}
+                            value={forgotNewPassword}
+                            onChange={(e) => setForgotNewPassword(e.target.value)}
+                            placeholder="New password"
+                            className={`${inputClassName} min-h-[44px]`}
+                          />
+                        </FormField>
+                      </div>
+                    )}
+
+                    {forgotSuccess && (
+                      <p className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                        {forgotSuccess}
+                      </p>
+                    )}
+                    {forgotError && <ErrorBanner message={forgotError} onDismiss={() => setForgotError('')} />}
+
+                    {(forgotOtpSession || forgotSmsChallengeId) && (
+                      <Button
+                        type="button"
+                        variant="primary"
+                        fullWidth
+                        className="min-h-[44px]"
+                        disabled={forgotBusy || forgotOtp.length < 6 || forgotNewPassword.length < 8}
+                        onClick={handleCompleteForgotReset}
+                      >
+                        {forgotBusy ? 'Updating Password…' : 'Verify OTP & Reset Password'}
+                      </Button>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    {error && <ErrorBanner message={error} onDismiss={() => setError('')} />}
+
+                    {!pendingGoogleToken && (
+                      <Button type="submit" variant="primary" size="lg" fullWidth disabled={loading} className="min-h-[48px]">
+                        {loading
+                          ? t('booking.submitting')
+                          : mode === 'login'
+                            ? t('auth.signInBtn')
+                            : t('auth.registerBtn')}
+                      </Button>
+                    )}
+                  </>
                 )}
               </form>
             )}
@@ -1062,6 +1269,26 @@ export const AuthView: React.FC<AuthViewProps> = ({
               )}
               </>
             )}
+
+            {!embedded && (
+              <div className="lg:hidden mt-5 border-t border-slate-100 pt-4 flex items-center justify-between gap-3 text-xs text-slate-600">
+                <button
+                  type="button"
+                  onClick={onOpenProviderRegister}
+                  className="font-semibold text-[#EA580C] hover:underline"
+                >
+                  {t('nav.becomeProvider')}
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenProfessionalPortal}
+                  className="font-semibold text-[#0F2342] hover:underline"
+                >
+                  {t('nav.portalLogin')}
+                </button>
+              </div>
+            )}
+
             {embedded && onSkip && (
               <div className="mt-5 border-t border-slate-100 pt-4 text-center">
                 <button

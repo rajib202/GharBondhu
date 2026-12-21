@@ -11,6 +11,8 @@ import type {
   BookingEstimateHistoryEntry,
   BookingEstimateRecord,
   BookingMediaEntry,
+  BookingPaymentPreview,
+  BookingPaymentStatus,
   BookingRecord,
   BookingStatus,
   CityAdminPermissions,
@@ -38,6 +40,7 @@ import type {
   PartnerCommissionRecord,
   PartsExpectation,
   PaymentMethod,
+  PaymentPolicyRule,
   PayoutMethod,
   PayoutRequestStatus,
   PricingType,
@@ -81,6 +84,7 @@ import {
   normalizeIndianPhoneDigits,
   verifyCompletionOtpHash,
 } from '../services/completionOtp.ts';
+import { computeBookingPaymentPreview } from '../../src/shared/cancellations.ts';
 import {
   calculateEstimateTotals,
   calculateFlexibleCommission,
@@ -246,6 +250,7 @@ export class DemoDataStore {
     completionOtp: 1,
     completionOtpAudit: 1,
     authAudit: 1,
+    paymentPolicy: 10,
   };
 
   states: StateRecord[] = [];
@@ -254,6 +259,8 @@ export class DemoDataStore {
   cityServicePricing = new Map<string, { startingPrice: number; pricingType: PricingType }>();
   cityAdmins: CityAdminRecord[] = [];
   commissionRules: CommissionRuleRecord[] = [];
+  paymentPolicyRules: PaymentPolicyRule[] = [];
+  bookingIdempotencyIndex = new Map<string, number>();
   providerEarnings: ProviderEarningRecord[] = [];
   providerPayouts: ProviderPayoutRecord[] = [];
   providerPayoutRequests: ProviderPayoutRequestRecord[] = [];
@@ -317,6 +324,29 @@ export class DemoDataStore {
     }));
     this.plans = INITIAL_PLANS.map((p) => ({ ...p, features: [...p.features] }));
     this.commissionRules = INITIAL_COMMISSION_RULES.map((r) => ({ ...r }));
+    this.paymentPolicyRules = [
+      {
+        id: 1,
+        ruleKey: 'default_global',
+        name: 'Standard Marketplace Checkout',
+        cityId: null,
+        cityName: null,
+        serviceId: null,
+        serviceName: null,
+        advanceType: 'none',
+        advanceValue: 0,
+        advanceCompulsory: false,
+        payOnSiteAllowed: true,
+        upiManualAllowed: true,
+        onlineAllowed: false,
+        platformFeeFlat: 0,
+        platformFeePercent: 0,
+        description: 'Customers may pay on site after inspection/completion or pay via manual UPI QR.',
+        isActive: true,
+        priority: 100,
+        updatedAt: now,
+      },
+    ];
 
     // Enable every service in every launch city with default city-specific pricing
     for (const city of this.cities) {
@@ -1558,6 +1588,138 @@ export class DemoDataStore {
     return this.toSafeUser(u);
   }
 
+  updateUserPassword(userId: number, newPassword: string): boolean {
+    const u = this.users.find((x) => x.id === userId);
+    if (!u) return false;
+    u.passwordHash = bcrypt.hashSync(newPassword, BCRYPT_ROUNDS);
+    return true;
+  }
+
+  listPaymentPolicyRules(): PaymentPolicyRule[] {
+    return this.paymentPolicyRules
+      .slice()
+      .sort((a, b) => a.priority - b.priority || a.id - b.id);
+  }
+
+  resolvePaymentPolicyForBooking(cityId?: number | null, serviceId?: number | null): PaymentPolicyRule {
+    const active = this.paymentPolicyRules.filter((r) => r.isActive);
+    const sortFn = (a: PaymentPolicyRule, b: PaymentPolicyRule) => a.priority - b.priority || a.id - b.id;
+    const candidates = [
+      active.filter((r) => cityId && serviceId && r.cityId === cityId && r.serviceId === serviceId).sort(sortFn),
+      active.filter((r) => serviceId && r.cityId === null && r.serviceId === serviceId).sort(sortFn),
+      active.filter((r) => cityId && r.cityId === cityId && r.serviceId === null).sort(sortFn),
+      active.filter((r) => r.cityId === null && r.serviceId === null).sort(sortFn),
+    ];
+    for (const bucket of candidates) {
+      if (bucket.length > 0) return bucket[0];
+    }
+    return this.paymentPolicyRules[0];
+  }
+
+  previewBookingPayment(input: { cityId?: number | null; serviceId: number; baseAmount?: number }): BookingPaymentPreview {
+    const svc = this.services.find((s) => s.id === input.serviceId);
+    const cityPricing = input.cityId ? this.getServiceCityPrice(input.cityId, input.serviceId) : null;
+    const baseAmt =
+      input.baseAmount !== undefined && Number.isFinite(input.baseAmount)
+        ? Number(input.baseAmount)
+        : cityPricing
+          ? cityPricing.startingPrice
+          : svc?.basePrice ?? 0;
+    const rule = this.resolvePaymentPolicyForBooking(input.cityId ?? null, input.serviceId);
+    return computeBookingPaymentPreview(rule, baseAmt);
+  }
+
+  upsertPaymentPolicyRule(
+    actor: SafeUser,
+    id: number | null,
+    input: {
+      name: string;
+      cityId?: number | null;
+      serviceId?: number | null;
+      advanceType: 'none' | 'flat' | 'percent';
+      advanceValue: number;
+      advanceCompulsory: boolean;
+      payOnSiteAllowed: boolean;
+      upiManualAllowed: boolean;
+      onlineAllowed?: boolean;
+      platformFeeFlat: number;
+      platformFeePercent: number;
+      description?: string;
+      isActive: boolean;
+      priority?: number;
+    }
+  ): PaymentPolicyRule {
+    if (actor.role !== 'admin') throw new AppError(403, 'Only Super Admin can configure payment policies.');
+    if (!input.payOnSiteAllowed && !input.upiManualAllowed && !input.onlineAllowed) {
+      throw new AppError(400, 'At least one payment method (Pay on Site or UPI) must remain enabled.');
+    }
+    const cityName = input.cityId ? this.cities.find((c) => c.id === input.cityId)?.name ?? null : null;
+    const serviceName = input.serviceId ? this.services.find((s) => s.id === input.serviceId)?.name ?? null : null;
+    const now = formatDateISO();
+    if (id) {
+      const existing = this.paymentPolicyRules.find((r) => r.id === id);
+      if (!existing) throw new AppError(404, 'Payment policy rule not found.');
+      Object.assign(existing, {
+        name: input.name.trim(),
+        cityId: input.cityId ?? null,
+        cityName,
+        serviceId: input.serviceId ?? null,
+        serviceName,
+        advanceType: input.advanceType,
+        advanceValue: Math.max(0, roundCurrency(input.advanceValue)),
+        advanceCompulsory: Boolean(input.advanceCompulsory),
+        payOnSiteAllowed: Boolean(input.payOnSiteAllowed),
+        upiManualAllowed: Boolean(input.upiManualAllowed),
+        onlineAllowed: Boolean(input.onlineAllowed),
+        platformFeeFlat: Math.max(0, roundCurrency(input.platformFeeFlat)),
+        platformFeePercent: Math.max(0, Math.min(30, roundCurrency(input.platformFeePercent))),
+        description: String(input.description || '').trim(),
+        isActive: Boolean(input.isActive),
+        priority: input.priority ?? existing.priority,
+        updatedAt: now,
+      });
+      this.addLog(actor.id, actor.fullName, 'PAYMENT_POLICY_UPDATED', 'payment_policy', id, existing.name);
+      return existing;
+    }
+    const newId = this.nextId.paymentPolicy++;
+    const created: PaymentPolicyRule = {
+      id: newId,
+      ruleKey: `policy_${newId}_${Date.now()}`,
+      name: input.name.trim(),
+      cityId: input.cityId ?? null,
+      cityName,
+      serviceId: input.serviceId ?? null,
+      serviceName,
+      advanceType: input.advanceType,
+      advanceValue: Math.max(0, roundCurrency(input.advanceValue)),
+      advanceCompulsory: Boolean(input.advanceCompulsory),
+      payOnSiteAllowed: Boolean(input.payOnSiteAllowed),
+      upiManualAllowed: Boolean(input.upiManualAllowed),
+      onlineAllowed: Boolean(input.onlineAllowed),
+      platformFeeFlat: Math.max(0, roundCurrency(input.platformFeeFlat)),
+      platformFeePercent: Math.max(0, Math.min(30, roundCurrency(input.platformFeePercent))),
+      description: String(input.description || '').trim(),
+      isActive: Boolean(input.isActive),
+      priority: input.priority ?? 50,
+      updatedAt: now,
+    };
+    this.paymentPolicyRules.push(created);
+    this.addLog(actor.id, actor.fullName, 'PAYMENT_POLICY_CREATED', 'payment_policy', created.id, created.name);
+    return created;
+  }
+
+  deletePaymentPolicyRule(actor: SafeUser, id: number): boolean {
+    if (actor.role !== 'admin') throw new AppError(403, 'Only Super Admin can delete payment policies.');
+    const target = this.paymentPolicyRules.find((r) => r.id === id);
+    if (!target) return false;
+    if (target.ruleKey === 'default_global') {
+      throw new AppError(400, 'Default global payment rule cannot be deleted; edit it instead.');
+    }
+    this.paymentPolicyRules = this.paymentPolicyRules.filter((r) => r.id !== id);
+    this.addLog(actor.id, actor.fullName, 'PAYMENT_POLICY_DELETED', 'payment_policy', id, target.name);
+    return true;
+  }
+
   updateProviderMarketplaceSettings(
     partnerId: number,
     input: {
@@ -2505,8 +2667,21 @@ export class DemoDataStore {
       partsExpectation?: PartsExpectation;
       knownPartName?: string | null;
       requirementPhotoUrl?: string | null;
+      idempotencyKey?: string | null;
+      selectedPaymentMethod?: PaymentMethod;
+      advancePaymentReference?: string | null;
+      payFullNow?: boolean;
     }
   ): BookingRecord {
+    const cleanIdem = input.idempotencyKey ? String(input.idempotencyKey).trim().slice(0, 80) : '';
+    if (cleanIdem) {
+      const existingId = this.bookingIdempotencyIndex.get(`${customer.id}:${cleanIdem}`);
+      if (existingId) {
+        const existing = this.bookings.find((b) => b.id === existingId);
+        if (existing) return existing;
+      }
+    }
+
     const property = this.properties.find((p) => p.id === input.propertyId && p.customerId === customer.id);
     if (!property) throw new Error('Selected property not found.');
     const service = this.services.find((s) => s.id === input.serviceId && s.isActive);
@@ -2541,6 +2716,36 @@ export class DemoDataStore {
       preferredPartner = candidate;
     }
 
+    const policyRule = this.resolvePaymentPolicyForBooking(property.cityId, service.id);
+    const paymentPreview = computeBookingPaymentPreview(policyRule, quotedAmount);
+    const chosenMethod: PaymentMethod =
+      input.selectedPaymentMethod ||
+      (paymentPreview.payOnSiteAllowed ? 'cash' : 'upi_manual');
+
+    if (chosenMethod === 'cash' && !paymentPreview.payOnSiteAllowed) {
+      throw new AppError(400, 'Pay on Site is currently disabled for this service/city policy. Please use UPI checkout.');
+    }
+    if (chosenMethod === 'upi_manual' && !paymentPreview.upiManualAllowed) {
+      throw new AppError(400, 'UPI checkout is currently disabled for this service/city policy. Please choose Pay on Site.');
+    }
+    const cleanRef = input.advancePaymentReference ? String(input.advancePaymentReference).trim().slice(0, 120) : '';
+    if (paymentPreview.advanceCompulsory && chosenMethod === 'cash' && cleanRef.length < 4) {
+      throw new AppError(
+        400,
+        `A minimum booking advance of ₹${paymentPreview.minimumAdvanceAmount} via UPI is required before confirming this booking.`
+      );
+    }
+
+    const totalPayable = paymentPreview.totalPayable;
+    const submittedPayAmount =
+      cleanRef.length >= 4
+        ? input.payFullNow || paymentPreview.minimumAdvanceAmount <= 0
+          ? totalPayable
+          : paymentPreview.minimumAdvanceAmount
+        : 0;
+    const initialPaymentStatus: BookingPaymentStatus =
+      submittedPayAmount > 0 ? 'payment_verification_pending' : 'unpaid';
+
     const id = this.nextId.booking++;
     const code = `GB-2026-${100 + id}`;
     const now = formatDateISO();
@@ -2570,6 +2775,12 @@ export class DemoDataStore {
       baseAmount: quotedAmount,
       approvedAdditionalAmount: 0,
       pricingType,
+      selectedPaymentMethod: chosenMethod,
+      paymentStatus: initialPaymentStatus,
+      minimumAdvanceAmount: paymentPreview.minimumAdvanceAmount,
+      advancePaidAmount: 0,
+      remainingPayableAmount: totalPayable,
+      platformFeeAmount: paymentPreview.platformFeeAmount,
       needsLocationReview: !property.cityId || !property.serviceAreaId,
       customerNotes: input.customerNotes,
       problemDescription: String(input.problemDescription || '').trim(),
@@ -2582,6 +2793,11 @@ export class DemoDataStore {
       activeEstimateStatus: 'none',
       originalScopeSafe: null,
       unresolvedReason: null,
+      cancellationReasonCode: null,
+      cancellationReasonText: null,
+      cancelledByRole: null,
+      cancellationFeeAmount: 0,
+      refundableAmount: 0,
       completionNotes: '',
       beforePhotoUrl: null,
       afterPhotoUrl: null,
@@ -2604,8 +2820,32 @@ export class DemoDataStore {
       review: null,
     };
     this.bookings.unshift(booking);
+    if (cleanIdem) {
+      this.bookingIdempotencyIndex.set(`${customer.id}:${cleanIdem}`, id);
+    }
 
     const invId = this.nextId.invoice++;
+    const payments =
+      submittedPayAmount > 0
+        ? [
+            {
+              id: this.nextId.payment++,
+              invoiceId: invId,
+              customerId: customer.id,
+              amount: submittedPayAmount,
+              method: 'upi_manual' as PaymentMethod,
+              utrOrReference: cleanRef,
+              verificationStatus: 'Pending Verification' as const,
+              verifiedByName: null,
+              verifiedAt: null,
+              notes:
+                submittedPayAmount < totalPayable
+                  ? 'Booking advance payment submitted at checkout'
+                  : 'Full booking payment submitted at checkout',
+              createdAt: now,
+            },
+          ]
+        : [];
     this.invoices.unshift({
       id: invId,
       invoiceNumber: `INV-2026-${String(invId).padStart(4, '0')}`,
@@ -2617,13 +2857,13 @@ export class DemoDataStore {
       cityName: property.city,
       description: `${service.name} — ${property.label} (${code})`,
       subtotal: quotedAmount,
-      taxAmount: 0,
-      totalAmount: quotedAmount,
-      status: 'Unpaid',
+      taxAmount: paymentPreview.platformFeeAmount,
+      totalAmount: totalPayable,
+      status: submittedPayAmount > 0 ? 'Verification Pending' : 'Unpaid',
       dueDate: input.preferredDate,
       paidAt: null,
       createdAt: now,
-      payments: [],
+      payments,
     });
 
     this.pushNotification(
@@ -3605,16 +3845,26 @@ export class DemoDataStore {
     invoiceId: number,
     method: PaymentMethod,
     utrOrReference: string,
-    notes: string
+    notes: string,
+    amount?: number
   ): InvoiceRecord {
     const inv = this.invoices.find((i) => i.id === invoiceId && i.customerId === customer.id);
     if (!inv) throw new Error('Invoice not found.');
     if (inv.status === 'Paid') throw new Error('Invoice is already paid.');
+    const alreadyVerified = inv.payments
+      .filter((p) => p.verificationStatus === 'Verified')
+      .reduce((acc, p) => acc + p.amount, 0);
+    const remaining = Math.max(0, roundCurrency(inv.totalAmount - alreadyVerified));
+    const payAmount =
+      amount !== undefined && Number.isFinite(amount) && amount > 0
+        ? Math.min(remaining || inv.totalAmount, roundCurrency(amount))
+        : remaining || inv.totalAmount;
+
     inv.payments.push({
       id: this.nextId.payment++,
       invoiceId: inv.id,
       customerId: customer.id,
-      amount: inv.totalAmount,
+      amount: payAmount,
       method,
       utrOrReference,
       verificationStatus: 'Pending Verification',
@@ -3624,10 +3874,14 @@ export class DemoDataStore {
       createdAt: formatDateISO(),
     });
     inv.status = 'Verification Pending';
+    if (inv.bookingId) {
+      const bk = this.bookings.find((b) => b.id === inv.bookingId);
+      if (bk) bk.paymentStatus = 'payment_verification_pending';
+    }
     this.pushNotification(
       customer.id,
       `Payment Submitted (${inv.invoiceNumber})`,
-      `Your ${method === 'upi_manual' ? 'UPI reference' : 'cash request'} is pending verification.`,
+      `Your ${method === 'upi_manual' ? 'UPI reference' : 'payment reference'} (₹${payAmount}) is pending verification.`,
       inv.cityId
     );
     return inv;
@@ -3654,69 +3908,98 @@ export class DemoDataStore {
     pay.verifiedByName = admin.fullName;
     pay.verifiedAt = formatDateISO();
     if (notes) pay.notes = notes;
+    const totalVerified = inv.payments
+      .filter((p) => p.verificationStatus === 'Verified')
+      .reduce((acc, p) => acc + p.amount, 0);
+    const linkedBooking = inv.bookingId ? this.bookings.find((b) => b.id === inv.bookingId) : undefined;
+    const isFullyPaid = totalVerified + 0.01 >= inv.totalAmount;
+
     if (approve) {
-      inv.status = 'Paid';
-      inv.paidAt = pay.verifiedAt;
-      if (inv.subscriptionId) {
-        const sub = this.subscriptions.find((s) => s.id === inv.subscriptionId);
-        if (sub) sub.status = 'Active';
-      }
-      if (inv.bookingId) {
-        const earning = this.providerEarnings.find((e) => e.bookingId === inv.bookingId);
-        if (earning) {
-          if (earning.customerPaymentMode && earning.customerPaymentMode !== 'unsettled') {
-            throw new Error('Booking earning payment mode is already settled and cannot be overwritten.');
-          }
-          if (pay.method === 'upi_manual') {
-            earning.customerPaymentMode = 'upi_platform';
-            earning.platformFeeStatus = 'collected';
-            earning.platformFeeSettledAt = pay.verifiedAt;
-            this.accrueManagerCommissionIfEligible(earning.id);
-          } else if (pay.method === 'cash') {
-            if (earning.paymentStatus === 'Paid' || (earning.settledAmount ?? 0) > 0) {
-              throw new Error('Cannot mark booking as cash-collected after provider payout settlement has already begun.');
+      if (isFullyPaid) {
+        inv.status = 'Paid';
+        inv.paidAt = pay.verifiedAt;
+        if (linkedBooking) {
+          linkedBooking.paymentStatus = 'paid';
+          linkedBooking.advancePaidAmount = roundCurrency(totalVerified);
+          linkedBooking.remainingPayableAmount = 0;
+        }
+        if (inv.subscriptionId) {
+          const sub = this.subscriptions.find((s) => s.id === inv.subscriptionId);
+          if (sub) sub.status = 'Active';
+        }
+        if (inv.bookingId) {
+          const earning = this.providerEarnings.find((e) => e.bookingId === inv.bookingId);
+          if (earning) {
+            if (earning.customerPaymentMode && earning.customerPaymentMode !== 'unsettled') {
+              throw new Error('Booking earning payment mode is already settled and cannot be overwritten.');
             }
-            earning.customerPaymentMode = 'cash_provider';
-            earning.platformFeeStatus = 'unsettled';
-            earning.paymentStatus = 'Paid';
-            earning.settledAmount = earning.providerEarning;
-            const legacyComm = this.commissions.find((c) => c.bookingId === earning.bookingId);
-            if (legacyComm) {
-              legacyComm.payoutStatus = 'Paid';
-              legacyComm.paidAt = pay.verifiedAt;
-            }
-            const hasLiability = this.cashLiabilities.some((l) => l.earningId === earning.id);
-            if (!hasLiability && earning.platformCommission > 0) {
-              this.cashLiabilities.unshift({
-                id: this.nextId.cashLiability++,
-                bookingId: earning.bookingId,
-                bookingCode: earning.bookingCode,
-                serviceName: earning.serviceName,
-                earningId: earning.id,
-                providerId: earning.providerId,
-                providerName: earning.providerName,
-                cityId: earning.cityId,
-                cityName: earning.cityName,
-                grossCashReceived: earning.grossAmount,
-                platformCommissionDue: earning.platformCommission,
-                amountCollected: 0,
-                remainingDue: earning.platformCommission,
-                status: 'outstanding',
-                lastCollectionId: null,
-                createdAt: pay.verifiedAt,
-              });
+            if (pay.method === 'upi_manual' || pay.method === 'online') {
+              earning.customerPaymentMode = 'upi_platform';
+              earning.platformFeeStatus = 'collected';
+              earning.platformFeeSettledAt = pay.verifiedAt;
+              this.accrueManagerCommissionIfEligible(earning.id);
+            } else if (pay.method === 'cash') {
+              if (earning.paymentStatus === 'Paid' || (earning.settledAmount ?? 0) > 0) {
+                throw new Error('Cannot mark booking as cash-collected after provider payout settlement has already begun.');
+              }
+              earning.customerPaymentMode = 'cash_provider';
+              earning.platformFeeStatus = 'unsettled';
+              earning.paymentStatus = 'Paid';
+              earning.settledAmount = earning.providerEarning;
+              const legacyComm = this.commissions.find((c) => c.bookingId === earning.bookingId);
+              if (legacyComm) {
+                legacyComm.payoutStatus = 'Paid';
+                legacyComm.paidAt = pay.verifiedAt;
+              }
+              const hasLiability = this.cashLiabilities.some((l) => l.earningId === earning.id);
+              if (!hasLiability && earning.platformCommission > 0) {
+                this.cashLiabilities.unshift({
+                  id: this.nextId.cashLiability++,
+                  bookingId: earning.bookingId,
+                  bookingCode: earning.bookingCode,
+                  serviceName: earning.serviceName,
+                  earningId: earning.id,
+                  providerId: earning.providerId,
+                  providerName: earning.providerName,
+                  cityId: earning.cityId,
+                  cityName: earning.cityName,
+                  grossCashReceived: earning.grossAmount,
+                  platformCommissionDue: earning.platformCommission,
+                  amountCollected: 0,
+                  remainingDue: earning.platformCommission,
+                  status: 'outstanding',
+                  lastCollectionId: null,
+                  createdAt: pay.verifiedAt,
+                });
+              }
             }
           }
         }
+        this.pushNotification(
+          inv.customerId,
+          `Payment Verified: ${inv.invoiceNumber}`,
+          `₹${inv.totalAmount} received and verified. Thank you for choosing GharBondhu.`,
+          inv.cityId
+        );
+      } else {
+        inv.status = 'Unpaid';
+        if (linkedBooking) {
+          linkedBooking.paymentStatus = 'partially_paid';
+          linkedBooking.advancePaidAmount = roundCurrency(totalVerified);
+          linkedBooking.remainingPayableAmount = Math.max(0, roundCurrency(inv.totalAmount - totalVerified));
+        }
+        this.pushNotification(
+          inv.customerId,
+          `Advance Verified: ${inv.invoiceNumber}`,
+          `₹${pay.amount} advance verified. Remaining ₹${Math.max(0, roundCurrency(inv.totalAmount - totalVerified))} due upon service completion.`,
+          inv.cityId
+        );
       }
-      this.pushNotification(
-        inv.customerId,
-        `Payment Verified: ${inv.invoiceNumber}`,
-        `₹${inv.totalAmount} received and verified. Thank you for choosing GharBondhu.`,
-        inv.cityId
-      );
     } else {
       inv.status = 'Unpaid';
+      if (linkedBooking) {
+        linkedBooking.paymentStatus = totalVerified > 0 ? 'partially_paid' : 'unpaid';
+      }
       this.pushNotification(
         inv.customerId,
         `Payment Rejected: ${inv.invoiceNumber}`,
@@ -3730,7 +4013,7 @@ export class DemoDataStore {
       approve ? 'PAYMENT_VERIFIED' : 'PAYMENT_REJECTED',
       'invoice',
       inv.id,
-      `${inv.invoiceNumber} — ₹${inv.totalAmount}`
+      `${inv.invoiceNumber} — ₹${pay.amount}`
     );
     return inv;
   }

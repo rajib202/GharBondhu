@@ -79,9 +79,9 @@ async function run() {
   assert.equal(rollbackRes.published.themeId, 'classic');
   assert.equal((await getAdminSiteConfig()).history.length >= 3, true);
 
-  // 5. V3 UI & Migration invariants
+  // 5. V3 UI & Migration invariants (updated for V4 debounced live search dropdown)
   const searchSrc = fs.readFileSync('src/components/LiveSearchBar.tsx', 'utf8');
-  assert.equal(searchSrc.includes('role="listbox"'), false, 'LiveSearchBar must not render dropdown listbox');
+  assert.equal(searchSrc.includes('role="listbox"'), true, 'LiveSearchBar must render debounced dropdown listbox');
   assert.equal(searchSrc.includes('RECENT_SEARCHES_KEY'), false, 'LiveSearchBar must not render recent searches');
 
   const landingSrc = fs.readFileSync('src/components/LandingPage.tsx', 'utf8');

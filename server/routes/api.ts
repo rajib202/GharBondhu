@@ -24,7 +24,14 @@ import {
   searchCatalogProviders,
   searchCatalogServices,
 } from '../../src/shared/search.ts';
-import { ALLOWED_UPLOAD_EXTENSIONS, BUSINESS_CONFIG, safeUploadPath } from '../config.ts';
+import {
+  ALLOWED_UPLOAD_EXTENSIONS,
+  BUSINESS_CONFIG,
+  IS_PRODUCTION,
+  checkUploadsDirHealth,
+  getServiceConfigStatus,
+  safeUploadPath,
+} from '../config.ts';
 import { assertStoreAvailable, checkDatabaseHealth, demoStore, getDataMode, mysqlStore } from '../db/index.ts';
 import { resolveCommissionRule } from '../db/marketplaceData.ts';
 import {
@@ -56,7 +63,20 @@ import {
   uploadImage,
 } from '../middleware/upload.ts';
 import { translateDatabaseError } from '../utils/errors.ts';
-import { assertProviderSlotAvailable, withBookingSlotLock } from '../services/phase3Service.ts';
+import {
+  assertProviderSlotAvailable,
+  cancelBookingWithPolicy,
+  withBookingSlotLock,
+} from '../services/phase3Service.ts';
+import {
+  dispatchMarketplaceEventEmails,
+  getAdminEmailSettings,
+  getEmailNotificationLogs,
+  getUserNotificationPreferences,
+  sendTestEmailNotification,
+  updateAdminEmailSettings,
+  updateUserNotificationPreferences,
+} from '../services/emailNotificationService.ts';
 import phase3Router from './phase3.ts';
 
 const router = Router();
@@ -88,7 +108,7 @@ function getScopedCityId(req: AuthRequest): number | null {
 
 // Strictly refuse in-memory fallback for all operational routes when running in production
 router.use((req, res, next) => {
-  if (req.path === '/health') return next();
+  if (req.path === '/health' || req.path === '/ready') return next();
   try {
     assertStoreAvailable();
     return next();
@@ -97,16 +117,42 @@ router.use((req, res, next) => {
   }
 });
 
-// ---------- Public Health, Locations, Catalog & Safe Providers ----------
-router.get('/health', async (_req, res) => {
+// ---------- Public Health, Readiness, Locations, Catalog & Safe Providers ----------
+async function handleHealthCheck(_req: AuthRequest, res: Response) {
   const health = await checkDatabaseHealth();
-  res.status(health.ok ? 200 : 503).json({
-    ok: health.ok,
+  const svc = getServiceConfigStatus();
+  const uploadsReady = checkUploadsDirHealth();
+  const distIndexReady =
+    fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html')) ||
+    fs.existsSync(path.resolve(import.meta.dirname, 'index.html'));
+  const staticAssetsReady = IS_PRODUCTION ? distIndexReady : true;
+  const ok = IS_PRODUCTION
+    ? health.ok && health.mysqlConnected && svc.coreEnvReady && uploadsReady && staticAssetsReady
+    : health.ok && uploadsReady;
+
+  res.status(ok ? 200 : 503).json({
+    ok,
+    status: ok ? 'healthy' : 'unavailable',
     brand: 'GharBondhu',
+    processAlive: true,
     dataMode: health.dataMode,
     mysqlConnected: health.mysqlConnected,
+    database: {
+      connected: health.mysqlConnected,
+      mode: health.dataMode,
+    },
+    servicesConfigured: {
+      coreEnvReady: svc.coreEnvReady,
+      staticAssetsReady: distIndexReady,
+      uploadsReady,
+      firebaseAuth: svc.firebaseConfigured,
+    },
+    timestamp: new Date().toISOString(),
   });
-});
+}
+
+router.get('/health', handleHealthCheck);
+router.get('/ready', handleHealthCheck);
 
 router.get('/locations', async (_req, res) => {
   try {
@@ -281,6 +327,133 @@ router.get('/search', async (req, res) => {
   }
 });
 
+// Customer Portal Debounced Live Search (strictly customer's own bookings, properties, invoices)
+router.get('/customer/search', requireRole('customer'), async (req: AuthRequest, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80).toLowerCase() : '';
+    const uid = req.user!.id;
+    const [bookings, properties, invoices] = mysqlStore
+      ? await Promise.all([
+          mysqlStore.listBookings({ customerId: uid }),
+          mysqlStore.listProperties(uid),
+          mysqlStore.listInvoices(uid),
+        ])
+      : [
+          demoStore.bookings.filter((b) => b.customerId === uid),
+          demoStore.properties.filter((p) => p.customerId === uid),
+          demoStore.invoices.filter((i) => i.customerId === uid),
+        ];
+
+    if (!q) {
+      return res.json({
+        query: '',
+        bookings: bookings.slice(0, 5),
+        properties: properties.slice(0, 4),
+        invoices: invoices.slice(0, 4),
+      });
+    }
+
+    const matchesBooking = bookings
+      .filter((b) =>
+        `${b.bookingCode} ${b.serviceName} ${b.propertyLabel} ${b.propertyLocality} ${b.cityName || ''} ${b.status} ${b.assignedPartnerName || ''}`
+          .toLowerCase()
+          .includes(q)
+      )
+      .slice(0, 8);
+    const matchesProperties = properties
+      .filter((p) => `${p.label} ${p.addressLine} ${p.locality} ${p.city} ${p.pincode}`.toLowerCase().includes(q))
+      .slice(0, 6);
+    const matchesInvoices = invoices
+      .filter((i) => `${i.invoiceNumber} ${i.description} ${i.status}`.toLowerCase().includes(q))
+      .slice(0, 6);
+
+    return res.json({
+      query: q,
+      bookings: matchesBooking,
+      properties: matchesProperties,
+      invoices: matchesInvoices,
+    });
+  } catch (err) {
+    return fail(res, 500, err);
+  }
+});
+
+// Admin / City Admin Portal Debounced Live Search (strictly city-scoped for city_admin)
+router.get('/admin/search', requireRole('admin', 'city_admin'), async (req: AuthRequest, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80).toLowerCase() : '';
+    const scopedCityId = getScopedCityId(req);
+    const [bookings, partners, customers, invoices] = mysqlStore
+      ? await Promise.all([
+          mysqlStore.listBookings({ cityId: scopedCityId }),
+          mysqlStore.listUsersByRole('partner', scopedCityId),
+          mysqlStore.listUsersByRole('customer', scopedCityId),
+          mysqlStore.listInvoices(undefined, scopedCityId),
+        ])
+      : [
+          scopedCityId ? demoStore.bookings.filter((b) => b.cityId === scopedCityId) : demoStore.bookings,
+          demoStore.listUsersByRole('partner', scopedCityId),
+          demoStore.listUsersByRole('customer', scopedCityId),
+          scopedCityId ? demoStore.invoices.filter((i) => i.cityId === scopedCityId) : demoStore.invoices,
+        ];
+
+    if (!q) {
+      return res.json({
+        query: '',
+        bookings: bookings.slice(0, 6),
+        partners: partners.slice(0, 5),
+        customers: customers.slice(0, 5),
+        invoices: invoices.slice(0, 5),
+      });
+    }
+
+    return res.json({
+      query: q,
+      bookings: bookings
+        .filter((b) =>
+          `${b.bookingCode} ${b.serviceName} ${b.customerName} ${b.customerPhone} ${b.assignedPartnerName || ''} ${b.propertyLocality} ${b.cityName || ''} ${b.status}`
+            .toLowerCase()
+            .includes(q)
+        )
+        .slice(0, 10),
+      partners: partners
+        .filter((p) =>
+          `${p.fullName} ${p.phone} ${p.email} ${p.partnerProfile?.primarySkill || ''} ${p.partnerProfile?.serviceArea || ''}`
+            .toLowerCase()
+            .includes(q)
+        )
+        .slice(0, 8),
+      customers: customers
+        .filter((c) => `${c.fullName} ${c.phone} ${c.email}`.toLowerCase().includes(q))
+        .slice(0, 8),
+      invoices: invoices
+        .filter((i) => `${i.invoiceNumber} ${i.customerName} ${i.description} ${i.status}`.toLowerCase().includes(q))
+        .slice(0, 8),
+    });
+  } catch (err) {
+    return fail(res, 500, err);
+  }
+});
+
+// Live Checkout Payment Policy Preview (Public / Customer)
+router.get('/payment-policies/preview', async (req, res) => {
+  try {
+    const serviceId = asId(req.query.serviceId);
+    if (!serviceId) return res.status(400).json({ error: 'Select a service to preview payment terms.' });
+    const cityId = req.query.cityId ? asId(req.query.cityId) : null;
+    const baseAmount =
+      req.query.amount !== undefined && req.query.amount !== '' && Number.isFinite(Number(req.query.amount))
+        ? Number(req.query.amount)
+        : undefined;
+    const preview = mysqlStore
+      ? await mysqlStore.previewBookingPayment({ cityId, serviceId, baseAmount })
+      : demoStore.previewBookingPayment({ cityId, serviceId, baseAmount });
+    res.json({ preview });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
 // Public or signed-in unavailable-area request
 router.post('/service-area-requests', async (req: AuthRequest, res) => {
   try {
@@ -402,6 +575,31 @@ router.post('/notifications/mark-read', requireAuth, async (req: AuthRequest, re
     res.json({ ok: true });
   } catch (err) {
     fail(res, 500, err);
+  }
+});
+
+router.get('/notifications/preferences', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const preferences = await getUserNotificationPreferences(req.user!);
+    res.json({ preferences });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+router.put('/notifications/preferences', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const parsed = z
+      .object({
+        emailEnabled: z.boolean().optional(),
+        inAppEnabled: z.boolean().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid notification preference payload.' });
+    const preferences = await updateUserNotificationPreferences(req.user!, parsed.data);
+    res.json({ preferences });
+  } catch (err) {
+    fail(res, 400, err);
   }
 });
 
@@ -576,6 +774,10 @@ const bookingCreateSchema = z.object({
   partsExpectation: z.enum(['yes', 'no', 'unsure']).optional(),
   knownPartName: z.string().trim().max(200).nullable().optional(),
   requirementPhotoUrl: z.string().trim().max(500).nullable().optional(),
+  idempotencyKey: z.string().trim().max(80).nullable().optional(),
+  selectedPaymentMethod: z.enum(['upi_manual', 'cash', 'online']).optional(),
+  advancePaymentReference: z.string().trim().max(120).nullable().optional(),
+  payFullNow: z.boolean().optional(),
 });
 
 router.post('/customer/bookings', requireRole('customer'), async (req: AuthRequest, res) => {
@@ -592,26 +794,47 @@ router.post('/customer/bookings', requireRole('customer'), async (req: AuthReque
     if (!(await authorizeUploadUrl(req.user!, parsed.data.requirementPhotoUrl))) {
       return res.status(403).json({ error: 'You do not have permission to attach the selected requirement photo.' });
     }
+    const headerIdem = typeof req.headers['x-idempotency-key'] === 'string' ? req.headers['x-idempotency-key'].trim().slice(0, 80) : null;
+    const createPayload = {
+      ...parsed.data,
+      idempotencyKey: parsed.data.idempotencyKey || headerIdem || null,
+    };
     const runCreate = async () => {
-      if (parsed.data.preferredProviderId) {
+      if (createPayload.preferredProviderId) {
         await assertProviderSlotAvailable(
-          parsed.data.preferredProviderId,
-          parsed.data.preferredDate,
-          parsed.data.preferredSlot
+          createPayload.preferredProviderId,
+          createPayload.preferredDate,
+          createPayload.preferredSlot
         );
       }
       return mysqlStore
-        ? await mysqlStore.createBooking(req.user!, parsed.data)
-        : demoStore.createBooking(req.user!, parsed.data);
+        ? await mysqlStore.createBooking(req.user!, createPayload)
+        : demoStore.createBooking(req.user!, createPayload);
     };
-    const booking = parsed.data.preferredProviderId
+    const booking = createPayload.preferredProviderId
       ? await withBookingSlotLock(
-          parsed.data.preferredProviderId,
-          parsed.data.preferredDate,
-          parsed.data.preferredSlot,
+          createPayload.preferredProviderId,
+          createPayload.preferredDate,
+          createPayload.preferredSlot,
           runCreate
         )
       : await runCreate();
+
+    dispatchMarketplaceEventEmails({
+      eventType: 'new_booking',
+      dedupSeed: `${booking.id}`,
+      cityId: booking.cityId ?? null,
+      subject: `New Booking ${booking.bookingCode} — ${booking.serviceName}`,
+      lines: [
+        `Customer: ${booking.customerName} (${booking.customerPhone})`,
+        `Property: ${booking.propertyLabel}, ${booking.propertyLocality}${booking.cityName ? `, ${booking.cityName}` : ''}`,
+        `Schedule: ${booking.preferredDate} • ${booking.preferredSlot}`,
+        `Quoted Estimate: ₹${booking.quotedAmount} | Method: ${booking.selectedPaymentMethod === 'upi_manual' ? 'UPI' : 'Pay on Site'}`,
+      ],
+      ctaLabel: 'Track or manage this booking inside your GharBondhu portal.',
+      directUserIds: [booking.customerId, ...(booking.assignedPartnerId ? [booking.assignedPartnerId] : [])],
+    });
+
     res.status(201).json({ booking });
   } catch (err) {
     fail(res, 400, err);
@@ -622,13 +845,25 @@ router.post('/customer/bookings/:id/cancel', requireRole('customer'), async (req
   try {
     const id = asId(req.params.id);
     if (!id) return res.status(400).json({ error: 'Invalid booking ID.' });
-    const note = String(req.body?.note || 'Cancelled by customer').slice(0, 240);
-    const updated = mysqlStore
-      ? await mysqlStore.updateBookingStatus(req.user!, id, 'Cancelled', note)
-      : demoStore.updateBookingStatus(req.user!, id, 'Cancelled', note);
-    res.json({ booking: updated });
+    const parsed = z
+      .object({
+        reasonCode: z.string().trim().max(60).optional(),
+        reasonText: z.string().trim().max(320).optional(),
+        note: z.string().trim().max(320).optional(),
+      })
+      .safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid cancellation request.' });
+    const reasonInput = parsed.data.reasonCode
+      ? { reasonCode: parsed.data.reasonCode, reasonText: parsed.data.reasonText || parsed.data.note }
+      : (parsed.data.note || parsed.data.reasonText || 'Cancelled by customer').slice(0, 320);
+
+    const result = await cancelBookingWithPolicy(req.user!, id, reasonInput);
+    const updatedList = mysqlStore
+      ? await mysqlStore.listBookings({ bookingId: id, customerId: req.user!.id })
+      : demoStore.bookings.filter((b) => b.id === id && b.customerId === req.user!.id);
+    res.json({ booking: updatedList[0] || null, ...result });
   } catch (err) {
-    fail(res, 403, err);
+    fail(res, 400, err);
   }
 });
 
@@ -687,12 +922,25 @@ router.post('/customer/invoices/:id/pay', requireRole('customer'), async (req: A
         method: z.enum(['upi_manual', 'cash']),
         utrOrReference: z.string().trim().min(3).max(120),
         notes: z.string().trim().max(240).default(''),
+        amount: z.coerce.number().positive().optional(),
       })
       .safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Please provide your UPI UTR or cash handover note.' });
     const invoice = mysqlStore
-      ? await mysqlStore.submitPayment(req.user!, id, parsed.data.method, parsed.data.utrOrReference, parsed.data.notes)
-      : demoStore.submitPayment(req.user!, id, parsed.data.method, parsed.data.utrOrReference, parsed.data.notes);
+      ? await mysqlStore.submitPayment(req.user!, id, parsed.data.method, parsed.data.utrOrReference, parsed.data.notes, parsed.data.amount)
+      : demoStore.submitPayment(req.user!, id, parsed.data.method, parsed.data.utrOrReference, parsed.data.notes, parsed.data.amount);
+    dispatchMarketplaceEventEmails({
+      eventType: 'payment_submitted',
+      dedupSeed: `${invoice.id}:${invoice.payments.length}`,
+      cityId: invoice.cityId ?? null,
+      subject: `Payment Submitted (${invoice.invoiceNumber})`,
+      lines: [
+        `Customer: ${invoice.customerName}`,
+        `Invoice: ${invoice.invoiceNumber} — ${invoice.description}`,
+        `Reference: ${parsed.data.utrOrReference} (${parsed.data.method === 'upi_manual' ? 'UPI' : 'Cash'})`,
+      ],
+      ctaLabel: 'Verify payment in the GharBondhu Admin Billing Console.',
+    });
     res.json({ invoice });
   } catch (err) {
     fail(res, 400, err);
@@ -828,6 +1076,19 @@ router.post('/partner/payout-requests', requireRole('partner'), async (req: Auth
     const requestRecord = mysqlStore
       ? await mysqlStore.submitPayoutRequest(req.user!, parsed.data)
       : demoStore.submitPayoutRequest(req.user!, parsed.data);
+    dispatchMarketplaceEventEmails({
+      eventType: 'payout_requested',
+      dedupSeed: `${requestRecord.id}`,
+      cityId: requestRecord.cityId ?? null,
+      subject: `Provider Payout Request (#${requestRecord.id})`,
+      lines: [
+        `Provider: ${req.user!.fullName} (${req.user!.phone})`,
+        `Requested Amount: ₹${requestRecord.requestedAmount}`,
+        `Method: ${requestRecord.paymentMethod.toUpperCase()} (${requestRecord.payoutDestination})`,
+      ],
+      ctaLabel: 'Review and settle in the GharBondhu Finance Console.',
+      directUserIds: [req.user!.id],
+    });
     res.status(201).json({ payoutRequest: requestRecord });
   } catch (err) {
     fail(res, 400, err);
@@ -1791,6 +2052,20 @@ router.post('/admin/bookings/:id/assign', requireRole('admin', 'city_admin'), as
     const updated = mysqlStore
       ? await mysqlStore.assignPartner(req.user!, id, partnerId, note || undefined)
       : demoStore.assignPartner(req.user!, id, partnerId, note || undefined);
+    dispatchMarketplaceEventEmails({
+      eventType: 'booking_confirmed_assigned',
+      dedupSeed: `${updated.id}:${partnerId}`,
+      cityId: updated.cityId ?? null,
+      subject: `Provider Assigned for ${updated.bookingCode}`,
+      lines: [
+        `Service: ${updated.serviceName} (${updated.preferredDate} • ${updated.preferredSlot})`,
+        `Assigned Provider: ${updated.assignedPartnerName || 'Verified Provider'}`,
+        `Location: ${updated.propertyLabel}, ${updated.propertyLocality}`,
+      ],
+      ctaLabel: 'View booking schedule & preparation checklist in GharBondhu.',
+      includeAdmins: false,
+      directUserIds: [updated.customerId, partnerId],
+    });
     res.json({ booking: updated });
   } catch (err) {
     fail(res, 400, err);
@@ -2240,6 +2515,115 @@ router.put('/admin/maintenance', requireRole('admin'), async (req: AuthRequest, 
     res.json({ maintenance });
   } catch (err) {
     fail(res, 400, err);
+  }
+});
+
+// ---------- Super Admin Payment Policies CRUD ----------
+const paymentPolicySchema = z.object({
+  id: z.coerce.number().int().positive().nullable().optional(),
+  name: z.string().trim().min(2).max(120),
+  cityId: z.coerce.number().int().positive().nullable().optional(),
+  serviceId: z.coerce.number().int().positive().nullable().optional(),
+  advanceType: z.enum(['none', 'flat', 'percent']),
+  advanceValue: z.coerce.number().min(0).max(500000),
+  advanceCompulsory: z.boolean().default(false),
+  payOnSiteAllowed: z.boolean().default(true),
+  upiManualAllowed: z.boolean().default(true),
+  onlineAllowed: z.boolean().optional().default(false),
+  platformFeeFlat: z.coerce.number().min(0).max(10000).default(0),
+  platformFeePercent: z.coerce.number().min(0).max(30).default(0),
+  description: z.string().trim().max(320).optional().default(''),
+  isActive: z.boolean().default(true),
+  priority: z.coerce.number().int().min(1).max(1000).optional(),
+});
+
+router.get('/admin/payment-policies', requireRole('admin'), async (_req: AuthRequest, res) => {
+  try {
+    const rules = mysqlStore ? await mysqlStore.listPaymentPolicyRules() : demoStore.listPaymentPolicyRules();
+    res.json({ rules });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+router.post('/admin/payment-policies', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const parsed = paymentPolicySchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payment policy.' });
+    const rule = mysqlStore
+      ? await mysqlStore.upsertPaymentPolicyRule(req.user!, parsed.data.id || null, parsed.data)
+      : demoStore.upsertPaymentPolicyRule(req.user!, parsed.data.id || null, parsed.data);
+    res.status(parsed.data.id ? 200 : 201).json({ rule });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.put('/admin/payment-policies/:id', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid payment policy ID.' });
+    const parsed = paymentPolicySchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payment policy.' });
+    const rule = mysqlStore
+      ? await mysqlStore.upsertPaymentPolicyRule(req.user!, id, parsed.data)
+      : demoStore.upsertPaymentPolicyRule(req.user!, id, parsed.data);
+    res.json({ rule });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.delete('/admin/payment-policies/:id', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const id = asId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid payment policy ID.' });
+    const deleted = mysqlStore
+      ? await mysqlStore.deletePaymentPolicyRule(req.user!, id)
+      : demoStore.deletePaymentPolicyRule(req.user!, id);
+    if (!deleted) return res.status(404).json({ error: 'Payment policy rule not found.' });
+    res.json({ ok: true });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+// ---------- Super Admin SMTP Email Settings & Delivery Logs ----------
+router.get('/admin/email-settings', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const settings = await getAdminEmailSettings(req.user!);
+    res.json({ settings });
+  } catch (err) {
+    fail(res, 500, err);
+  }
+});
+
+router.put('/admin/email-settings', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const settings = await updateAdminEmailSettings(req.user!, req.body);
+    res.json({ settings });
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.post('/admin/email-settings/test', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const targetEmail = typeof req.body?.targetEmail === 'string' ? req.body.targetEmail.trim() : undefined;
+    const result = await sendTestEmailNotification(req.user!, targetEmail);
+    res.json(result);
+  } catch (err) {
+    fail(res, 400, err);
+  }
+});
+
+router.get('/admin/email-logs', requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const limit = req.query.limit ? Number(req.query.limit) : 100;
+    const logs = await getEmailNotificationLogs(req.user!, limit);
+    res.json({ logs });
+  } catch (err) {
+    fail(res, 500, err);
   }
 });
 

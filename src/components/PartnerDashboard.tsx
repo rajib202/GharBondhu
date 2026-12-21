@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
   Briefcase,
   CalendarClock,
   Camera,
@@ -20,6 +21,7 @@ import {
   Upload,
   User,
   Wallet,
+  XCircle,
 } from 'lucide-react';
 import type {
   BookingCompletionOtpSummary,
@@ -44,6 +46,10 @@ import {
   getLatestActiveEstimate,
 } from '../shared/pricing.ts';
 import {
+  PROVIDER_INABILITY_REASONS,
+  validateStructuredCancellationReason,
+} from '../shared/cancellations.ts';
+import {
   apiFetch,
   formatDateShort,
   formatDateTimeShort,
@@ -51,6 +57,7 @@ import {
   uploadSinglePhoto,
 } from '../lib/api.ts';
 import { PWAInstallButton } from '../lib/pwa.tsx';
+import { LiveDebouncedSearchInput } from './LiveSearchBar.tsx';
 import { CreateInspectionForm, InspectionReportCard } from './InspectionReportView.tsx';
 import {
   CustomerRequirementsCard,
@@ -161,6 +168,17 @@ export const PartnerDashboard: React.FC<{
   const [rejectingJob, setRejectingJob] = useState<BookingRecord | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [actionsBooking, setActionsBooking] = useState<BookingRecord | null>(null);
+
+  // Provider Unable-to-Fulfil structured cancellation modal
+  const [unableJob, setUnableJob] = useState<BookingRecord | null>(null);
+  const [unableReasonCode, setUnableReasonCode] = useState<string>(PROVIDER_INABILITY_REASONS[0].code);
+  const [unableReasonText, setUnableReasonText] = useState('');
+  const [unableBusy, setUnableBusy] = useState(false);
+
+  // Jobs search & top bar notification popover
+  const [jobSearchInput, setJobSearchInput] = useState('');
+  const [jobSearchQuery, setJobSearchQuery] = useState('');
+  const [notifOpen, setNotifOpen] = useState(false);
 
   // Withdrawal request form
   const [withdrawAmount, setWithdrawAmount] = useState('');
@@ -306,6 +324,43 @@ export const PartnerDashboard: React.FC<{
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not close job as unresolved.');
+    }
+  };
+
+  const handleProviderUnableCancel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!unableJob) return;
+    const validation = validateStructuredCancellationReason(
+      'provider',
+      unableReasonCode,
+      unableReasonText
+    );
+    if (!validation.ok) {
+      setError(validation.error || 'Please provide a valid inability reason.');
+      return;
+    }
+    setUnableBusy(true);
+    setError('');
+    try {
+      await apiFetch(`/api/partner/jobs/${unableJob.id}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reasonCode: unableReasonCode,
+          reasonText: unableReasonText.trim(),
+        }),
+      });
+      const code = unableJob.bookingCode;
+      setUnableJob(null);
+      setUnableReasonCode(PROVIDER_INABILITY_REASONS[0].code);
+      setUnableReasonText('');
+      showNotice(
+        `Booking ${code} cancelled due to provider inability. Customer is charged ₹0 fee and any verified payment is refunded 100%.`
+      );
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to cancel booking.');
+    } finally {
+      setUnableBusy(false);
     }
   };
 
@@ -502,11 +557,25 @@ export const PartnerDashboard: React.FC<{
   );
 
   const filteredJobs = useMemo(() => {
-    if (jobFilter === 'active') return activeJobs;
-    if (jobFilter === 'pending') return pendingAcceptJobs;
-    if (jobFilter === 'completed') return completedJobs;
-    return jobs;
-  }, [jobFilter, jobs, activeJobs, pendingAcceptJobs, completedJobs]);
+    const base =
+      jobFilter === 'active'
+        ? activeJobs
+        : jobFilter === 'pending'
+          ? pendingAcceptJobs
+          : jobFilter === 'completed'
+            ? completedJobs
+            : jobs;
+    const q = jobSearchQuery.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((j) =>
+      `${j.bookingCode} ${j.serviceName} ${j.customerName} ${j.serviceAreaName || ''} ${j.propertyLocality} ${j.propertyLabel}`
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [jobFilter, jobs, activeJobs, pendingAcceptJobs, completedJobs, jobSearchQuery]);
+
+  const notifications = data?.notifications || [];
+  const unreadCount = notifications.filter((n) => !n.isRead).length;
 
   const earningsList = finance?.earnings || data?.earnings || [];
   const summary = finance?.summary;
@@ -570,6 +639,60 @@ export const PartnerDashboard: React.FC<{
         maxWidthClass="max-w-6xl"
         topBarRight={
           <div className="flex items-center gap-2 shrink-0">
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((prev) => !prev)}
+                aria-label="Notifications"
+                className="relative rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 hover:text-[#0F2342] transition-colors"
+              >
+                <Bell className="h-4 w-4" aria-hidden="true" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#EA580C] px-1 font-mono text-[10px] font-semibold text-white tabular-nums">
+                    {unreadCount > 9 ? '9+' : unreadCount}
+                  </span>
+                )}
+              </button>
+              {notifOpen && (
+                <div className="absolute right-0 mt-2 w-80 rounded-xl border border-slate-200 bg-white shadow-lg z-40 overflow-hidden">
+                  <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2.5">
+                    <span className="text-xs font-bold text-[#0F2342]">Notifications</span>
+                    {unreadCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiFetch('/api/notifications/read-all', { method: 'POST', body: '{}' });
+                          await loadData();
+                        }}
+                        className="text-[11px] font-semibold text-[#EA580C] hover:underline"
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-72 overflow-y-auto divide-y divide-slate-100">
+                    {notifications.length === 0 ? (
+                      <p className="px-4 py-6 text-center text-xs text-slate-500">No notifications yet.</p>
+                    ) : (
+                      notifications.slice(0, 10).map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => {
+                            setNotifOpen(false);
+                            setTab('jobs');
+                          }}
+                          className={`w-full text-left px-4 py-2.5 hover:bg-slate-50 transition-colors ${!n.isRead ? 'bg-orange-50/40' : ''}`}
+                        >
+                          <p className="text-xs font-semibold text-[#0F2342]">{n.title}</p>
+                          <p className="mt-0.5 text-[11px] text-slate-600 line-clamp-2">{n.message}</p>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
             <div className="hidden sm:block">
               <PWAInstallButton variant="light" />
             </div>
@@ -641,21 +764,34 @@ export const PartnerDashboard: React.FC<{
                       label="New Job Requests"
                       value={pendingAcceptJobs.length}
                       icon={Briefcase}
+                      onClick={() => {
+                        setJobFilter('pending');
+                        setTab('jobs');
+                      }}
                     />
                     <KpiMetricCard
                       label="Active Jobs"
                       value={activeJobs.length}
                       icon={ClipboardCheck}
+                      onClick={() => {
+                        setJobFilter('active');
+                        setTab('jobs');
+                      }}
                     />
                     <KpiMetricCard
                       label="Completed Jobs"
                       value={completedJobs.length}
                       icon={ShieldCheck}
+                      onClick={() => {
+                        setJobFilter('completed');
+                        setTab('jobs');
+                      }}
                     />
                     <KpiMetricCard
                       label="Withdrawable Balance"
                       value={formatINR(availableBalance)}
                       icon={Wallet}
+                      onClick={() => setTab('earnings')}
                     />
                   </div>
 
@@ -676,7 +812,15 @@ export const PartnerDashboard: React.FC<{
                       ) : (
                         <div className="divide-y divide-slate-100 mt-3">
                           {activeJobs.slice(0, 5).map((j) => (
-                            <div key={j.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                            <button
+                              key={j.id}
+                              type="button"
+                              onClick={() => {
+                                setJobFilter('active');
+                                setTab('jobs');
+                              }}
+                              className="w-full text-left py-3 px-2 -mx-2 rounded-lg flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50 transition-colors cursor-pointer"
+                            >
                               <div className="min-w-0">
                                 <p className="text-sm font-semibold text-[#0F2342] truncate">{j.serviceName}</p>
                                 <p className="text-xs text-slate-500 truncate">
@@ -690,7 +834,7 @@ export const PartnerDashboard: React.FC<{
                                 </span>
                                 <StatusLabel status={j.status} />
                               </div>
-                            </div>
+                            </button>
                           ))}
                         </div>
                       )}
@@ -734,16 +878,27 @@ export const PartnerDashboard: React.FC<{
 
               {tab === 'jobs' && (
                 <div className="space-y-4">
-                  <FilterSegmentedControl<'active' | 'pending' | 'completed' | 'all'>
-                    value={jobFilter}
-                    onChange={setJobFilter}
-                    options={[
-                      { value: 'active', label: 'Active', count: activeJobs.length },
-                      { value: 'pending', label: 'New Requests', count: pendingAcceptJobs.length },
-                      { value: 'completed', label: 'Completed', count: completedJobs.length },
-                      { value: 'all', label: 'All', count: jobs.length },
-                    ]}
-                  />
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <FilterSegmentedControl<'active' | 'pending' | 'completed' | 'all'>
+                      value={jobFilter}
+                      onChange={setJobFilter}
+                      options={[
+                        { value: 'active', label: 'Active', count: activeJobs.length },
+                        { value: 'pending', label: 'New Requests', count: pendingAcceptJobs.length },
+                        { value: 'completed', label: 'Completed', count: completedJobs.length },
+                        { value: 'all', label: 'All', count: jobs.length },
+                      ]}
+                    />
+                    <div className="w-full sm:w-72">
+                      <LiveDebouncedSearchInput
+                        value={jobSearchInput}
+                        onChange={setJobSearchInput}
+                        onDebouncedChange={setJobSearchQuery}
+                        placeholder="Search job code, customer, locality…"
+                        ariaLabel="Search assigned jobs"
+                      />
+                    </div>
+                  </div>
 
                   {filteredJobs.length === 0 ? (
                     <EmptyState
@@ -934,6 +1089,21 @@ export const PartnerDashboard: React.FC<{
                                 onClick={() => setUnresolvedJob(job)}
                               >
                                 Mark Unresolved / Cancel
+                              </Button>
+                            )}
+                            {['Partner Assigned', 'Accepted', 'In Progress'].includes(job.status) && (
+                              <Button
+                                type="button"
+                                variant="danger"
+                                size="sm"
+                                onClick={() => {
+                                  setUnableJob(job);
+                                  setUnableReasonCode(PROVIDER_INABILITY_REASONS[0].code);
+                                  setUnableReasonText('');
+                                }}
+                              >
+                                <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                                Unable to Fulfil
                               </Button>
                             )}
                             <Button
@@ -1864,6 +2034,54 @@ export const PartnerDashboard: React.FC<{
           <Button type="submit" variant="danger" className="w-full">
             Confirm Reject
           </Button>
+        </form>
+      </Modal>
+
+      {/* Provider Unable-to-Fulfil Structured Cancellation Modal */}
+      <Modal
+        open={Boolean(unableJob)}
+        onClose={() => setUnableJob(null)}
+        title={`Unable to Fulfil — ${unableJob?.bookingCode || ''}`}
+      >
+        <form onSubmit={handleProviderUnableCancel} className="space-y-4">
+          <NoticeBanner tone="warning">
+            Cancelling due to provider inability charges the customer <strong>₹0 cancellation fee</strong>, records 0 liability, triggers a <strong>100% refund</strong> of any verified advance payment, and notifies the Customer, City Admin, and Super Admin.
+          </NoticeBanner>
+          <FormField label="Select Reason" htmlFor="unable-reason-code" required>
+            <select
+              id="unable-reason-code"
+              value={unableReasonCode}
+              onChange={(e) => setUnableReasonCode(e.target.value)}
+              className={selectClassName}
+            >
+              {PROVIDER_INABILITY_REASONS.map((r) => (
+                <option key={r.code} value={r.code}>{r.label}</option>
+              ))}
+            </select>
+          </FormField>
+          <FormField
+            label={unableReasonCode === 'other' ? 'Detailed Explanation (Required)' : 'Additional Note (Optional)'}
+            htmlFor="unable-reason-text"
+            required={unableReasonCode === 'other'}
+          >
+            <textarea
+              id="unable-reason-text"
+              rows={3}
+              required={unableReasonCode === 'other'}
+              value={unableReasonText}
+              onChange={(e) => setUnableReasonText(e.target.value)}
+              placeholder="Provide details for the customer and city coordinator..."
+              className={textareaClassName}
+            />
+          </FormField>
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="secondary" onClick={() => setUnableJob(null)}>
+              Keep Job
+            </Button>
+            <Button type="submit" variant="danger" disabled={unableBusy}>
+              {unableBusy ? 'Cancelling…' : 'Confirm Unable to Fulfil'}
+            </Button>
+          </div>
         </form>
       </Modal>
 

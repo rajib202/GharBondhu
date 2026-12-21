@@ -217,7 +217,7 @@ async function run() {
   assert.ok(landingSrc.includes('Welcome Guide'));
 
   const custSrc = fs.readFileSync('src/components/CustomerDashboard.tsx', 'utf8');
-  assert.ok(custSrc.includes('hidden sm:block font-display text-lg font-bold'));
+  assert.ok(custSrc.includes('font-display text-xl sm:text-2xl font-bold'));
   assert.ok(custSrc.includes('Delete My Account'));
   assert.ok(custSrc.includes('/api/customer/properties/'));
 

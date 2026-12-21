@@ -64,7 +64,17 @@ export type PropertyType = 'independent_house' | 'apartment' | 'duplex' | 'comme
 export type OccupancyStatus = 'occupied_self' | 'rented' | 'vacant';
 export type InspectionCondition = 'Excellent' | 'Good' | 'Needs Attention' | 'Urgent Repair';
 export type InvoiceStatus = 'Unpaid' | 'Verification Pending' | 'Paid' | 'Void';
-export type PaymentMethod = 'upi_manual' | 'cash';
+export type PaymentMethod = 'upi_manual' | 'cash' | 'online';
+export type BookingPaymentStatus =
+  | 'unpaid'
+  | 'pending'
+  | 'partially_paid'
+  | 'paid'
+  | 'payment_verification_pending'
+  | 'failed'
+  | 'refund_pending'
+  | 'partially_refunded'
+  | 'refunded';
 export type PayoutMethod = 'upi' | 'bank_transfer' | 'cash';
 export type PaymentVerificationStatus = 'Pending Verification' | 'Verified' | 'Rejected';
 export type SubscriptionStatus = 'Pending Payment' | 'Active' | 'Paused' | 'Cancelled';
@@ -533,6 +543,12 @@ export interface BookingRecord {
   baseAmount?: number;
   approvedAdditionalAmount?: number;
   pricingType: PricingType;
+  selectedPaymentMethod?: PaymentMethod;
+  paymentStatus?: BookingPaymentStatus;
+  minimumAdvanceAmount?: number;
+  advancePaidAmount?: number;
+  remainingPayableAmount?: number;
+  platformFeeAmount?: number;
   needsLocationReview?: boolean;
   customerNotes: string;
   problemDescription?: string;
@@ -545,6 +561,11 @@ export interface BookingRecord {
   activeEstimateStatus?: ActiveEstimateStatus;
   originalScopeSafe?: boolean | null;
   unresolvedReason?: string | null;
+  cancellationReasonCode?: string | null;
+  cancellationReasonText?: string | null;
+  cancelledByRole?: string | null;
+  cancellationFeeAmount?: number;
+  refundableAmount?: number;
   completionNotes: string;
   beforePhotoUrl: string | null;
   afterPhotoUrl: string | null;
@@ -1323,7 +1344,13 @@ export interface CancellationPolicyRule {
   ruleKey: string;
   name: string;
   appliesToStatus: string;
+  cityId?: number | null;
+  cityName?: string | null;
+  serviceId?: number | null;
+  serviceName?: string | null;
   minHoursBefore: number;
+  freeWindowHours: number;
+  feeType: 'percent' | 'flat';
   feePercent: number;
   flatFee: number;
   refundPercent: number;
@@ -1341,12 +1368,160 @@ export interface CancellationQuote {
   status: string;
   ruleName: string;
   ruleDescription: string;
+  policyFeeType?: 'percent' | 'flat';
   quotedAmount: number;
+  paidAmount?: number;
+  isPaid?: boolean;
   cancellationFee: number;
   refundAmount: number;
+  outstandingLiabilityAmount?: number;
   providerCompensation: number;
   commissionAdjustment: number;
   requiresAdminReview: boolean;
+}
+
+export interface BookingCancellationEventRecord {
+  id: number;
+  bookingId: number;
+  actorUserId: number;
+  actorRole: UserRole;
+  cancellationType: 'customer_cancel' | 'provider_unable' | 'admin_cancel';
+  reasonCode: string;
+  reasonLabel: string;
+  reasonText: string;
+  ruleName: string;
+  feeApplied: number;
+  refundAmount: number;
+  liabilityCreated: number;
+  wasPaid: boolean;
+  createdAt: string;
+}
+
+export type CancellationLiabilityStatus = 'outstanding' | 'invoiced' | 'paid' | 'waived' | 'disputed';
+
+export interface CustomerCancellationLiabilityRecord {
+  id: number;
+  bookingId: number;
+  bookingCode?: string;
+  serviceName?: string;
+  customerId: number;
+  customerName?: string;
+  customerPhone?: string;
+  cityId: number | null;
+  cityName?: string | null;
+  amount: number;
+  paidAmount: number;
+  reasonCode: string;
+  reasonText: string;
+  status: CancellationLiabilityStatus;
+  invoiceId: number | null;
+  paymentReference: string | null;
+  waiverReason: string | null;
+  waivedBy: number | null;
+  waivedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AdvancePolicyType = 'none' | 'flat' | 'percent';
+
+export interface PaymentPolicyRule {
+  id: number;
+  ruleKey: string;
+  name: string;
+  cityId: number | null;
+  cityName?: string | null;
+  serviceId: number | null;
+  serviceName?: string | null;
+  advanceType: AdvancePolicyType;
+  advanceValue: number;
+  advanceCompulsory: boolean;
+  payOnSiteAllowed: boolean;
+  upiManualAllowed: boolean;
+  onlineAllowed: boolean;
+  platformFeeFlat: number;
+  platformFeePercent: number;
+  description: string;
+  isActive: boolean;
+  priority: number;
+  updatedAt?: string;
+}
+
+export interface BookingPaymentPreview {
+  ruleId: number;
+  ruleName: string;
+  description: string;
+  subtotal: number;
+  platformFeeAmount: number;
+  totalPayable: number;
+  advanceType: AdvancePolicyType;
+  advanceValue: number;
+  minimumAdvanceAmount: number;
+  advanceCompulsory: boolean;
+  payOnSiteAllowed: boolean;
+  upiManualAllowed: boolean;
+  onlineAllowed: boolean;
+  remainingAfterAdvance: number;
+}
+
+export type EmailNotificationEventKey =
+  | 'new_booking'
+  | 'booking_confirmed_assigned'
+  | 'customer_cancelled'
+  | 'provider_unable_cancelled'
+  | 'provider_registered'
+  | 'refund_dispute_opened'
+  | 'payout_requested'
+  | 'payment_submitted';
+
+export interface EmailNotificationEventsConfig {
+  new_booking: boolean;
+  booking_confirmed_assigned: boolean;
+  customer_cancelled: boolean;
+  provider_unable_cancelled: boolean;
+  provider_registered: boolean;
+  refund_dispute_opened: boolean;
+  payout_requested: boolean;
+  payment_submitted: boolean;
+}
+
+export interface AdminEmailNotificationSettings {
+  smtpEnabled: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpHasPassword: boolean;
+  smtpPasswordMasked: string;
+  smtpEnvConfigured: boolean;
+  fromEmail: string;
+  fromName: string;
+  events: EmailNotificationEventsConfig;
+  updatedAt?: string;
+}
+
+export interface EmailNotificationLogRecord {
+  id: number;
+  dedupKey: string | null;
+  recipientUserId: number | null;
+  recipientEmail: string;
+  recipientRole: string | null;
+  cityId: number | null;
+  eventType: string;
+  subject: string;
+  bodyPreview: string;
+  status: 'queued' | 'sent' | 'failed' | 'skipped_disabled' | 'skipped_unconfigured';
+  attemptCount: number;
+  lastError: string | null;
+  createdAt: string;
+  sentAt: string | null;
+}
+
+export interface UserNotificationPreferenceRecord {
+  userId: number;
+  emailEnabled: boolean;
+  inAppEnabled: boolean;
+  updatedAt?: string;
 }
 
 export type DisputeType = 'refund_request' | 'service_quality' | 'overcharge' | 'no_show' | 'cancellation_fee' | 'other';

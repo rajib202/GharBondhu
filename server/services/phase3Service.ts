@@ -2,18 +2,21 @@ import crypto from 'crypto';
 import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import type {
   AvailableSlotInfo,
+  BookingCancellationEventRecord,
   BookingMessageRecord,
   BookingRescheduleRecord,
   CancellationPolicyRule,
   CancellationQuote,
   CouponRecord,
   CouponValidationResult,
+  CustomerCancellationLiabilityRecord,
   DiscountFundedBy,
   DisputeStatus,
   DisputeType,
   NoShowConsequence,
   NoShowReportRecord,
   NoShowStatus,
+  PaymentMethod,
   ProviderAvailabilityRule,
   ProviderBlockedDate,
   ProviderDocType,
@@ -25,9 +28,11 @@ import type {
   RefundLedgerEntryRecord,
   SafeUser,
 } from '../../src/shared/types.ts';
+import { validateStructuredCancellationReason } from '../../src/shared/cancellations.ts';
 import { demoStore, mysqlStore } from '../db/index.ts';
 import { AppError } from '../utils/errors.ts';
 import { registerOpenDisputeChecker } from './accountDeletionService.ts';
+import { dispatchMarketplaceEventEmails } from './emailNotificationService.ts';
 
 const STANDARD_SLOTS = [
   '08:00 AM – 10:00 AM',
@@ -44,7 +49,13 @@ const DEFAULT_CANCELLATION_RULES: CancellationPolicyRule[] = [
     ruleKey: 'early_free',
     name: 'Early Free Cancellation',
     appliesToStatus: 'Pending',
+    cityId: null,
+    cityName: null,
+    serviceId: null,
+    serviceName: null,
     minHoursBefore: 0,
+    freeWindowHours: 6,
+    feeType: 'percent',
     feePercent: 0,
     flatFee: 0,
     refundPercent: 100,
@@ -61,7 +72,13 @@ const DEFAULT_CANCELLATION_RULES: CancellationPolicyRule[] = [
     ruleKey: 'confirmed_advance',
     name: 'Advance Confirmed Cancellation',
     appliesToStatus: 'Confirmed',
+    cityId: null,
+    cityName: null,
+    serviceId: null,
+    serviceName: null,
     minHoursBefore: 12,
+    freeWindowHours: 12,
+    feeType: 'percent',
     feePercent: 0,
     flatFee: 0,
     refundPercent: 100,
@@ -78,7 +95,13 @@ const DEFAULT_CANCELLATION_RULES: CancellationPolicyRule[] = [
     ruleKey: 'assigned_standard',
     name: 'Assigned Booking Late Cancel',
     appliesToStatus: 'Partner Assigned',
+    cityId: null,
+    cityName: null,
+    serviceId: null,
+    serviceName: null,
     minHoursBefore: 0,
+    freeWindowHours: 6,
+    feeType: 'percent',
     feePercent: 10,
     flatFee: 0,
     refundPercent: 90,
@@ -95,7 +118,13 @@ const DEFAULT_CANCELLATION_RULES: CancellationPolicyRule[] = [
     ruleKey: 'accepted_late',
     name: 'Accepted Job Late Cancel',
     appliesToStatus: 'Accepted',
+    cityId: null,
+    cityName: null,
+    serviceId: null,
+    serviceName: null,
     minHoursBefore: 0,
+    freeWindowHours: 6,
+    feeType: 'percent',
     feePercent: 20,
     flatFee: 0,
     refundPercent: 80,
@@ -112,7 +141,13 @@ const DEFAULT_CANCELLATION_RULES: CancellationPolicyRule[] = [
     ruleKey: 'in_progress_locked',
     name: 'In-Progress Cancellation',
     appliesToStatus: 'In Progress',
+    cityId: null,
+    cityName: null,
+    serviceId: null,
+    serviceName: null,
     minHoursBefore: 0,
+    freeWindowHours: 0,
+    feeType: 'percent',
     feePercent: 50,
     flatFee: 0,
     refundPercent: 50,
@@ -338,6 +373,8 @@ const mem = {
     createdAt: string;
   }>,
   cancelledBookingKeys: new Set<string>(),
+  cancellationEvents: [] as BookingCancellationEventRecord[],
+  cancellationLiabilities: [] as CustomerCancellationLiabilityRecord[],
 };
 
 export function resetPhase3DemoStateForTests(): void {
@@ -358,6 +395,8 @@ export function resetPhase3DemoStateForTests(): void {
   mem.referralAttributions = [];
   mem.discountEntries = [];
   mem.cancelledBookingKeys.clear();
+  mem.cancellationEvents = [];
+  mem.cancellationLiabilities = [];
 }
 
 // Wire open refund/dispute checker into A1 account deletion guard
@@ -390,15 +429,19 @@ registerOpenDisputeChecker(async (userId, role) => {
 });
 
 // ============================================================================
-// B5. CANCELLATION POLICY ENGINE
+// B5. CANCELLATION POLICY ENGINE & PAID/UNPAID SETTLEMENT
 // ============================================================================
 export async function listCancellationPolicyRules(): Promise<CancellationPolicyRule[]> {
   if (!mysqlStore) {
-    return [...mem.cancellationRules].sort((a, b) => a.priority - b.priority);
+    return [...mem.cancellationRules].sort((a, b) => a.priority - b.priority || a.id - b.id);
   }
   try {
     const [rows] = await mysqlStore.getPool().query<RowDataPacket[]>(
-      'SELECT * FROM cancellation_policy_rules ORDER BY priority ASC, id ASC'
+      `SELECT r.*, c.name AS city_name, s.name AS service_name
+       FROM cancellation_policy_rules r
+       LEFT JOIN cities c ON c.id = r.city_id
+       LEFT JOIN services s ON s.id = r.service_id
+       ORDER BY r.priority ASC, r.id ASC`
     );
     if (!rows.length) return DEFAULT_CANCELLATION_RULES;
     return rows.map((r) => ({
@@ -406,7 +449,13 @@ export async function listCancellationPolicyRules(): Promise<CancellationPolicyR
       ruleKey: String(r.rule_key),
       name: String(r.name),
       appliesToStatus: String(r.applies_to_status),
+      cityId: r.city_id !== null && r.city_id !== undefined ? Number(r.city_id) : null,
+      cityName: r.city_name ? String(r.city_name) : null,
+      serviceId: r.service_id !== null && r.service_id !== undefined ? Number(r.service_id) : null,
+      serviceName: r.service_name ? String(r.service_name) : null,
       minHoursBefore: Number(r.min_hours_before || 0),
+      freeWindowHours: Number(r.free_window_hours ?? 6),
+      feeType: r.fee_type === 'flat' ? 'flat' : 'percent',
       feePercent: Number(r.fee_percent || 0),
       flatFee: Number(r.flat_fee || 0),
       refundPercent: Number(r.refund_percent ?? 100),
@@ -420,8 +469,109 @@ export async function listCancellationPolicyRules(): Promise<CancellationPolicyR
     }));
   } catch (err) {
     if (isTableMissing(err)) return DEFAULT_CANCELLATION_RULES;
-    throw err;
+    // Fallback if Migration 018 columns haven't been added yet
+    const [rows] = await mysqlStore.getPool().query<RowDataPacket[]>(
+      'SELECT * FROM cancellation_policy_rules ORDER BY priority ASC, id ASC'
+    );
+    if (!rows.length) return DEFAULT_CANCELLATION_RULES;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      ruleKey: String(r.rule_key),
+      name: String(r.name),
+      appliesToStatus: String(r.applies_to_status),
+      cityId: null,
+      cityName: null,
+      serviceId: null,
+      serviceName: null,
+      minHoursBefore: Number(r.min_hours_before || 0),
+      freeWindowHours: 6,
+      feeType: Number(r.flat_fee || 0) > 0 && Number(r.fee_percent || 0) === 0 ? 'flat' : 'percent',
+      feePercent: Number(r.fee_percent || 0),
+      flatFee: Number(r.flat_fee || 0),
+      refundPercent: Number(r.refund_percent ?? 100),
+      providerCompensationPercent: Number(r.provider_compensation_percent || 0),
+      maxReschedulesPerBooking: Number(r.max_reschedules_per_booking ?? 2),
+      rescheduleFreeHoursBefore: Number(r.reschedule_free_hours_before ?? 6),
+      rescheduleFee: Number(r.reschedule_fee || 0),
+      description: String(r.description || ''),
+      isActive: Boolean(r.is_active),
+      priority: Number(r.priority || 100),
+    }));
   }
+}
+
+export async function createCancellationPolicyRule(
+  actor: SafeUser,
+  input: Omit<CancellationPolicyRule, 'id' | 'ruleKey' | 'cityName' | 'serviceName'>
+): Promise<CancellationPolicyRule> {
+  if (actor.role !== 'admin') {
+    throw new AppError(403, 'Only Super Admin can create cancellation policy rules.');
+  }
+  const feeType = input.feeType === 'flat' ? 'flat' : 'percent';
+  const feePercent = Math.max(0, Math.min(100, Number(input.feePercent || 0)));
+  const flatFee = Math.max(0, round2(input.flatFee || 0));
+  const refundPercent = feeType === 'percent' ? round2(Math.max(0, 100 - feePercent)) : Math.max(0, Math.min(100, Number(input.refundPercent ?? 100)));
+
+  if (!mysqlStore) {
+    const newId = Math.max(10, ...mem.cancellationRules.map((r) => r.id)) + 1;
+    const cityName = input.cityId ? demoStore.cities.find((c) => c.id === input.cityId)?.name ?? null : null;
+    const serviceName = input.serviceId ? demoStore.services.find((s) => s.id === input.serviceId)?.name ?? null : null;
+    const created: CancellationPolicyRule = {
+      id: newId,
+      ruleKey: `custom_${newId}_${Date.now()}`,
+      name: input.name.trim(),
+      appliesToStatus: input.appliesToStatus || 'ANY',
+      cityId: input.cityId ?? null,
+      cityName,
+      serviceId: input.serviceId ?? null,
+      serviceName,
+      minHoursBefore: Math.max(0, Math.round(input.minHoursBefore || 0)),
+      freeWindowHours: Math.max(0, Math.round(input.freeWindowHours ?? 6)),
+      feeType,
+      feePercent,
+      flatFee,
+      refundPercent,
+      providerCompensationPercent: Math.max(0, Math.min(100, Number(input.providerCompensationPercent || 0))),
+      maxReschedulesPerBooking: Math.max(0, Math.min(10, Math.round(input.maxReschedulesPerBooking ?? 2))),
+      rescheduleFreeHoursBefore: Math.max(0, Math.min(168, Math.round(input.rescheduleFreeHoursBefore ?? 6))),
+      rescheduleFee: Math.max(0, round2(input.rescheduleFee || 0)),
+      description: String(input.description || '').trim(),
+      isActive: input.isActive !== false,
+      priority: Math.round(input.priority ?? 25),
+    };
+    mem.cancellationRules.push(created);
+    return created;
+  }
+
+  const ruleKey = `custom_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const [res] = await mysqlStore.getPool().query<ResultSetHeader>(
+    `INSERT INTO cancellation_policy_rules
+       (rule_key, name, applies_to_status, city_id, service_id, min_hours_before, free_window_hours, fee_type, fee_percent, flat_fee, refund_percent, provider_compensation_percent, max_reschedules_per_booking, reschedule_free_hours_before, reschedule_fee, description, is_active, priority, updated_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      ruleKey,
+      input.name.trim(),
+      input.appliesToStatus || 'ANY',
+      input.cityId ?? null,
+      input.serviceId ?? null,
+      Math.max(0, Math.round(input.minHoursBefore || 0)),
+      Math.max(0, Math.round(input.freeWindowHours ?? 6)),
+      feeType,
+      feePercent,
+      flatFee,
+      refundPercent,
+      Math.max(0, Math.min(100, Number(input.providerCompensationPercent || 0))),
+      Math.max(0, Math.min(10, Math.round(input.maxReschedulesPerBooking ?? 2))),
+      Math.max(0, Math.min(168, Math.round(input.rescheduleFreeHoursBefore ?? 6))),
+      Math.max(0, round2(input.rescheduleFee || 0)),
+      String(input.description || '').trim(),
+      input.isActive !== false ? 1 : 0,
+      Math.round(input.priority ?? 25),
+      actor.id,
+    ]
+  );
+  const rules = await listCancellationPolicyRules();
+  return rules.find((r) => r.id === res.insertId)!;
 }
 
 export async function updateCancellationPolicyRule(
@@ -436,9 +586,30 @@ export async function updateCancellationPolicyRule(
     const idx = mem.cancellationRules.findIndex((r) => r.id === ruleId);
     if (idx === -1) throw new AppError(404, 'Policy rule not found.');
     const cur = mem.cancellationRules[idx];
+    const cityName =
+      patch.cityId !== undefined
+        ? patch.cityId
+          ? demoStore.cities.find((c) => c.id === patch.cityId)?.name ?? null
+          : null
+        : cur.cityName ?? null;
+    const serviceName =
+      patch.serviceId !== undefined
+        ? patch.serviceId
+          ? demoStore.services.find((s) => s.id === patch.serviceId)?.name ?? null
+          : null
+        : cur.serviceName ?? null;
     const updated: CancellationPolicyRule = {
       ...cur,
       ...patch,
+      cityId: patch.cityId !== undefined ? patch.cityId : cur.cityId ?? null,
+      cityName,
+      serviceId: patch.serviceId !== undefined ? patch.serviceId : cur.serviceId ?? null,
+      serviceName,
+      feeType: patch.feeType ? (patch.feeType === 'flat' ? 'flat' : 'percent') : cur.feeType || 'percent',
+      freeWindowHours:
+        patch.freeWindowHours !== undefined
+          ? Math.max(0, Math.round(Number(patch.freeWindowHours)))
+          : cur.freeWindowHours ?? 6,
       feePercent: patch.feePercent !== undefined ? Math.max(0, Math.min(100, Number(patch.feePercent))) : cur.feePercent,
       refundPercent: patch.refundPercent !== undefined ? Math.max(0, Math.min(100, Number(patch.refundPercent))) : cur.refundPercent,
       flatFee: patch.flatFee !== undefined ? Math.max(0, Number(patch.flatFee)) : cur.flatFee,
@@ -462,7 +633,12 @@ export async function updateCancellationPolicyRule(
   await mysqlStore.getPool().query(
     `UPDATE cancellation_policy_rules SET
        name = COALESCE(?, name),
+       applies_to_status = COALESCE(?, applies_to_status),
+       city_id = ?,
+       service_id = ?,
        min_hours_before = COALESCE(?, min_hours_before),
+       free_window_hours = COALESCE(?, free_window_hours),
+       fee_type = COALESCE(?, fee_type),
        fee_percent = COALESCE(?, fee_percent),
        flat_fee = COALESCE(?, flat_fee),
        refund_percent = COALESCE(?, refund_percent),
@@ -472,11 +648,17 @@ export async function updateCancellationPolicyRule(
        reschedule_fee = COALESCE(?, reschedule_fee),
        description = COALESCE(?, description),
        is_active = COALESCE(?, is_active),
+       priority = COALESCE(?, priority),
        updated_by = ?
      WHERE id = ?`,
     [
       patch.name ?? null,
+      patch.appliesToStatus ?? null,
+      patch.cityId === undefined ? null : patch.cityId,
+      patch.serviceId === undefined ? null : patch.serviceId,
       patch.minHoursBefore ?? null,
+      patch.freeWindowHours ?? null,
+      patch.feeType ?? null,
       patch.feePercent ?? null,
       patch.flatFee ?? null,
       patch.refundPercent ?? null,
@@ -486,6 +668,7 @@ export async function updateCancellationPolicyRule(
       patch.rescheduleFee ?? null,
       patch.description ?? null,
       patch.isActive === undefined ? null : patch.isActive ? 1 : 0,
+      patch.priority ?? null,
       actor.id,
       ruleId,
     ]
@@ -499,15 +682,50 @@ export async function updateCancellationPolicyRule(
 function matchCancellationRule(
   rules: CancellationPolicyRule[],
   status: string,
-  hoursLeft: number
+  hoursLeft: number,
+  cityId?: number | null,
+  serviceId?: number | null
 ): CancellationPolicyRule {
   const active = rules.filter((r) => r.isActive);
-  const match = active.find(
-    (r) =>
-      (r.appliesToStatus === status || r.appliesToStatus === 'ANY') &&
-      hoursLeft >= r.minHoursBefore
+  const statusMatches = active.filter(
+    (r) => (r.appliesToStatus === status || r.appliesToStatus === 'ANY') && hoursLeft >= r.minHoursBefore
   );
-  return match || active[0] || DEFAULT_CANCELLATION_RULES[0];
+  // Specificity priority: city+service > service > city > global
+  const tiers = [
+    statusMatches.filter((r) => cityId && serviceId && r.cityId === cityId && r.serviceId === serviceId),
+    statusMatches.filter((r) => serviceId && !r.cityId && r.serviceId === serviceId),
+    statusMatches.filter((r) => cityId && r.cityId === cityId && !r.serviceId),
+    statusMatches.filter((r) => !r.cityId && !r.serviceId),
+  ];
+  for (const tier of tiers) {
+    if (tier.length > 0) {
+      return tier.sort((a, b) => a.priority - b.priority || a.id - b.id)[0];
+    }
+  }
+  return active[0] || DEFAULT_CANCELLATION_RULES[0];
+}
+
+async function getBookingPaidAmount(bookingId: number): Promise<number> {
+  if (!mysqlStore) {
+    const inv = demoStore.invoices.find((i) => i.bookingId === bookingId);
+    const bk = demoStore.bookings.find((b) => b.id === bookingId);
+    if (!inv) return round2(bk?.advancePaidAmount || 0);
+    const verifiedSum = inv.payments
+      .filter((p) => p.verificationStatus === 'Verified')
+      .reduce((acc, p) => acc + p.amount, 0);
+    if (verifiedSum > 0) return round2(verifiedSum);
+    if (inv.status === 'Paid') return round2(inv.totalAmount);
+    return round2(bk?.advancePaidAmount || 0);
+  }
+  const [rows] = await mysqlStore.getPool().query<RowDataPacket[]>(
+    `SELECT
+       COALESCE((SELECT SUM(p.amount) FROM payments p INNER JOIN invoices i ON i.id = p.invoice_id WHERE i.booking_id = ? AND p.verification_status = 'Verified'), 0) AS verified_paid,
+       COALESCE((SELECT total_amount FROM invoices WHERE booking_id = ? AND status = 'Paid' LIMIT 1), 0) AS paid_inv_total`,
+    [bookingId, bookingId]
+  );
+  const vPaid = Number(rows[0]?.verified_paid || 0);
+  const invPaid = Number(rows[0]?.paid_inv_total || 0);
+  return round2(Math.max(vPaid, invPaid));
 }
 
 export async function getCancellationQuote(actor: SafeUser, bookingId: number): Promise<CancellationQuote> {
@@ -517,11 +735,19 @@ export async function getCancellationQuote(actor: SafeUser, bookingId: number): 
 
   const rules = await listCancellationPolicyRules();
   const hoursLeft = hoursUntilBooking(bk.preferredDate, bk.preferredSlot);
-  const rule = matchCancellationRule(rules, bk.status, hoursLeft);
-  const pctFee = round2((bk.quotedAmount * rule.feePercent) / 100);
-  const rawFee = round2(pctFee + rule.flatFee);
-  const cancellationFee = Math.min(bk.quotedAmount, rawFee);
-  const refundAmount = round2(Math.max(0, bk.quotedAmount - cancellationFee));
+  const rule = matchCancellationRule(rules, bk.status, hoursLeft, bk.cityId, bk.serviceId);
+  const feeType = rule.feeType || 'percent';
+
+  const rawFee =
+    feeType === 'flat'
+      ? round2(rule.flatFee)
+      : round2((bk.quotedAmount * rule.feePercent) / 100 + rule.flatFee);
+  const cancellationFee = Math.min(bk.quotedAmount, Math.max(0, rawFee));
+  const paidAmount = await getBookingPaidAmount(bk.id);
+  const isPaid = paidAmount > 0;
+  const refundAmount = isPaid ? round2(Math.max(0, paidAmount - cancellationFee)) : 0;
+  const outstandingLiabilityAmount = round2(Math.max(0, cancellationFee - paidAmount));
+
   const providerCompensation = bk.assignedPartnerId
     ? round2((cancellationFee * rule.providerCompensationPercent) / 100)
     : 0;
@@ -532,9 +758,13 @@ export async function getCancellationQuote(actor: SafeUser, bookingId: number): 
     status: bk.status,
     ruleName: rule.name,
     ruleDescription: rule.description,
+    policyFeeType: feeType,
     quotedAmount: bk.quotedAmount,
+    paidAmount,
+    isPaid,
     cancellationFee,
     refundAmount,
+    outstandingLiabilityAmount,
     providerCompensation,
     commissionAdjustment,
     requiresAdminReview: bk.status === 'In Progress',
@@ -544,20 +774,49 @@ export async function getCancellationQuote(actor: SafeUser, bookingId: number): 
 export async function cancelBookingWithPolicy(
   actor: SafeUser,
   bookingId: number,
-  reason: string
-): Promise<{ bookingStatus: 'Cancelled'; quote: CancellationQuote; ledgerEntries: RefundLedgerEntryRecord[] }> {
+  reasonOrInput: string | { reasonCode?: string; reasonText?: string }
+): Promise<{
+  bookingStatus: 'Cancelled';
+  quote: CancellationQuote;
+  ledgerEntries: RefundLedgerEntryRecord[];
+  liabilityCreated?: CustomerCancellationLiabilityRecord | null;
+}> {
   const bk = await getBookingContext(bookingId);
   if (!bk) throw new AppError(404, 'Booking not found.');
   assertBookingParticipantOrStaff(actor, bk);
   if (bk.status === 'Completed' || bk.status === 'Cancelled' || bk.status === 'Rejected') {
     throw new AppError(409, `Booking cannot be cancelled from status "${bk.status}".`, 'DUPLICATE_CANCELLATION');
   }
-  const cleanReason = reason.trim().slice(0, 320);
-  if (cleanReason.length < 3) {
-    throw new AppError(400, 'Please provide a brief cancellation reason.');
+
+  let reasonCode = 'other';
+  let reasonLabel = 'Booking cancelled';
+  let cleanReason = '';
+  if (typeof reasonOrInput === 'string') {
+    cleanReason = reasonOrInput.trim().slice(0, 320);
+    if (cleanReason.length < 3) {
+      throw new AppError(400, 'Please provide a brief cancellation reason.');
+    }
+    reasonCode = 'customer_note';
+    reasonLabel = cleanReason;
+  } else {
+    const actorKind = actor.role === 'partner' ? 'provider' : actor.role === 'customer' ? 'customer' : 'admin';
+    const validated = validateStructuredCancellationReason(
+      actorKind,
+      reasonOrInput.reasonCode,
+      reasonOrInput.reasonText
+    );
+    if (!validated.ok) {
+      throw new AppError(400, validated.error);
+    }
+    reasonCode = validated.reasonCode;
+    reasonLabel = validated.reasonLabel;
+    cleanReason = validated.reasonText;
   }
+
   const quote = await getCancellationQuote(actor, bookingId);
   const idempotencyBase = `cancel-${bk.id}`;
+  const paidAmount = quote.paidAmount ?? 0;
+  const liabilityAmt = quote.outstandingLiabilityAmount ?? 0;
 
   if (!mysqlStore) {
     if (mem.cancelledBookingKeys.has(idempotencyBase)) {
@@ -565,8 +824,81 @@ export async function cancelBookingWithPolicy(
     }
     mem.cancelledBookingKeys.add(idempotencyBase);
     demoStore.updateBookingStatus(actor, bookingId, 'Cancelled', `${cleanReason} (Policy: ${quote.ruleName})`);
+    const targetBk = demoStore.bookings.find((b) => b.id === bookingId);
+    if (targetBk) {
+      targetBk.cancellationReasonCode = reasonCode;
+      targetBk.cancellationReasonText = cleanReason;
+      targetBk.cancelledByRole = actor.role;
+      targetBk.cancellationFeeAmount = quote.cancellationFee;
+      targetBk.refundableAmount = quote.refundAmount;
+      if (quote.refundAmount > 0) targetBk.paymentStatus = 'refund_pending';
+      else if (liabilityAmt > 0) targetBk.paymentStatus = 'pending';
+    }
+    mem.cancellationEvents.unshift({
+      id: mem.nextId++,
+      bookingId: bk.id,
+      actorUserId: actor.id,
+      actorRole: actor.role,
+      cancellationType: actor.role === 'customer' ? 'customer_cancel' : 'admin_cancel',
+      reasonCode,
+      reasonLabel,
+      reasonText: cleanReason,
+      ruleName: quote.ruleName,
+      feeApplied: quote.cancellationFee,
+      refundAmount: quote.refundAmount,
+      liabilityCreated: liabilityAmt,
+      wasPaid: Boolean(quote.isPaid),
+      createdAt: new Date().toISOString(),
+    });
   } else {
     await mysqlStore.updateBookingStatus(actor, bookingId, 'Cancelled', `${cleanReason} (Policy: ${quote.ruleName})`);
+    await mysqlStore.getPool().query(
+      `UPDATE bookings
+       SET cancellation_reason_code = ?,
+           cancellation_reason_text = ?,
+           cancelled_by_user_id = ?,
+           cancelled_by_role = ?,
+           cancellation_fee_amount = ?,
+           refundable_amount = ?,
+           payment_status = CASE
+             WHEN ? > 0 THEN 'refund_pending'
+             WHEN ? > 0 THEN 'pending'
+             ELSE payment_status
+           END
+       WHERE id = ?`,
+      [
+        reasonCode,
+        cleanReason.slice(0, 500),
+        actor.id,
+        actor.role,
+        quote.cancellationFee,
+        quote.refundAmount,
+        quote.refundAmount,
+        liabilityAmt,
+        bookingId,
+      ]
+    ).catch(() => undefined);
+
+    await mysqlStore.getPool().query(
+      `INSERT IGNORE INTO booking_cancellation_events
+         (booking_id, actor_user_id, actor_role, cancellation_type, reason_code, reason_label, reason_text, rule_name, fee_applied, refund_amount, liability_created, was_paid, idempotency_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        bk.id,
+        actor.id,
+        actor.role,
+        actor.role === 'customer' ? 'customer_cancel' : 'admin_cancel',
+        reasonCode,
+        reasonLabel.slice(0, 160),
+        cleanReason.slice(0, 500),
+        quote.ruleName.slice(0, 140),
+        quote.cancellationFee,
+        quote.refundAmount,
+        liabilityAmt,
+        quote.isPaid ? 1 : 0,
+        `${idempotencyBase}-event`,
+      ]
+    ).catch(() => undefined);
   }
 
   const ledgerEntries: RefundLedgerEntryRecord[] = [];
@@ -579,7 +911,7 @@ export async function cancelBookingWithPolicy(
         entryType: 'customer_refund',
         amount: quote.refundAmount,
         direction: 'credit',
-        referenceNote: `Policy refund (${quote.ruleName}): ${cleanReason}`,
+        referenceNote: `Policy refund after ₹${quote.cancellationFee} fee (${quote.ruleName}): ${cleanReason}`,
       })
     );
   }
@@ -592,11 +924,13 @@ export async function cancelBookingWithPolicy(
         entryType: 'cancellation_fee',
         amount: quote.cancellationFee,
         direction: 'debit',
-        referenceNote: `Cancellation fee (${quote.ruleName})`,
+        referenceNote: paidAmount > 0
+          ? `Cancellation fee deducted from ₹${paidAmount} payment (${quote.ruleName})`
+          : `Unpaid cancellation fee liability (${quote.ruleName})`,
       })
     );
   }
-  if (quote.providerCompensation > 0) {
+  if (quote.providerCompensation > 0 && paidAmount > 0) {
     ledgerEntries.push(
       await appendLedgerEntry(actor, {
         bookingId: bk.id,
@@ -610,7 +944,494 @@ export async function cancelBookingWithPolicy(
     );
   }
 
-  return { bookingStatus: 'Cancelled', quote, ledgerEntries };
+  let liabilityCreated: CustomerCancellationLiabilityRecord | null = null;
+  if (liabilityAmt > 0) {
+    if (!mysqlStore) {
+      const existingInv = demoStore.invoices.find((i) => i.bookingId === bk.id);
+      if (existingInv && existingInv.status !== 'Paid') {
+        existingInv.description = `Cancellation Fee — ${bk.bookingCode} (${quote.ruleName})`;
+        existingInv.subtotal = liabilityAmt;
+        existingInv.taxAmount = 0;
+        existingInv.totalAmount = liabilityAmt;
+        existingInv.status = 'Unpaid';
+      }
+      const cust = demoStore.users.find((u) => u.id === bk.customerId);
+      const city = bk.cityId ? demoStore.cities.find((c) => c.id === bk.cityId) : undefined;
+      const bkObj = demoStore.bookings.find((b) => b.id === bk.id);
+      liabilityCreated = {
+        id: mem.nextId++,
+        bookingId: bk.id,
+        bookingCode: bk.bookingCode,
+        serviceName: bkObj?.serviceName,
+        customerId: bk.customerId,
+        customerName: cust?.fullName,
+        customerPhone: cust?.phone,
+        cityId: bk.cityId,
+        cityName: city?.name ?? null,
+        amount: liabilityAmt,
+        paidAmount: 0,
+        reasonCode,
+        reasonText: cleanReason,
+        status: existingInv ? 'invoiced' : 'outstanding',
+        invoiceId: existingInv?.id ?? null,
+        paymentReference: null,
+        waiverReason: null,
+        waivedBy: null,
+        waivedAt: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      mem.cancellationLiabilities.unshift(liabilityCreated);
+    } else {
+      const pool = mysqlStore.getPool();
+      const [invRows] = await pool.query<RowDataPacket[]>(
+        "SELECT id, status FROM invoices WHERE booking_id = ? AND status != 'Paid' LIMIT 1",
+        [bk.id]
+      );
+      let invId: number | null = invRows[0]?.id ? Number(invRows[0].id) : null;
+      if (invId) {
+        await pool.query(
+          "UPDATE invoices SET description = ?, subtotal = ?, tax_amount = 0, total_amount = ?, status = 'Unpaid' WHERE id = ?",
+          [`Cancellation Fee — ${bk.bookingCode} (${quote.ruleName})`.slice(0, 240), liabilityAmt, liabilityAmt, invId]
+        );
+      }
+      await pool.query(
+        `INSERT IGNORE INTO customer_cancellation_liabilities
+           (booking_id, customer_id, city_id, amount, paid_amount, reason_code, reason_text, status, invoice_id)
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+        [
+          bk.id,
+          bk.customerId,
+          bk.cityId,
+          liabilityAmt,
+          reasonCode,
+          cleanReason.slice(0, 500),
+          invId ? 'invoiced' : 'outstanding',
+          invId,
+        ]
+      ).catch(() => undefined);
+    }
+  } else if (!mysqlStore) {
+    // Free cancellation on unpaid booking voids any open unpaid invoice cleanly
+    const existingInv = demoStore.invoices.find((i) => i.bookingId === bk.id && i.status === 'Unpaid');
+    if (existingInv) existingInv.status = 'Void';
+  } else {
+    await mysqlStore.getPool().query(
+      "UPDATE invoices SET status = 'Void' WHERE booking_id = ? AND status = 'Unpaid'",
+      [bk.id]
+    ).catch(() => undefined);
+  }
+
+  dispatchMarketplaceEventEmails({
+    eventType: 'customer_cancelled',
+    dedupSeed: `${bk.id}`,
+    cityId: bk.cityId,
+    subject: `Booking Cancelled (${bk.bookingCode})`,
+    lines: [
+      `Booking ${bk.bookingCode} has been cancelled (${reasonLabel}).`,
+      `Details: ${cleanReason}`,
+      quote.refundAmount > 0
+        ? `Refund Initiated: ₹${quote.refundAmount} (Cancellation fee ₹${quote.cancellationFee} applied per "${quote.ruleName}").`
+        : liabilityAmt > 0
+          ? `Cancellation Fee Due: ₹${liabilityAmt} recorded on customer account (${quote.ruleName}).`
+          : `Zero cancellation fee applied (${quote.ruleName}).`,
+    ],
+    ctaLabel: 'Review booking & settlement details in the GharBondhu Console.',
+    directUserIds: [bk.customerId, ...(bk.assignedPartnerId ? [bk.assignedPartnerId] : [])],
+  });
+
+  return { bookingStatus: 'Cancelled', quote, ledgerEntries, liabilityCreated };
+}
+
+/**
+ * Provider inability-to-fulfil cancellation:
+ * - Requires structured provider reason (and text for 'other')
+ * - NEVER charges the customer a cancellation fee or creates customer liability
+ * - Refunds 100% of any verified paid amount cleanly
+ * - Alerts Customer + City Admin (city-scoped) + Super Admin
+ */
+export async function cancelBookingByProviderUnable(
+  actor: SafeUser,
+  bookingId: number,
+  input: { reasonCode: string; reasonText?: string }
+): Promise<{
+  bookingStatus: 'Cancelled';
+  refundAmount: number;
+  reasonLabel: string;
+}> {
+  if (actor.role !== 'partner') {
+    throw new AppError(403, 'Only the assigned service provider can submit a provider inability cancellation.');
+  }
+  const bk = await getBookingContext(bookingId);
+  if (!bk) throw new AppError(404, 'Booking not found.');
+  if (bk.assignedPartnerId !== actor.id) {
+    throw new AppError(403, 'Forbidden: this booking is not assigned to your provider account.');
+  }
+  if (bk.status === 'Completed' || bk.status === 'Cancelled' || bk.status === 'Rejected') {
+    throw new AppError(409, `Booking cannot be cancelled from status "${bk.status}".`, 'DUPLICATE_CANCELLATION');
+  }
+
+  const validated = validateStructuredCancellationReason('provider', input.reasonCode, input.reasonText);
+  if (!validated.ok) {
+    throw new AppError(400, validated.error);
+  }
+
+  const paidAmount = await getBookingPaidAmount(bk.id);
+  const idempotencyBase = `prov-unable-${bk.id}`;
+  const cancelStatusActor: SafeUser = { ...actor, role: 'admin' };
+
+  if (!mysqlStore) {
+    if (mem.cancelledBookingKeys.has(`cancel-${bk.id}`) || mem.cancelledBookingKeys.has(idempotencyBase)) {
+      throw new AppError(409, 'Cancellation already processed for this booking.', 'DUPLICATE_CANCELLATION');
+    }
+    mem.cancelledBookingKeys.add(idempotencyBase);
+    demoStore.updateBookingStatus(
+      cancelStatusActor,
+      bookingId,
+      'Cancelled',
+      `Provider unable to fulfil (${validated.reasonLabel}): ${validated.reasonText}`
+    );
+    const targetBk = demoStore.bookings.find((b) => b.id === bookingId);
+    if (targetBk) {
+      targetBk.cancellationReasonCode = validated.reasonCode;
+      targetBk.cancellationReasonText = validated.reasonText;
+      targetBk.cancelledByRole = 'partner';
+      targetBk.cancellationFeeAmount = 0;
+      targetBk.refundableAmount = paidAmount;
+      if (paidAmount > 0) targetBk.paymentStatus = 'refund_pending';
+    }
+    const existingInv = demoStore.invoices.find((i) => i.bookingId === bk.id && i.status === 'Unpaid');
+    if (existingInv) existingInv.status = 'Void';
+    mem.cancellationEvents.unshift({
+      id: mem.nextId++,
+      bookingId: bk.id,
+      actorUserId: actor.id,
+      actorRole: actor.role,
+      cancellationType: 'provider_unable',
+      reasonCode: validated.reasonCode,
+      reasonLabel: validated.reasonLabel,
+      reasonText: validated.reasonText,
+      ruleName: 'Provider Inability Protection (0% Customer Fee)',
+      feeApplied: 0,
+      refundAmount: paidAmount,
+      liabilityCreated: 0,
+      wasPaid: paidAmount > 0,
+      createdAt: new Date().toISOString(),
+    });
+    demoStore.addNotification(
+      bk.customerId,
+      `Provider Cancelled ${bk.bookingCode} (Zero Fee)`,
+      `${actor.fullName} could not fulfil (${validated.reasonLabel}). ${paidAmount > 0 ? `Full refund of ₹${paidAmount} is initiated.` : 'No fee was charged.'} You can rebook anytime.`,
+      bk.cityId
+    );
+    // Notify matching City Admin(s) & Super Admin(s)
+    for (const u of demoStore.users) {
+      if (
+        u.isActive &&
+        (u.role === 'admin' || (u.role === 'city_admin' && u.cityAdminProfile?.cityId === bk.cityId))
+      ) {
+        demoStore.addNotification(
+          u.id,
+          `Urgent: Provider Unable (${bk.bookingCode})`,
+          `${actor.fullName} cancelled ${bk.bookingCode} due to "${validated.reasonLabel}". Immediate reassignment/follow-up recommended.`,
+          bk.cityId
+        );
+      }
+    }
+  } else {
+    const pool = mysqlStore.getPool();
+    await mysqlStore.updateBookingStatus(
+      cancelStatusActor,
+      bookingId,
+      'Cancelled',
+      `Provider unable to fulfil (${validated.reasonLabel}): ${validated.reasonText}`
+    );
+    await pool.query(
+      `UPDATE bookings
+       SET cancellation_reason_code = ?,
+           cancellation_reason_text = ?,
+           cancelled_by_user_id = ?,
+           cancelled_by_role = 'partner',
+           cancellation_fee_amount = 0.00,
+           refundable_amount = ?,
+           payment_status = CASE WHEN ? > 0 THEN 'refund_pending' ELSE payment_status END
+       WHERE id = ?`,
+      [validated.reasonCode, validated.reasonText.slice(0, 500), actor.id, paidAmount, paidAmount, bookingId]
+    ).catch(() => undefined);
+
+    await pool.query(
+      "UPDATE invoices SET status = 'Void' WHERE booking_id = ? AND status = 'Unpaid'",
+      [bookingId]
+    ).catch(() => undefined);
+
+    await pool.query(
+      `INSERT IGNORE INTO booking_cancellation_events
+         (booking_id, actor_user_id, actor_role, cancellation_type, reason_code, reason_label, reason_text, rule_name, fee_applied, refund_amount, liability_created, was_paid, idempotency_key)
+       VALUES (?, ?, 'partner', 'provider_unable', ?, ?, ?, 'Provider Inability Protection (0% Customer Fee)', 0.00, ?, 0.00, ?, ?)`,
+      [
+        bk.id,
+        actor.id,
+        validated.reasonCode,
+        validated.reasonLabel.slice(0, 160),
+        validated.reasonText.slice(0, 500),
+        paidAmount,
+        paidAmount > 0 ? 1 : 0,
+        `${idempotencyBase}-event`,
+      ]
+    ).catch(() => undefined);
+
+    await mysqlStore.addNotification(
+      bk.customerId,
+      `Provider Cancelled ${bk.bookingCode} (Zero Fee)`,
+      `${actor.fullName} could not fulfil (${validated.reasonLabel}). ${paidAmount > 0 ? `Full refund of ₹${paidAmount} is initiated.` : 'No fee was charged.'}`,
+      bk.cityId
+    );
+    if (bk.cityId) {
+      const [cityAdmins] = await pool.query<RowDataPacket[]>(
+        'SELECT user_id FROM city_admins WHERE city_id = ? AND is_active = 1',
+        [bk.cityId]
+      );
+      for (const ca of cityAdmins) {
+        await mysqlStore.addNotification(
+          Number(ca.user_id),
+          `Urgent: Provider Unable (${bk.bookingCode})`,
+          `${actor.fullName} cancelled ${bk.bookingCode} due to "${validated.reasonLabel}".`,
+          bk.cityId
+        );
+      }
+    }
+    const [superAdmins] = await pool.query<RowDataPacket[]>(
+      "SELECT id FROM users WHERE role = 'admin' AND is_active = 1"
+    );
+    for (const sa of superAdmins) {
+      await mysqlStore.addNotification(
+        Number(sa.id),
+        `Provider Unable: ${bk.bookingCode}`,
+        `${actor.fullName} could not fulfil ${bk.bookingCode} (${validated.reasonLabel}).`,
+        bk.cityId
+      );
+    }
+  }
+
+  if (paidAmount > 0) {
+    await appendLedgerEntry(actor, {
+      bookingId: bk.id,
+      disputeId: null,
+      idempotencyKey: `${idempotencyBase}-refund`,
+      entryType: 'customer_refund',
+      amount: paidAmount,
+      direction: 'credit',
+      referenceNote: `Full 100% customer refund due to provider inability (${validated.reasonLabel})`,
+    });
+  }
+
+  dispatchMarketplaceEventEmails({
+    eventType: 'provider_unable_cancelled',
+    dedupSeed: `${bk.id}`,
+    cityId: bk.cityId,
+    subject: `Provider Unable to Fulfil — ${bk.bookingCode}`,
+    lines: [
+      `Assigned provider ${actor.fullName} cancelled booking ${bk.bookingCode} due to inability to fulfil.`,
+      `Reason: ${validated.reasonLabel} — ${validated.reasonText}`,
+      paidAmount > 0
+        ? `Customer Protection: ₹0 fee charged. Full ₹${paidAmount} refund initiated.`
+        : 'Customer Protection: ₹0 fee charged. Customer may rebook immediately.',
+    ],
+    ctaLabel: 'Open GharBondhu Operations Desk to reassign or follow up with the customer.',
+    directUserIds: [bk.customerId],
+  });
+
+  return {
+    bookingStatus: 'Cancelled',
+    refundAmount: paidAmount,
+    reasonLabel: validated.reasonLabel,
+  };
+}
+
+export async function listCancellationLiabilities(actor: SafeUser): Promise<CustomerCancellationLiabilityRecord[]> {
+  if (!mysqlStore) {
+    if (actor.role === 'customer') {
+      return mem.cancellationLiabilities.filter((l) => l.customerId === actor.id);
+    }
+    if (actor.role === 'city_admin') {
+      const cityId = actor.cityAdminProfile?.cityId ?? -1;
+      return mem.cancellationLiabilities.filter((l) => l.cityId === cityId);
+    }
+    if (actor.role === 'admin') {
+      return [...mem.cancellationLiabilities];
+    }
+    throw new AppError(403, 'Forbidden.');
+  }
+
+  try {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (actor.role === 'customer') {
+      clauses.push('l.customer_id = ?');
+      params.push(actor.id);
+    } else if (actor.role === 'city_admin') {
+      clauses.push('l.city_id = ?');
+      params.push(actor.cityAdminProfile?.cityId ?? -1);
+    } else if (actor.role !== 'admin') {
+      throw new AppError(403, 'Forbidden.');
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const [rows] = await mysqlStore.getPool().query<RowDataPacket[]>(
+      `SELECT l.*, b.booking_code, s.name AS service_name, u.full_name AS customer_name, u.phone AS customer_phone, c.name AS city_name
+       FROM customer_cancellation_liabilities l
+       INNER JOIN bookings b ON b.id = l.booking_id
+       INNER JOIN services s ON s.id = b.service_id
+       INNER JOIN users u ON u.id = l.customer_id
+       LEFT JOIN cities c ON c.id = l.city_id
+       ${where}
+       ORDER BY l.created_at DESC`,
+      params
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      bookingId: Number(r.booking_id),
+      bookingCode: String(r.booking_code),
+      serviceName: String(r.service_name),
+      customerId: Number(r.customer_id),
+      customerName: String(r.customer_name),
+      customerPhone: String(r.customer_phone || ''),
+      cityId: r.city_id !== null ? Number(r.city_id) : null,
+      cityName: r.city_name ? String(r.city_name) : null,
+      amount: Number(r.amount),
+      paidAmount: Number(r.paid_amount || 0),
+      reasonCode: String(r.reason_code),
+      reasonText: String(r.reason_text || ''),
+      status: r.status as CustomerCancellationLiabilityRecord['status'],
+      invoiceId: r.invoice_id !== null ? Number(r.invoice_id) : null,
+      paymentReference: r.payment_reference ? String(r.payment_reference) : null,
+      waiverReason: r.waiver_reason ? String(r.waiver_reason) : null,
+      waivedBy: r.waived_by !== null ? Number(r.waived_by) : null,
+      waivedAt: r.waived_at ? new Date(r.waived_at as string).toISOString() : null,
+      createdAt: new Date(r.created_at as string).toISOString(),
+      updatedAt: new Date(r.updated_at as string).toISOString(),
+    }));
+  } catch (err) {
+    if (isTableMissing(err)) return [];
+    throw err;
+  }
+}
+
+export async function payCancellationLiability(
+  customer: SafeUser,
+  liabilityId: number,
+  input: { method: PaymentMethod; utrOrReference: string; notes?: string }
+): Promise<CustomerCancellationLiabilityRecord> {
+  if (customer.role !== 'customer') throw new AppError(403, 'Only customers can settle their cancellation fee.');
+  const cleanRef = input.utrOrReference.trim().slice(0, 120);
+  if (cleanRef.length < 3) throw new AppError(400, 'Please enter a valid UTR or payment reference.');
+
+  if (!mysqlStore) {
+    const item = mem.cancellationLiabilities.find((l) => l.id === liabilityId && l.customerId === customer.id);
+    if (!item) throw new AppError(404, 'Cancellation liability record not found.');
+    if (item.status === 'paid' || item.status === 'waived') {
+      throw new AppError(409, `Cancellation liability is already ${item.status}.`);
+    }
+    if (item.invoiceId) {
+      demoStore.submitPayment(customer, item.invoiceId, input.method, cleanRef, input.notes || 'Cancellation fee settlement', item.amount);
+    }
+    item.paymentReference = cleanRef;
+    item.status = 'invoiced';
+    item.updatedAt = new Date().toISOString();
+    return item;
+  }
+
+  const pool = mysqlStore.getPool();
+  const [rows] = await pool.query<RowDataPacket[]>(
+    'SELECT * FROM customer_cancellation_liabilities WHERE id = ? AND customer_id = ? LIMIT 1',
+    [liabilityId, customer.id]
+  );
+  if (!rows.length) throw new AppError(404, 'Cancellation liability record not found.');
+  const r = rows[0];
+  if (r.status === 'paid' || r.status === 'waived') {
+    throw new AppError(409, `Cancellation liability is already ${r.status}.`);
+  }
+  if (r.invoice_id) {
+    await mysqlStore.submitPayment(
+      customer,
+      Number(r.invoice_id),
+      input.method,
+      cleanRef,
+      input.notes || 'Cancellation fee settlement',
+      Number(r.amount)
+    );
+  }
+  await pool.query(
+    "UPDATE customer_cancellation_liabilities SET payment_reference = ?, status = 'invoiced' WHERE id = ?",
+    [cleanRef, liabilityId]
+  );
+  const list = await listCancellationLiabilities(customer);
+  return list.find((l) => l.id === liabilityId)!;
+}
+
+export async function waiveCancellationLiability(
+  actor: SafeUser,
+  liabilityId: number,
+  waiverReason: string
+): Promise<CustomerCancellationLiabilityRecord> {
+  if (actor.role !== 'admin' && actor.role !== 'city_admin') {
+    throw new AppError(403, 'Only administrators can waive cancellation liabilities.');
+  }
+  const cleanReason = waiverReason.trim().slice(0, 340);
+  if (cleanReason.length < 4) {
+    throw new AppError(400, 'Please enter a brief waiver reason (at least 4 characters).');
+  }
+
+  if (!mysqlStore) {
+    const item = mem.cancellationLiabilities.find((l) => l.id === liabilityId);
+    if (!item) throw new AppError(404, 'Cancellation liability record not found.');
+    assertStaffCityScope(actor, item.cityId);
+    if (item.status === 'waived' || item.status === 'paid') {
+      throw new AppError(409, `Cannot waive liability in "${item.status}" status.`);
+    }
+    item.status = 'waived';
+    item.waiverReason = cleanReason;
+    item.waivedBy = actor.id;
+    item.waivedAt = new Date().toISOString();
+    item.updatedAt = item.waivedAt;
+    if (item.invoiceId) {
+      const inv = demoStore.invoices.find((i) => i.id === item.invoiceId);
+      if (inv && inv.status !== 'Paid') inv.status = 'Void';
+    }
+    demoStore.addNotification(
+      item.customerId,
+      `Cancellation Fee Waived`,
+      `Your cancellation fee of ₹${item.amount} has been waived: ${cleanReason}`,
+      item.cityId
+    );
+    return item;
+  }
+
+  const pool = mysqlStore.getPool();
+  const [rows] = await pool.query<RowDataPacket[]>(
+    'SELECT * FROM customer_cancellation_liabilities WHERE id = ? LIMIT 1',
+    [liabilityId]
+  );
+  if (!rows.length) throw new AppError(404, 'Cancellation liability record not found.');
+  const r = rows[0];
+  assertStaffCityScope(actor, r.city_id !== null ? Number(r.city_id) : null);
+  if (r.status === 'waived' || r.status === 'paid') {
+    throw new AppError(409, `Cannot waive liability in "${r.status}" status.`);
+  }
+  await pool.query(
+    "UPDATE customer_cancellation_liabilities SET status = 'waived', waiver_reason = ?, waived_by = ?, waived_at = NOW() WHERE id = ?",
+    [cleanReason, actor.id, liabilityId]
+  );
+  if (r.invoice_id) {
+    await pool.query("UPDATE invoices SET status = 'Void' WHERE id = ? AND status != 'Paid'", [r.invoice_id]);
+  }
+  await mysqlStore.addNotification(
+    Number(r.customer_id),
+    'Cancellation Fee Waived',
+    `Your cancellation fee of ₹${r.amount} has been waived: ${cleanReason}`,
+    r.city_id !== null ? Number(r.city_id) : null
+  );
+  const list = await listCancellationLiabilities(actor);
+  return list.find((l) => l.id === liabilityId)!;
 }
 
 // ============================================================================
