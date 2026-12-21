@@ -273,6 +273,7 @@ export async function registerNativePushNotifications(
   onTokenRegistered?: (token: string) => void
 ): Promise<string | null> {
   if (!isNativeApp()) return null;
+if (import.meta.env.VITE_FIREBASE_PUSH_ENABLED !== 'true') return null;
   if (onTokenRegistered) {
     onFreshPushTokenCallback = onTokenRegistered;
   }
